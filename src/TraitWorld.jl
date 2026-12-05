@@ -94,6 +94,8 @@ function __init__()
     ccall(:jl_set_fully_typed_hook, Cvoid, (Any,), _fully_typed_hook)
     # the hints on MethodError where a trait is involved (traits §11.4)
     _runtime_site(Base.Experimental.register_error_hint, _method_error_hint, MethodError)
+    # and where a `Callable`'s result fails its check (traits §9)
+    _runtime_site(Base.Experimental.register_error_hint, _callable_result_hint, TypeError)
     # strict mode (traits §12.3): JULIA_TW_STRICT=1, the report after each package load
     _strict_init!()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load

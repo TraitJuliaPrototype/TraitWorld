@@ -162,3 +162,18 @@ function _callable_hint!(lines, @nospecialize(d), @nospecialize(v))
     push!(lines, "`$name` is given at `$(replace(_tstr(d), "Core.Callable" => "Callable"))`, and none of its methods takes `$(_tstr(A))`" *
                  (isempty(sigs) ? "" : "; its methods take " * join(sigs, ", ") * (length(ms) > 3 ? ", …" : "")))
 end
+
+"""
+The hint where a `Callable`'s result fails its check (traits §9, lowering §9): the function was given where its
+result must be in `S`, the declared result of `Callable{A, S}`, and returned a value outside it.
+"""
+function _callable_result_hint(io::IO, ex::TypeError)
+    ex.func === :Callable || return nothing
+    S = ex.expected
+    got = ex.got
+    got isa Function && return nothing               # the definition-time refusal names the inferred result itself
+    print(io, "\n  The function was given where `Callable{A, ", S, "}` is declared: its result must be a ", S,
+          ", the bound's `S`; it returned ", _runtime_site(repr, typeof(got))::String, ".")
+    S === Nothing && print(io, " A function given for its effect ends with `nothing`.")
+    return nothing
+end

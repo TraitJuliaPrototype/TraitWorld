@@ -36,4 +36,7 @@ first_of(f::Callable{Tuple{Float64}, Float64}, v::Vector{Float64}) = f(v[1])
     @test_throws MethodError d(1)                           # not at A
     bad = Dynamic{Callable{Tuple{Float64}, Float64}}(x -> "s")
     @test_throws TypeError bad(1.0)                         # not an S
+    # the hint names S (lowering §9)
+    msg = try bad(1.0); "" catch e; sprint(showerror, e) end
+    @test occursin("Callable{A, Float64}", msg) && occursin("the bound's `S`", msg) && occursin("String", msg)
 end
