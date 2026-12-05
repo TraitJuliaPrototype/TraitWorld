@@ -101,6 +101,59 @@ end)
     end
 end
 
+# Owner-only constructors (facts §1, §3; compiler §1.2): the constructor of a type that a trait module neither
+# exports nor declares public, or that its owner declares `@owner_only`, takes methods from the owner only, so a
+# call of it at any signature is a fact.
+toplevel(quote
+    module OOCtor
+    using TraitWorld
+    @trait_module
+    export P, Q
+    struct S; x::Any; end                     # internal: its constructor is owner-only
+    struct P; x::Any; end                     # exported: others may add constructors
+    struct Q; x::Any; end                     # exported, and declared owner-only
+    @owner_only Q
+    mks(v::Vector{Any}) = S(v[1])
+    mkp(v::Vector{Any}) = P(v[1])
+    end
+end)
+
+@testset "owner-only constructors" begin
+    OOCtor, OOThird = getglobal(Main, :OOCtor), getglobal(Main, :OOThird)
+    CC = Base.Compiler
+    S, P, Q = G(:OOCtor, :S), G(:OOCtor, :P), G(:OOCtor, :Q)
+    @test CC.is_owner_only(Type{S})
+    @test !CC.is_owner_only(Type{P})
+    @test CC.is_owner_only(Type{Q})
+    @test !CC.is_owner_only(Type{Int})                       # Base's types are not
+    @test CC.is_owner_only(Type{Core.Const})                 # the compiler's types in Core are declared
+    @test CC.is_fact_sig(Tuple{Type{S}, Any})
+    @test !CC.is_fact_sig(Tuple{Type{P}, Any})
+
+    # a call of the constructor at an abstract signature is inferred: a fact, in the deep class
+    v = Any[1.0]
+    @test latest(OOCtor.mks, v) isa S && latest(OOCtor.mkp, v) isa P
+    rt, deep = code_of(OOCtor.mks, Tuple{Vector{Any}})
+    @test rt === S && deep
+    @test code_of(OOCtor.mkp, Tuple{Vector{Any}})[1] === Any        # a run-time site
+
+    # another package's constructor of it is a pirate's
+    T3 = G(:OOThird, :T)
+    @eval OOThird Main.OOCtor.S(x::T) = Main.OOCtor.S(1)
+    m = latest(which, S, (T3,))
+    @test !TraitWorld.owned_method(m)
+    @test TraitWorld.sig_owners(Tuple{Type{S}, T3}) == Base.IdSet{Any}([OOCtor])
+    @test occursin("`S` is a type of Main.OOCtor (neither exported nor declared `public`), so its constructor is owner-only",
+                   TraitWorld._owner_only_what(Tuple{Type{S}, T3}))
+    @eval OOThird Main.OOCtor.P(x::T) = Main.OOCtor.P(2)               # at an exported type: no pirate
+    m2 = latest(which, P, (T3,))
+    @test TraitWorld.owned_method(m2)
+    @eval OOThird Main.OOCtor.Q(x::T) = Main.OOCtor.Q(3)               # at a declared one: a pirate
+    m3 = latest(which, Q, (T3,))
+    @test !TraitWorld.owned_method(m3)
+    foreach(Base.delete_method, (m, m2, m3))
+end
+
 # The messages at a method of another module's owner-only function (traits §11.3, §12.2): the function, why it is
 # owner-only, its owner, that only the owner adds methods whatever types they are for, and what the owner writes to
 # let others extend it; never that the definer owns no type in the signature, nor to define it where a type is owned.

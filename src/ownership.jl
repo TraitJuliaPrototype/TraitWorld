@@ -157,7 +157,15 @@ end
 # else `nothing`. The compiler's test, which inference reads (compiler §1.2).
 function _owner_only_owner(@nospecialize(sig))
     F = _owner_only_ftype(sig)
-    return F === nothing ? nothing : owner(F.name.module)
+    return F === nothing ? nothing : owner(_owner_only_binding(F)[1])
+end
+# the module and the binding's name of an owner-only function's type: of a constructor `Type{T}`, `T`'s (facts §3)
+function _owner_only_binding(F::DataType)
+    if F <: Type && F !== Union{}
+        tn = (Base.unwrap_unionall(F.parameters[1])::DataType).name
+        return tn.module, tn.name
+    end
+    return F.name.module, F.name.singletonname
 end
 # the type of the function of a signature where the function is owner-only, else `nothing`
 function _owner_only_ftype(@nospecialize(sig))
@@ -179,23 +187,25 @@ end
 # is owner-only, its owner, and that only the owner adds its methods, whatever types they are for
 function _owner_only_what(@nospecialize(sig))
     F = _owner_only_ftype(sig)::DataType
-    mod = F.name.module
-    name = isdefined(F, :instance) ? nameof(F.instance) : F.name.name
+    mod, bname = _owner_only_binding(F)
+    ctor = F <: Type
+    name = ctor ? bname : isdefined(F, :instance) ? nameof(F.instance) : F.name.name
     o = _owner_name(owner(mod))
     # an operation is owner-only only where its module closes it (traits §12.2)
-    X = _declared_owner_only(mod, F.name.singletonname) ? _operation_of(F) : nothing
+    X = !ctor && _declared_owner_only(mod, bname) ? _operation_of(F) : nothing
     X === nothing || return "`$name` is an operation of $X that $mod declares `@owner_only`: only $o adds methods to it, whatever types they are for"
-    why = _declared_owner_only(mod, F.name.singletonname) ? "declared `@owner_only`" : "neither exported nor declared `public`"
+    why = _declared_owner_only(mod, bname) ? "declared `@owner_only`" : "neither exported nor declared `public`"
+    ctor && return "`$name` is a type of $mod ($why), so its constructor is owner-only: only $o adds constructor methods to it"
     return "`$name` is an owner-only function of $mod ($why): only $o adds methods to it, whatever types they are for"
 end
 # and who may declare the method: what the owner writes to let others extend the function, or what the definer
 # writes instead
 function _owner_only_fix(@nospecialize(sig), @nospecialize(definer))
     F = _owner_only_ftype(sig)::DataType
-    mod = F.name.module
-    name = isdefined(F, :instance) ? nameof(F.instance) : F.name.name
+    mod, bname = _owner_only_binding(F)
+    name = F <: Type ? bname : isdefined(F, :instance) ? nameof(F.instance) : F.name.name
     o = _owner_name(owner(mod))
-    let_ = _declared_owner_only(mod, F.name.singletonname) ? "$mod does not declare it `@owner_only`" : "$mod declares it `public` or exports it"
+    let_ = _declared_owner_only(mod, bname) ? "$mod does not declare it `@owner_only`" : "$mod declares it `public` or exports it"
     who = string(mod) == o ? "" : "$o "
     return "To let other modules add methods, $let_, or $(who)names $(_owner_name(definer)) a joint owner " *
         "(`@joint_owners`). Otherwise define a function of your own"
@@ -227,14 +237,14 @@ end
     @owner_only f g …
 
 At the top level of a function's own module: the functions named take methods from their owner only,
-exported or not (traits §12.2). A method of one by another package is a pirate's, whatever types it
+exported or not (traits §12.2). A type named makes its constructor owner-only (facts §3). A method of one by another package is a pirate's, whatever types it
 names; so a call of one is a fact at any signature (facts §3). A trait module's functions that it
 neither exports nor declares `public` are owner-only by default, but for its traits' operations: a member's
 package adds an operation's method for its own type. `@owner_only op` closes an operation.
 """
 macro owner_only(names...)
     (!isempty(names) && all(n -> n isa Symbol, names)) ||
-        error("@owner_only: name the module's functions, as in `@owner_only area perimeter`")
+        error("@owner_only: name the module's functions or types, as in `@owner_only area perimeter`")
     return esc(Expr(:block, [:(ccall(:jl_set_owner_only, Cvoid, (Any, Any), @__MODULE__, $(QuoteNode(n)))) for n in names]...,
                     nothing))
 end
