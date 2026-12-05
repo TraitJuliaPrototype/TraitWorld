@@ -278,7 +278,7 @@ const _REFUSED = Dict{Any,String}()
 # forwarding's methods serve. A later method that would take one is refused (the definition hook).
 struct _FixedCall
     trait::Any       # the membership's trait
-    source::Any      # the trait whose default serves the call, or the forwarding field (a Symbol)
+    source::Any      # the trait whose default serves the call, the forwarding field (a Symbol), or `Compiled` (its forwarding)
     member::Any
     sig::Any         # Tuple{typeof(f), argument types…}
 end
@@ -320,7 +320,30 @@ function _record_checks!(@nospecialize(X), @nospecialize(member), defaults::Vect
     for (c, op, sig, env, R) in results
         push!(_records_for!(_CHECKED_RESULTS, _CHECKED_LISTS, op.f), _CheckedResult(Xb, c, op, member, sig, env, R))
     end
+    # the wrapper's forwarding methods at the member (lowering §2): each a call the membership fixes (traits §5.11)
+    for (f, sig) in _kept_form_sigs(member, Xb)
+        push!(_records_for!(_FIXED_CALLS, _FIXED_LISTS, f), _FixedCall(Xb, Compiled, member, sig))
+    end
     return nothing
+end
+
+# The calls the wrapper's forwarding methods serve at `member` for `Xb` (lowering §2): for each operation without a
+# default and arity, the receiver `Compiled{member}`, the further arguments untyped.
+function _kept_form_sigs(@nospecialize(member), @nospecialize(Xb))
+    out = Tuple{Any,Any}[]
+    c = contract(Xb)
+    c === nothing && return out
+    done = Set{Tuple{Any,Int,Bool}}()
+    for op in c.operations
+        op.hasdefault && continue
+        key = (op.f, length(op.args), op.vararg)
+        key in done && continue
+        push!(done, key)
+        ps = Any[i == op.receiver ? Compiled{member} : Any for i in 1:length(op.args)]
+        op.vararg && (ps[end] = Vararg{ps[end]})
+        push!(out, (op.f, Tuple{Core.Typeof(op.f), ps...}))
+    end
+    return out
 end
 
 # the forwarding's methods, each a call the membership fixes
@@ -487,9 +510,11 @@ function _check_membership_calls(m::Method)
             r = r::_FixedCall
             s = typeintersect(r.sig, m.sig)      # the record's calls the method applies to
             (s === Union{} || !_would_win(m, s, world)) && continue
-            how = r.source isa Symbol ? "the forwarding of $(r.trait) by the field $(r.source)" : "a default of $(bare(r.source))"
-            throw(_method_refused(r.trait, r.member, "$how serves $(nameof(fT.instance)) at $(r.member) since its membership: " *
-                                                   "define the method before `@implement`, or in its block"))
+            how = r.source === Compiled ? "the wrapper `Compiled{$(r.member)}`'s forwarding of $(r.trait)" :
+                  r.source isa Symbol ? "the forwarding of $(r.trait) by the field $(r.source)" : "a default of $(bare(r.source))"
+            fix = r.source === Compiled ? "the wrapper calls the member's own method: define it at $(r.member), not at its wrapper" :
+                                          "define the method before `@implement`, or in its block"
+            throw(_method_refused(r.trait, r.member, "$how serves $(nameof(fT.instance)) at $(r.member) since its membership: " * fix))
         end
     end
     checked === nothing && return nothing

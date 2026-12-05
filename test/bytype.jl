@@ -228,3 +228,25 @@ end
     @test Base.invokelatest(BTD.twice, BTD.DC(1.5), 3) == 4.5
     @test_throws MethodError Base.invokelatest(BTD.twice, BTD.DC(1.5))
 end
+
+# A later method at a member's wrapper that takes a call the wrapper's forwarding methods serve is refused (traits
+# §5.11, T-164): `Compiled{S}` calls the member's own method; a method at it would make the wrapper differ from S
+module BTK
+using TraitWorld
+@trait KShape begin
+    karea(s::KShape)::Float64
+end
+struct KC; r::Float64; end
+karea(c::KC) = c.r
+@implement KShape KC
+end
+@testset "a method at a member's wrapper is refused" begin
+    e = try
+        Core.eval(BTK, :(karea(c::Compiled{KC}) = 2.0)); nothing
+    catch err
+        while err isa LoadError; err = err.error; end; err
+    end
+    @test e isa ImplementError && occursin("Compiled{", sprint(showerror, e)) && occursin("not at its wrapper", sprint(showerror, e))
+    @test Base.invokelatest(BTK.karea, compiled_for(BTK.KC(1.5))) == 1.5
+    @test Base.invokelatest(BTK.karea, BTK.KC(1.5)) == 1.5
+end

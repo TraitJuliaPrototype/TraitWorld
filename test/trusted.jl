@@ -116,8 +116,8 @@ tbhelp(::TBA) = 1                                           # a method below the
 end
 struct TKA end
 tkop(::TKA) = 2.0
-@implement TKept TKA
-tkop(::Compiled{TKA}) = 1                                   # a method at the member's wrapper
+tkop(::Compiled{TKA}) = 1                                   # a method at the member's wrapper, before its membership:
+@implement TKept TKA                                        # after it, the wrapper's forwarding is fixed (traits §5.11)
 isbc(t, x) = t(x) isa Bool
 invoke_const() = invoke(isbc, Tuple{CB, Float64}, CB[x -> 1][1], 2.0) ? "yes" : "no"
 
