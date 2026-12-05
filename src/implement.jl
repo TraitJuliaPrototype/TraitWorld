@@ -61,8 +61,83 @@ function _implement_expr(mod::Module, args, source = nothing)
     raise = Expr(:block)
     source isa LineNumberNode && push!(raise.args, source)
     push!(raise.args, :($err === nothing || throw($err)))
-    out = Expr(:block, :(local $err = $(Expr(:let, Expr(:block, tvdefs...), call))), raise, Expr(:latestworld), nothing)
+    out = Expr(:block, :(local $err = $(Expr(:let, Expr(:block, tvdefs...), call))), raise,
+               _membership_marks(mod, traits, memberex, wherevars, names, tvdefs, source)..., Expr(:latestworld), nothing)
     return esc(out)
+end
+
+"""
+The declaration's marks (traits §5.13): one method per trait of the declarer's function `#implement#`, at
+`(::Type{X}, ::Type{S})` as the declaration writes them. A definition that a tool deletes (Revise, for a
+declaration removed from its file) or `Base.delete_method` takes its membership back with it, through the
+library's deletion hook: a membership's declaration in the source is a method's.
+"""
+function _membership_marks(mod::Module, traits::Vector{Any}, @nospecialize(memberex), wherevars::Vector{Any},
+                           names::Vector{Symbol}, tvdefs::Vector{Any}, source)
+    out = Any[]
+    for X in traits
+        sig = :($MARK_NAME(::Type{$X}, ::Type{$memberex}))
+        isempty(wherevars) || (sig = Expr(:where, sig, wherevars...))
+        body = Expr(:block)
+        source isa LineNumberNode && push!(body.args, source)
+        push!(body.args, nothing)
+        # a redeclaration keeps the mark it has: no method is overwritten (an image's build refuses that)
+        argsig = foldr((v, acc) -> :(Core.UnionAll($v, $acc)), names; init = :(Tuple{Type{$X}, Type{$memberex}}))
+        has = Expr(:let, Expr(:block, tvdefs...), :($(GlobalRef(@__MODULE__, :_mark_exists))($mod, $argsig)))
+        push!(out, Expr(:if, :(!$has), Expr(:function, sig, body)))
+    end
+    return out
+end
+const MARK_NAME = Symbol("#implement#")
+function _mark_exists(mod::Module, @nospecialize(argsig))
+    isdefined(mod, MARK_NAME) || return false
+    f = getglobal(mod, MARK_NAME)
+    b = Base.unwrap_unionall(argsig)::DataType
+    full = Base.rewrap_unionall(Tuple{typeof(f), b.parameters...}, argsig)
+    for m in methods(f)
+        m.sig == full && return true
+    end
+    return false
+end
+_is_membership_mark(m::Method) = m.name === MARK_NAME
+
+"""
+A deleted mark takes back its membership (traits §5.13): the trait and the member from the mark's signature,
+a variable bounded by a `Union` one membership per type, as the declaration made them (lowering §3).
+"""
+function _delete_marked_membership(m::Method)
+    _is_membership_mark(m) || return nothing
+    b = Base.unwrap_unionall(m.sig)::DataType
+    length(b.parameters) == 3 || return nothing
+    X = (b.parameters[2]::DataType).parameters[1]
+    body = (b.parameters[3]::DataType).parameters[1]
+    tvs = Any[]
+    s = m.sig
+    while s isa UnionAll
+        push!(tvs, s.var); s = s.body
+    end
+    # the deletion hook's code: its types are the mark's, known only when it runs
+    _runtime_site(_delete_marked!, m.module, X, body, tvs)
+    return nothing
+end
+function _delete_marked!(mod::Module, @nospecialize(X), @nospecialize(body), tvs::Vector{Any})
+    for i in 1:length(tvs)
+        tv = tvs[i]::TypeVar
+        tv.ub isa Union || continue
+        rest = Any[tvs[j] for j in 1:length(tvs) if j != i]
+        for t in Base.uniontypes(tv.ub)
+            _delete_marked!(mod, _subst_tv(X, tv, t), body === tv ? t : _subst_tv(body, tv, t), rest)
+        end
+        return nothing
+    end
+    member = foldr((tv, acc) -> UnionAll(tv, acc), tvs; init = body)
+    try
+        delete_membership(X, member; by = mod)
+    catch e
+        # a membership that was refused, or taken back already, has nothing to take back
+        e isa ImplementError || rethrow()
+    end
+    return nothing
 end
 
 # the library's errors of a check (traits §11.3): raised at the user's line

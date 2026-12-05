@@ -200,3 +200,31 @@ end
         @test any(p -> startswith(p, "`" * name * "(") && occursin(":$(m.line):", p) && occursin(what, p), ps)
     end
 end
+
+# Deleting a method at the kept forms takes its forwarders with it (compiler §6.3, traits §7.8): no method is
+# left that calls a method that is gone (Revise deletes the methods of a removed definition)
+module BTD
+using TraitWorld
+@trait_module
+@trait DShape begin
+    @default_dynamic
+    darea(s::DShape)::Float64
+end
+struct DC; r::Float64; end
+darea(c::DC) = c.r
+@implement DShape DC
+twice(s::DShape, k::Int = 2) = k * darea(s)
+end
+@testset "deleting a method takes its forwarders" begin
+    @test Base.invokelatest(BTD.twice, BTD.DC(1.5)) == 3.0
+    ws = [m for m in methods(BTD.twice) if !TraitWorld._is_forwarder(m)]
+    fw = [m for m in methods(BTD.twice) if TraitWorld._is_forwarder(m)]
+    @test length(ws) == 2 && length(fw) == 2              # the positional default: two arities
+    one = only(m for m in ws if m.nargs == 2)
+    @test length(TraitWorld._forwarders_of(one)) == 1
+    Base.delete_method(one)
+    rest = collect(methods(BTD.twice))
+    @test length(rest) == 2 && all(m -> m.nargs == 3, rest)
+    @test Base.invokelatest(BTD.twice, BTD.DC(1.5), 3) == 4.5
+    @test_throws MethodError Base.invokelatest(BTD.twice, BTD.DC(1.5))
+end

@@ -114,3 +114,32 @@ end)
     Core.eval(DS, :(@implement DShape Circ))
     @test latest(<:, Circ, DShape)
 end
+
+# A declaration's mark (traits §5.13): `@implement` enters a method of the declarer's `#implement#` at the pair as
+# written; deleting it (as Revise does for a declaration removed from its file) takes the membership back. A
+# redeclaration keeps its one mark; a family's and a union's marks take back each membership they made.
+module MK
+using TraitWorld
+@trait MShape
+struct MC end
+struct MF{T}; x::T; end
+@implement MShape MC
+@implement MShape MC                                   # a redeclaration: no second mark, no overwrite
+@implement MShape MF{T} where {T}
+@trait MInt
+@implement MInt I where {I <: Union{Int8, Int16}}
+end
+@testset "a declaration's mark takes its membership back" begin
+    mark = getglobal(MK, TraitWorld.MARK_NAME)
+    ms = collect(methods(mark))
+    @test length(ms) == 3
+    @test latest(<:, MK.MC, MK.MShape) && latest(<:, MK.MF{Int}, MK.MShape) && latest(<:, Int8, MK.MInt)
+    for m in ms
+        Base.delete_method(m)
+    end
+    @test !latest(<:, MK.MC, MK.MShape)
+    @test !latest(<:, MK.MF{Int}, MK.MShape)
+    @test !latest(<:, Int8, MK.MInt) && !latest(<:, Int16, MK.MInt)
+    Core.eval(MK, :(@implement MShape MC))                  # declared again: a new mark
+    @test latest(<:, MK.MC, MK.MShape) && length(methods(mark)) == 1
+end

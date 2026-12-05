@@ -376,12 +376,26 @@ function _declare_pirate!(@nospecialize(member), @nospecialize(inst), mod::Modul
     return en
 end
 
-# an image's membership by neither owner: the member and the instance from its method's signature,
-# where the signature has no variables; `nothing` for a family or an abstract member
+# an image's membership by neither owner: the member and the instance from its method's signature
+# (compiler §5.6), as the declaration named them: for a family `S{T} where T` and the instance in `T`
+# (`Tuple{…, Type{X{T}}, Type{S{T}}} where T`); for an abstract member `A`, whose signature takes
+# `Type{S} where S<:A`, the pattern `A` over the signature's other variables
 function _image_membership(m::Method)
     sig = m.sig
-    sig isa DataType || return (nothing, nothing)
-    return ((sig.parameters[3]::DataType).parameters[1], (sig.parameters[2]::DataType).parameters[1])
+    b = Base.unwrap_unionall(sig)::DataType
+    px = (b.parameters[2]::DataType).parameters[1]
+    pm = (b.parameters[3]::DataType).parameters[1]
+    sig isa DataType && return (pm, px)
+    vars = TypeVar[]
+    s = sig
+    while s isa UnionAll
+        s.var === pm || push!(vars, s.var)
+        s = s.body
+    end
+    # `UnionAll` keeps a variable only where the body names it
+    wrap(@nospecialize(t)) = foldr((v, acc) -> UnionAll(v, acc), vars; init = t)
+    member = pm isa TypeVar ? wrap(pm.ub) : wrap(pm)
+    return (member, px)
 end
 function _membership_method_pirate(m::Method)
     b = Base.unwrap_unionall(m.sig)::DataType
@@ -592,8 +606,42 @@ end
 
 # --- deletions (compiler §10.2) ---------------------------------------------------------------
 
-"Strict mode's deletion hook: deleting a pirate that code compiled by facts dispatches to is refused; an owned method's deletion is its owner's change."
+"""
+The deletion hook (compiler §10.2): strict mode's check, then the method's forwarders. Deleting a pirate that
+code compiled by facts dispatches to is refused; an owned method's deletion is its owner's change. A method
+at the kept forms takes its forwarders with it (compiler §6.3, traits §7.8); a declaration's mark, its membership
+(traits §5.13).
+"""
 function _deletion_hook(m::Method)
+    _strict_deletion_check(m)
+    _delete_forwarders(m)
+    _delete_marked_membership(m)
+    return nothing
+end
+
+"""
+The forwarders of `m`, a method as written at the kept forms (compiler §6.3): the methods its definition entered
+after it, of the same function, at the same definition (file and line) and arity, marked as forwarders.
+"""
+function _forwarders_of(m::Method)
+    out = Method[]
+    _is_forwarder(m) && return out
+    ft = Base.unwrap_unionall(m.sig).parameters[1]
+    ft isa Type || return out
+    ms = Base._methods_by_ftype(Tuple{ft, Vararg{Any}}, -1, Base.get_world_counter())
+    ms isa Vector || return out
+    for mm in ms
+        f = (mm::Core.MethodMatch).method
+        f === m && continue
+        (f.file === m.file && f.line == m.line && f.nargs == m.nargs && f.module === m.module) || continue
+        _is_forwarder(f) && push!(out, f)
+    end
+    return out
+end
+
+_delete_forwarders(m::Method) = foreach(Base.delete_method, _forwarders_of(m))
+
+function _strict_deletion_check(m::Method)
     STRICT[] || return nothing
     _owned_or_julia(m) && return nothing                 # an owner's change
     world = Base.get_world_counter()
