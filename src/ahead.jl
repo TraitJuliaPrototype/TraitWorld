@@ -2,7 +2,7 @@
 # precompiled, the code `S` needs is compiled into that package's image: every method at `X` or a
 # supertrait with one trait argument, fully bounded there, at `S`, where the other arguments are
 # concrete (a `Dynamic` argument's instance is the one at the set); and the operations' methods at `S`,
-# the targets of a call through the trait. Compiling ahead adds no method, so it invalidates nothing.
+# the targets of a call through the trait, with the pointer a split's table makes for `S` (compiler §7.3). Compiling ahead adds no method, so it invalidates nothing.
 # `JULIA_TW_AHEAD=0` turns it off.
 
 _ahead_on() = ccall(:jl_generating_output, Cint, ()) == 1 && get(ENV, "JULIA_TW_AHEAD", "1") != "0"
@@ -36,9 +36,31 @@ function ahead_requests(@nospecialize(inst), @nospecialize(S))
             tt === nothing && continue
             T = Tuple{Core.Typeof(op.f), (tt::Type{<:Tuple}).parameters...}
             Base.isdispatchtuple(T) && !any(p -> p.first == T, out) && push!(out, T => UInt32(0))
+            # and the pointer a split's table makes for S at the operation's call (compiler §7.3)
+            P = _split_target_sig(c, op, env, S, tt)
+            P === nothing || any(p -> p.first == P, out) || push!(out, P => UInt32(0))
         end
     end
     return out
+end
+
+"""
+The split target for `S` at an operation's call (compiler §7.3): the signature of `Base._split_pointer` that a split's
+table asks at its first miss for `S`, where the call's first argument is the receiver and the others are concrete
+(the table's signature: the function's type, the other arguments' types, the declared result where concrete, else
+`Any`). Compiled into the image, the session's miss makes no code. `nothing` where no table applies.
+"""
+function _split_target_sig(c::Contract, op::OperationDecl, env, @nospecialize(S), @nospecialize(tt))
+    (op.receiver == 1 && !op.vararg) || return nothing
+    ps = (tt::Type{<:Tuple}).parameters
+    length(ps) - 1 <= Base.Compiler.MAX_SPLIT_TABLE_ARGS || return nothing
+    F = Core.Typeof(op.f)
+    (isconcretetype(F) && !Base.Compiler.iskindtype(F)) || return nothing
+    A = Any[ps[i] for i in 2:length(ps)]
+    all(t -> t isa Type && isconcretetype(t) && !Base.Compiler.iskindtype(t), A) || return nothing
+    d = try _eval_in(c, op.result, env, S) catch; nothing end
+    R = d isa Type && isconcretetype(d) && !Base.Compiler.iskindtype(d) ? d : Any
+    return Tuple{typeof(Base._split_pointer), Type{F}, Type{S}, Type{R}, Type{Tuple{A...}}}
 end
 
 # a method at the set Xs with one trait argument, fully bounded there, and concrete other arguments:

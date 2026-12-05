@@ -81,14 +81,16 @@ function _membership_marks(mod::Module, traits::Vector{Any}, @nospecialize(membe
         body = Expr(:block)
         source isa LineNumberNode && push!(body.args, source)
         push!(body.args, nothing)
-        # a redeclaration keeps the mark it has: no method is overwritten (an image's build refuses that)
+        # while an image is built, a redeclaration keeps the mark it has: the build refuses an overwritten method.
+        # In a session the mark is defined each time, so a tool that reads a file's definitions again (Revise) sees it
         argsig = foldr((v, acc) -> :(Core.UnionAll($v, $acc)), names; init = :(Tuple{Type{$X}, Type{$memberex}}))
-        has = Expr(:let, Expr(:block, tvdefs...), :($(GlobalRef(@__MODULE__, :_mark_exists))($mod, $argsig)))
+        has = Expr(:let, Expr(:block, tvdefs...), :($(GlobalRef(@__MODULE__, :_mark_kept))($mod, $argsig)))
         push!(out, Expr(:if, :(!$has), Expr(:function, sig, body)))
     end
     return out
 end
 const MARK_NAME = Symbol("#implement#")
+_mark_kept(mod::Module, @nospecialize(argsig)) = ccall(:jl_generating_output, Cint, ()) != 0 && _mark_exists(mod, argsig)
 function _mark_exists(mod::Module, @nospecialize(argsig))
     isdefined(mod, MARK_NAME) || return false
     f = getglobal(mod, MARK_NAME)
