@@ -202,3 +202,38 @@ end
     @test Base.invokelatest(<:, Vector{Float64}, MConc.MCVec)
     @test_logs (:warn,) match_mode = :any Core.eval(MConc, :(@implement MCOwn Vector{Any}))   # its own: a warning
 end
+
+# The report lists apart the calls a build resolves and a session leaves to run time (traits §14, T-122), and the
+# calls that select a pirate's method (facts §11.3's lint)
+# (two packages of their own: at Main's top level, as the strict tests declare theirs)
+let q = quote
+        module PirOwner
+        pf(x) = 0
+        end
+        module PirOther
+        import ..PirOwner
+        PirOwner.pf(x::Int) = 1    # neither the function's owner nor the type's: a pirate
+        end
+    end
+    Core.eval(Main, Expr(:toplevel, q.args...))
+end
+usespf(x::Int) = Main.PirOwner.pf(x)
+@testset "the report: session-only calls, pirates" begin
+    r = fully_typed(eany, (Vector{Any},))         # an operation at a value typed Any: a build branches, a session dispatches
+    @test isfullytyped(r) && !isfullytyped(r; session = true) && length(r.session_sites) == 1
+    @test occursin("dispatched when it runs in a session", sprint(show, MIME"text/plain"(), r))
+    @test isfullytyped(fully_typed(usesop, (Vector{Lengthy},)); session = true)
+    rp = fully_typed(usespf, (Int,))
+    @test isfullytyped(rp; session = true) && length(rp.pirates) == 1
+    @test occursin("pirate's method", sprint(show, MIME"text/plain"(), rp))
+    @test isempty(fully_typed(twice, (Int,)).pirates)
+    @test length(verify_main(usespf, (Int,)).pirates) == 1
+end
+
+# A call in the latest world is the call in a closed build (compiler §7.6, C-103), as the build script's rebinding of
+# `Base.invokelatest` makes it: the check agrees, and a session leaves it to run time (traits §14, T-109 (1))
+latestcall(x::Int) = Base.invokelatest(twice, x)
+@testset "a call in the latest world" begin
+    r = fully_typed(latestcall, (Int,))
+    @test isfullytyped(r) && !isfullytyped(r; session = true)
+end

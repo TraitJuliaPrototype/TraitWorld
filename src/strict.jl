@@ -333,12 +333,41 @@ function _membership_violation(mod::Module, @nospecialize(member), @nospecialize
         v === nothing || return v
     end
     (member === nothing || inst === nothing) && return nothing
+    # a redeclaration ends the entry in force for the same member and instance (compiler §4.3), and with it the code
+    # that folded a positive answer through that entry's method
+    v = _redeclared_fact(member, inst)
+    v === nothing || return v
     rs = ccall(:jl_membership_replay_sigs, Any, (Any, Any), member, inst)::Vector{Any}
     for i in 1:2:length(rs)-1
+        m = rs[i]::Method
         sig = rs[i+1]
-        sig isa Type || continue                     # the walk has no signature here: the check after decides
-        v = _winning_fact(rs[i]::Method, sig, _NoStake(definer))
+        # where no one signature says what the membership adds, the walk replays the method at its own signature
+        # (compiler §5.5), and so does the check
+        v = _winning_fact(m, sig isa Type ? sig : m.sig, _NoStake(definer))
         v === nothing || return v
+    end
+    return nothing
+end
+
+# the fact `(sig, code)` of code compiled by facts that rests on an entry a declaration of `member` in `inst` ends
+function _redeclared_fact(@nospecialize(member), @nospecialize(inst))
+    home = Base.unwrap_unionall(member)
+    home isa DataType || return nothing
+    setname = (Base.unwrap_unionall(inst)::DataType).name
+    seen = Set{Core.CodeInstance}()
+    for en in home.name.memberships
+        (getfield(en, :set) === setname && getfield(en, :max_world) == typemax(UInt) &&
+         getfield(en, :member) == member && getfield(en, :instance) == inst) || continue
+        m = getfield(en, :method)
+        m isa Method || continue
+        for mi in _runtime_site(Base.specializations, m)
+            mi isa Core.MethodInstance && isdefined(mi, :backedges) || continue
+            for x in mi.backedges
+                x isa Core.CodeInstance || continue
+                c = _facts_dependent(x, seen)
+                c === nothing || return (m.sig, c)
+            end
+        end
     end
     return nothing
 end
@@ -531,6 +560,8 @@ end
 "The checked calls of images' memberships that a method already in the session breaks, as reported (traits §12.3)."
 const _LOAD_MEMBERSHIPS = String[]
 const _STRICT_ENTRY_CURSOR = Ref(0)
+# the checked calls of images' memberships at their loads: answered by the kept instance, inferred again
+const _LOAD_CHECKS = [0, 0]
 
 # Each checked call (traits §5.10) of each membership the images activated since the last load is
 # inferred in the session's world. The image's check passed where it was built; a method the session
@@ -559,6 +590,14 @@ function _report_load_memberships!()
         declared = _declared_result(r)
         declared === nothing && continue
         sig = r.sig::DataType
+        # the check's instance, kept by the image with its edges and validated at the load (traits §5.10): where it
+        # survived, its result answers; only an instance that failed validation is inferred again
+        rt = _runtime_site(_kept_check_result, sig, world)    # it reads any CodeInstance: a run-time site by intent (W-167)
+        if rt !== nothing && rt <: declared
+            _LOAD_CHECKS[1] += 1
+            continue
+        end
+        _LOAD_CHECKS[2] += 1
         rt = try Base.infer_return_type(r.op.f, Tuple{sig.parameters[2:end]...}; world) catch; Any end
         rt <: declared && continue
         cur = _current_method(sig, world)
@@ -574,6 +613,20 @@ function _report_load_memberships!()
                "mode cannot refuse it: load the package before it."
     end
     append!(_LOAD_MEMBERSHIPS, msgs)
+    return nothing
+end
+
+# The result of the check's instance at the call `sig`, where a valid one is cached in `world` (an image's, that its
+# load validated, or the session's): `nothing` where none is, or where the call has no one method
+function _kept_check_result(@nospecialize(sig), world::UInt)
+    ms = Base._methods_by_ftype(sig, 1, world)
+    (ms isa Vector && length(ms) == 1) || return nothing
+    mi = CC.specialize_method(ms[1]::Core.MethodMatch)
+    ci = isdefined(mi, :cache) ? mi.cache : nothing
+    while ci isa Core.CodeInstance
+        ci.owner === nothing && ci.min_world <= world <= ci.max_world && return ci.rettype
+        ci = isdefined(ci, :next) ? ci.next : nothing
+    end
     return nothing
 end
 

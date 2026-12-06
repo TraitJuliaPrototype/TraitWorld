@@ -57,10 +57,36 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
         catch
             push!(st.left_out, (mod, ex))
         end
+    elseif _rebinding(mod, ex) !== nothing
+        # `const f = g`, `g` a function the files add: the build's calls through the name `f` are calls of `g`.
+        # Laid over as a method of `f` that calls `g` with its arguments, which every call through the name takes
+        name, other = _rebinding(mod, ex)
+        def = :($name(args...; kwargs...) = $other(args...; kwargs...))
+        try
+            Core.eval(mod, Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@overlay")), LineNumberNode(0, :none),
+                                GlobalRef(@__MODULE__, :_BUILD_BASE), def))
+            push!(st.replaced, (mod, ex))
+        catch
+            push!(st.left_out, (mod, ex))
+        end
     else
         push!(st.left_out, (mod, ex))
     end
     return nothing
+end
+
+# `const f = g` where `f` names a function of `mod` and `g` a function the files define: `(f, g)`, else `nothing`
+function _rebinding(mod::Module, @nospecialize(ex))
+    Meta.isexpr(ex, :const) && length(ex.args) == 1 || return nothing
+    a = ex.args[1]
+    (Meta.isexpr(a, :(=)) && a.args[1] isa Symbol && a.args[2] isa Symbol) || return nothing
+    name, other = a.args[1]::Symbol, a.args[2]::Symbol
+    # the files' own definitions are newer than this call: read in the latest world
+    (Base.invokelatest(isdefinedglobal, mod, name) && Base.invokelatest(isdefinedglobal, mod, other)) || return nothing
+    f, g = Base.invokelatest(getglobal, mod, name), Base.invokelatest(getglobal, mod, other)
+    # a builtin has no methods to lay over: Core's `invokelatest` is read by the closed rules (compiler §7.6)
+    (f isa Function && g isa Function && f !== g && !(f isa Core.Builtin)) || return nothing
+    return (name, other)
 end
 
 """

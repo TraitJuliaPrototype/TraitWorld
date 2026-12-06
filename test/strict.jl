@@ -117,6 +117,11 @@ end)
         # the type's owner declares it: a stakeholder's change, followed
         Core.eval(Main.PMType, :(@implement PMTrait.Named B))
         @test latest(<:, B, Named) && latest(isnamed, B()) === true
+        # a pirate's redeclaration would end the owner's entry, through which that code folded: refused before it exists
+        e = third(:(@implement PMTrait.Named PMType.B))
+        @test e isa PirateError && e.method isa TraitWorld.PirateMembership && !e.later
+        @test latest(isnamed, B()) === true
+        @test isempty(TraitWorld._STRICT_MISSES)
     finally
         TraitWorld.strict!(false)
     end

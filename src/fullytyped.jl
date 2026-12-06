@@ -21,8 +21,10 @@ end
 """
     FullyTypedReport
 
-What `fully_typed` found: the calls dispatched when they run on normal paths (none for fully typed
-code), the entry's result type and, where it is abstract, its root cause.
+What `fully_typed` found (traits §14): the calls a closed build refuses (`sites`; none for code fully typed when
+closed), the calls a build resolves and a session leaves to run time (`session_sites`), the calls that select a
+pirate's method (`pirates`: settled, but a pirate's later change ends the code; strict mode refuses one defined
+later), the entry's result type and, where it is abstract, its root cause.
 """
 struct FullyTypedReport
     sig::Any
@@ -30,10 +32,17 @@ struct FullyTypedReport
     result::Any
     result_cause::Vector{String}
     complete::Bool          # false where the walk stopped at its bound
+    session_sites::Vector{RuntimeSite}
+    pirates::Vector{RuntimeSite}
 end
 
-"Whether the code `fully_typed` checked is fully typed: no call on a normal path dispatched when it runs."
-isfullytyped(r::FullyTypedReport) = isempty(r.sites)
+"""
+    isfullytyped(report; session = false) -> Bool
+
+Whether the code `fully_typed` checked is fully typed when closed: no call a closed build refuses. With
+`session = true`, fully typed in a session too: no call left to run time in a session either (traits §14).
+"""
+isfullytyped(r::FullyTypedReport; session::Bool = false) = isempty(r.sites) && (!session || isempty(r.session_sites))
 
 """
     fully_typed(f, argtypes) -> FullyTypedReport
@@ -42,7 +51,9 @@ The calls in `f` at `argtypes`, and in what it calls, that a closed build from t
 resolve (traits §14, §16), each with its root cause through any number of layers. `f` is fully typed
 there exactly where the list is empty: it then builds under `juliac --trim`, and where the list is not
 empty the build refuses these calls. The check is the build's own, run in the session with every
-member the session has: a call on a value known only by its trait is resolved by the members.
+member the session has: a call on a value known only by its trait is resolved by the members. The report lists apart
+the calls a build resolves and a session leaves to run time (`isfullytyped(report; session = true)` asks for none), and
+the calls that select a pirate's method.
 """
 fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
     fully_typed_by_type(Base.signature_type(f, argtypes))
@@ -56,9 +67,12 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     _build_base()                                   # (read before the world is taken)
     world === nothing && (world = Base.get_world_counter())
     w = _walk(sig, world)
-    sites = _build_sites(sig, world, w.sites)
-    sites === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete)
-    return FullyTypedReport(sig, sites, w.result, w.result_cause, true)
+    got = _build_sites(sig, world, w.sites)
+    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates)
+    sites, used = got
+    # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
+    session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
+    return FullyTypedReport(sig, sites, w.result, w.result_cause, true, session, w.pirates)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
@@ -75,7 +89,7 @@ The calls a closed build from `sig` refuses (traits §14, §16; compiler §2.7):
 run in the session. Fully typed code is exactly the code with none. Each call is named as the build
 names it; where the session's walk found the same call or a call above it (`known`), the site and its
 root cause are the walk's.
-`nothing` where `sig` selects no one method.
+Returns the sites and the indices of the `known` sites they name; `nothing` where `sig` selects no one method.
 """
 function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite})
     ms = Base._methods_by_ftype(sig, 1, world)
@@ -83,6 +97,7 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
     errors, parents = CC.closed_check(Any[mi], world, _build_base())
     sites = RuntimeSite[]
+    used = Set{Int}()
     seen = Set{Tuple{Symbol,Int,String}}()
     V = CC.TrimVerifier
     for (warn, e) in errors
@@ -116,6 +131,7 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
             ci, idx = up
         end
         if k !== nothing
+            push!(used, k)
             x = known[k]
             (x.file, x.line, x.call) in seen && continue
             push!(seen, (x.file, x.line, x.call))
@@ -133,7 +149,7 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites
+    return sites, used
 end
 
 # the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal
@@ -141,6 +157,7 @@ end
 function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
     interp = CC.NativeInterpreter(world; facts = true)
     sites = RuntimeSite[]
+    pirates = RuntimeSite[]
     seen = Any[]
     queue = Any[sig]
     extra = Any[]
@@ -164,9 +181,9 @@ function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
             first = false
         end
         _module_of(mi) === (@__MODULE__) && continue        # the library's own machinery
-        _scan!(sites, queue, extra, ir, mi, interp, world)
+        _scan!(sites, queue, extra, ir, mi, interp, world, pirates)
     end
-    return (; sites, seen, extra, result, result_cause, complete)
+    return (; sites, seen, extra, result, result_cause, complete, pirates)
 end
 
 function _ircode(@nospecialize(T), interp, world)
@@ -223,14 +240,23 @@ function _normal_blocks(ir)
     return ok
 end
 
-function _scan!(sites, queue, extra, ir, mi, interp, world)
+function _scan!(sites, queue, extra, ir, mi, interp, world, pirates = nothing)
     normal = _normal_blocks(ir)
     for i in 1:(length(ir.stmts)::Int)
         normal[CC.block_for_inst(ir.cfg, i)] || continue
         inst = ir.stmts[i]
         stmt = inst[:stmt]
-        Meta.isexpr(stmt, :call) || continue
         info = inst[:info]
+        if !Meta.isexpr(stmt, :call)
+            # a call inference folded (a constant in its place): its code does not run, but the answer rests on the
+            # method it selected, a pirate's too
+            if pirates !== nothing && !(info isa CC.NoCallInfo)
+                for T in _callee_sigs(info)
+                    _note_pirate!(pirates, T, ir, mi, i, world)
+                end
+            end
+            continue
+        end
         ft = CC.widenconst(CC.argextype(stmt.args[1], ir))
         f = CC.singleton_type(CC.argextype(stmt.args[1], ir))
         kind = _site_kind(info, f, ft)
@@ -239,6 +265,7 @@ function _scan!(sites, queue, extra, ir, mi, interp, world)
         elseif kind === :resolved
             for T in _callee_sigs(info)
                 push!(queue, T)
+                pirates === nothing || _note_pirate!(pirates, T, ir, mi, i, world)
             end
             _callable_targets!(extra, queue, info, ir, stmt)
         elseif kind === :none
@@ -247,6 +274,22 @@ function _scan!(sites, queue, extra, ir, mi, interp, world)
             push!(sites, _site(kind, ir, mi, i, stmt, interp, world))
         end
     end
+end
+
+# A resolved call whose method is a pirate's at the call's signature (traits §12.2, §14; facts §11.3's lint): settled,
+# but a later change by the pirate ends the code, and strict mode would have refused the method defined after the
+# code. One entry per method and line.
+function _note_pirate!(pirates, @nospecialize(T), ir, mi, i, world)
+    mm = Base._which(T; world, raise = false)        # the method dispatch selects at the call
+    mm === nothing && return
+    m = mm.method
+    _owned_or_julia(m) && return
+    definer = owner(m.module)
+    _stakeholder(definer, T) && return
+    file, line = _lineof(ir, mi, i)
+    any(p -> p.file === file && p.line == line, pirates) && return
+    push!(pirates, RuntimeSite(:pirate, mi, file, line, _callform(T),
+        String["selects a pirate's method, defined by $(definer): $(m.name) at $(m.file):$(m.line)"]))
 end
 
 # the trait a value is known by where `a` is the wrapper of it, `compiled_for(x)` or `Compiled(x)` of a value known
@@ -528,6 +571,23 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
         end
         n > 12 && print(io, "\n  … ", n - 12, " more")
     end
+    if !isempty(r.session_sites)
+        n = length(r.session_sites)
+        print(io, "\n  ", n, n == 1 ? " call a build resolves is" : " calls a build resolves are",
+              " dispatched when it runs in a session (not fully typed in a session):")
+        for s in first(r.session_sites, 6)
+            print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
+        end
+        n > 6 && print(io, "\n  … ", n - 6, " more")
+    end
+    if !isempty(r.pirates)
+        print(io, "\n  settled at a pirate's method (a later change by the pirate ends the code; strict mode refuses ",
+              "a pirate defined after the code):")
+        for s in first(r.pirates, 6)
+            print(io, "\n  ", s.file, ":", s.line, "  ", s.call, "\n      ", s.cause[1])
+        end
+        length(r.pirates) > 6 && print(io, "\n  … ", length(r.pirates) - 6, " more")
+    end
     if !isempty(r.result_cause)
         print(io, "\n  the result is ", _tstr(r.result), ": ", join(r.result_cause, " ← "))
     end
@@ -807,11 +867,16 @@ struct VerifyReport
                                 # a signature, or a method instance
     holes::Vector{RuntimeSite}
     complete::Bool              # false where the walk stopped at its bound
+    pirates::Vector{RuntimeSite} # the lint (facts §11.3): calls that select a pirate's method defined before the code
 end
 function Base.show(io::IO, ::MIME"text/plain", r::VerifyReport)
     print(io, "verify_main: ", _callform(r.entry), "\n  ", length(r.targets), " targets, ", length(r.entrypoints), " of them entry points, ", length(r.holes), " run-time sites")
     for h in first(r.holes, 12)
         print(io, "\n  ", h.file, ":", h.line, "  ", h.call, "\n      ", first(h.cause))
+    end
+    isempty(r.pirates) || print(io, "\n  ", length(r.pirates), " call", length(r.pirates) == 1 ? "" : "s", " at a pirate's method:")
+    for p in first(r.pirates, 12)
+        print(io, "\n  ", p.file, ":", p.line, "  ", p.call, "\n      ", first(p.cause))
     end
     r.complete || print(io, "\n  (the walk stopped at its bound, after $(length(r.targets)) signatures: the list is not complete)")
 end
@@ -825,7 +890,7 @@ target of an operation on a value known by its trait; and the calls left to run 
 `entrypoints = true`, the targets are signatures a build can compile. The report's `entrypoints` are
 the targets that no call in the code names (the members', the wrappers' and the `Callable`s'): the
 signatures to give the build as entry points; `add_entrypoints(report)` gives them to a build. The walk stops after `bound` signatures; the report's
-`complete` is then false.
+`complete` is then false. The report's `pirates` are the calls whose method is a pirate's (facts §11.3's lint).
 """
 function verify_main(@nospecialize(main), @nospecialize(argtypes::Tuple); entrypoints::Bool = true,
                      bound::Int = _VERIFY_BOUND, world::Union{Nothing,UInt} = nothing)
@@ -835,9 +900,9 @@ function verify_main(@nospecialize(main), @nospecialize(argtypes::Tuple); entryp
     w = _walk(sig, world; bound)
     # an instance compiled at a set (a `Dynamic` argument) is a target too
     targets = entrypoints ? Any[T for T in w.seen if T isa DataType && !Base.has_free_typevars(T)] : Any[w.seen...]
-    holes = _build_sites(sig, world, w.sites)
+    got = _build_sites(sig, world, w.sites)
     return VerifyReport(sig, targets, Any[T for T in w.extra if T isa Core.MethodInstance || T in w.seen],
-                        holes === nothing ? w.sites : holes, w.complete)
+                        got === nothing ? w.sites : got[1], w.complete, w.pirates)
 end
 
 """
