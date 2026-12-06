@@ -35,6 +35,7 @@ struct FullyTypedReport
     session_sites::Vector{RuntimeSite}
     pirates::Vector{RuntimeSite}
     refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
+    unread::Int               # the signatures the walk had queued and did not read, where it stopped at its bound
 end
 
 """
@@ -69,14 +70,16 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     world === nothing && (world = Base.get_world_counter())
     w = _walk(sig, world)
     got = _build_sites(sig, world, w.sites)
-    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates, String[])
+    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates, String[], w.unread)
     sites, used, refusals = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
-    return FullyTypedReport(sig, sites, w.result, w.result_cause, true, session, w.pirates, refusals)
+    # the verdict is the build's own check, whole; the walk's sites and causes are cut where it stopped (open issue 259)
+    return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
+const _CHECKS_KEPT = Dict{Any,Any}()     # (entry instance, build Base) => the closed check kept for it
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
     "unresolved argument to call" => :splat,
@@ -96,7 +99,11 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
-    errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, _build_base()))
+    base = _build_base()
+    # the check kept between calls for this entry and this build's Base (open issue 258): its code is ended by the
+    # definitions after it, and the code that read the program's members is inferred again at each call
+    keep = get!(() -> CC.ClosedCheck(base), _CHECKS_KEPT, (mi, base))
+    errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
     sites = RuntimeSite[]
     used = Set{Int}()
     refusals = String[]
@@ -170,15 +177,17 @@ function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
     extra = Any[]
     result, result_cause = Any, String[]
     complete = true
+    unread = 0
     first = true
     while !isempty(queue)
         T = popfirst!(queue)
         T in seen && continue
-        push!(seen, T)
-        if length(seen) > bound
+        if length(seen) >= bound
             complete = false
+            unread = 1 + count(t -> !(t in seen) && t != T, unique(queue))
             break
         end
+        push!(seen, T)
         got = _ircode(T, interp, world)
         got === nothing && continue
         ir, rt, mi = got
@@ -190,7 +199,7 @@ function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
         _module_of(mi) === (@__MODULE__) && continue        # the library's own machinery
         _scan!(sites, queue, extra, ir, mi, interp, world, pirates)
     end
-    return (; sites, seen, extra, result, result_cause, complete, pirates)
+    return (; sites, seen, extra, result, result_cause, complete, unread, pirates)
 end
 
 function _ircode(@nospecialize(T), interp, world)
@@ -598,7 +607,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if !isempty(r.result_cause)
         print(io, "\n  the result is ", _tstr(r.result), ": ", join(r.result_cause, " ← "))
     end
-    r.complete || print(io, "\n  (the walk stopped after $(_WALK_BOUND) signatures)")
+    r.complete || print(io, "\n  (the walk stopped after $(_WALK_BOUND) signatures, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
 Base.show(io::IO, r::FullyTypedReport) =
     print(io, isfullytyped(r) ? "FullyTypedReport(fully typed)" : "FullyTypedReport($(length(r.sites)) run-time sites)")
