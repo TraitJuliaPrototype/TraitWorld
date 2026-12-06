@@ -848,11 +848,7 @@ Give a `juliac --trim` build the report's entry points (traits §16). Outside a 
 function add_entrypoints(r::VerifyReport)
     ccall(:jl_generating_output, Cint, ()) != 0 || return nothing
     for T in r.entrypoints
-        if T isa Core.MethodInstance
-            T in Base.Compiler._entrypoint_mis || push!(Base.Compiler._entrypoint_mis, T)
-        else
-            Base.Experimental.entrypoint(T)
-        end
+        Base.Experimental.entrypoint(T)    # a signature, or the instance at a member (a `MethodInstance`)
     end
     return nothing
 end
