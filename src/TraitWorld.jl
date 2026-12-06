@@ -50,6 +50,7 @@ include("operations.jl")
 include("strict.jl")
 include("report.jl")
 include("delete.jl")
+include("checkinstance.jl")
 include("ahead.jl")
 include("build.jl")
 include("buildbase.jl")
@@ -89,6 +90,9 @@ precompile(_owner_only_binding, (DataType,))
 precompile(_strict_image_refusals, (Vector{Any},))
 precompile(_load_pirates, (Vector{Any},))
 precompile(Base.getproperty, (TypeVar, Symbol))     # a pattern's bound, read at an image's membership
+# a member's check instances (traits §5.10): made through run-time sites by intent, since they handle any call signature
+precompile(Tuple{typeof(_runtime_site), typeof(_check_instance), Any, UInt64})
+precompile(Tuple{typeof(_runtime_site), typeof(_anchor_mi), Any})
 
 function __init__()
     # the member hook (compiler §10.4): a member of a pattern is checked at its first use
@@ -112,6 +116,10 @@ function __init__()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load
     _report_init!()
     ccall(:jl_set_method_deletion_hook, Cvoid, (Any,), _deletion_hook)
+    # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
+    ccall(:jl_set_check_endings, Cint, (Cint,), 1)
+    ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
+    pushfirst!(Base.package_callbacks, _check_at_load!)
 end
 
 # A trimmed build (traits §16; compiler §7.6) defines its program while it loads it, as a session does, but Julia

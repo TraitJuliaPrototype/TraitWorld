@@ -253,6 +253,8 @@ function _implement_one!(mod::Module, @nospecialize(X), @nospecialize(member), h
         err.msg
     end
     _report_now!()                      # a pirate's membership that ended deep code (traits §12.2)
+    # a member's check the membership changed (traits §5.10): the membership is taken back, then refused
+    refusal === nothing && _judge_check_endings!((member, inst, mod, X))
     if refusal !== nothing              # raised outside the catch: the message prints once
         # a declared subtype stays a subtype of X: the module-end hook names the refusal, not a missing @implement
         member isa DataType && _declared_subtype(member, inst) &&
@@ -423,6 +425,12 @@ function _sync_image_records!()
         catch err
             _runtime_site(() -> @warn "TraitWorld: the records of an image's membership were not made" entry = en exception = err)
         end
+    end
+    # every record has a valid check instance: the image's own, found under its owner, else made again (traits §5.10)
+    _take_loaded_check_instances!()
+    world = Base.get_world_counter()
+    for recs in _CHECKED_LISTS
+        _ensure_check_instances!(recs, world)
     end
     return nothing
 end

@@ -110,7 +110,9 @@ struct TBA end
 tbhelp(x) = 2.0
 tbop(a::TBA) = tbhelp(a)
 @implement TBelow TBA
-tbhelp(::TBA) = 1                                           # a method below the serving method's body, defined later
+# a method below the serving method's body, defined later, outside the declared result: refused, found after its
+# definition (traits §5.10)
+const TBHELP_REFUSED = try; Core.eval(@__MODULE__, :(tbhelp(::TBA) = 1)); false; catch e; e isa ImplementError || rethrow(); true; end
 @trait TKept begin
     tkop(x::TKept)::Float64
 end
@@ -129,10 +131,10 @@ invoke_const() = invoke(isbc, Tuple{CB, Float64}, CB[x -> 1][1], 2.0) ? "yes" : 
     @test checked(() -> isfloat(apply1(taop, TAbsT[TAR()][1])))
     @test checked(() -> isfloat(apply1(taop, TAbsT[TFw(TAR())][1])))
     @test checked(() -> isfloat(apply1(gettfld, TFld[TFldF{Int}(1)][1])))
-    @test checked(() -> isfloat(apply1(tbop, TBelow[TBA()][1])))
+    @test TBHELP_REFUSED && apply1(tbop, TBelow[TBA()][1]) === 2.0
     @test checked(() -> isfloat(apply1(tkop, TKept[compiled_for(TKA())][1])))
     # the member's own result where its own code is called at its type
-    @test apply1(tfop, TFF{Int}()) === 1 && apply1(tbop, TBA()) === 1
+    @test apply1(tfop, TFF{Int}()) === 1
     # a constant read at the signature is not taken through `Core.invoke`: the function's own answer
     @test invoke_const() == "no"
 end

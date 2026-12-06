@@ -212,7 +212,19 @@ function _check_contract!(problems, c::Contract, env, @nospecialize(S), @nospeci
             # at a further argument declared abstract (an iteration state, say), inference says little:
             # the method's existence is checked, and each call through the trait asserts the result (§7.9)
             _open_further(op, tt) && continue
-            rt = Base.infer_return_type(op.f, tt)
+            # the check instance of the call (traits §5.10): the serving method's own instance, kept with its edges
+            cki = _runtime_site(_check_instance, Tuple{Core.Typeof(op.f), tt.parameters...}, Base.get_world_counter())
+            rt = !(cki isa Core.CodeInstance) ? Base.infer_return_type(op.f, tt) :
+                 length(cki.edges) == 3 ? cki.rettype : Union{}
+            # a function barrier in code compiled by facts types its callee's result `Any` (open issue 157): where the
+            # plain frame is within the declared result, its verdict holds, and the call is listed (a tension, GT-35)
+            if !(rt <: declared)
+                prt = Base.infer_return_type(op.f, tt)
+                if prt <: declared
+                    _PLAIN_FALLBACK[Tuple{Core.Typeof(op.f), tt.parameters...}] = prt
+                    rt = prt
+                end
+            end
             # the declared result as written, and what it is at S where that differs (`T` = `Float64`)
             dstr = string(op.result) == string(declared) ? "$declared" : "$(op.result) = $declared"
             rt <: declared ||
