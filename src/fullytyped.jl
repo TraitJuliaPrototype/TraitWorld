@@ -34,6 +34,7 @@ struct FullyTypedReport
     complete::Bool          # false where the walk stopped at its bound
     session_sites::Vector{RuntimeSite}
     pirates::Vector{RuntimeSite}
+    refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
 end
 
 """
@@ -68,11 +69,11 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     world === nothing && (world = Base.get_world_counter())
     w = _walk(sig, world)
     got = _build_sites(sig, world, w.sites)
-    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates)
-    sites, used = got
+    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates, String[])
+    sites, used, refusals = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
-    return FullyTypedReport(sig, sites, w.result, w.result_cause, true, session, w.pirates)
+    return FullyTypedReport(sig, sites, w.result, w.result_cause, true, session, w.pirates, refusals)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
@@ -95,13 +96,17 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
-    errors, parents = CC.closed_check(Any[mi], world, _build_base())
+    errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, _build_base()))
     sites = RuntimeSite[]
     used = Set{Int}()
+    refusals = String[]
     seen = Set{Tuple{Symbol,Int,String}}()
     V = CC.TrimVerifier
     for (warn, e) in errors
         warn && continue                       # a call that only raises: the build accepts it
+        push!(refusals, e isa V.CallMissing ?
+              string(e.desc, " from statement ", sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))) :
+              sprint(show, e))
         e isa V.CallMissing || continue
         frames = V.verify_create_stackframes(e.codeinst, e.stmtidx, parents)
         file, line = isempty(frames) ? (Symbol("?"), 0) : (Symbol(frames[1].file), Int(frames[1].line))
@@ -117,7 +122,9 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         # the walk's cause there is the session's, not the build's
         k = nothing
         ci, idx, callee = e.codeinst, e.stmtidx, nothing
-        while true
+        walked = IdSet{Any}()                  # a recursion's parents form a cycle: each frame once
+        while !(ci in walked)
+            push!(walked, ci)
             if callee === nothing || !Base.isdispatchtuple(CC.get_ci_mi(callee).specTypes)
                 for f in V.verify_create_stackframes(ci, idx, _NO_PARENTS)
                     k = findfirst(x -> x.file === Symbol(f.file) && x.line == Int(f.line), known)
@@ -149,7 +156,7 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites, used
+    return sites, used, refusals
 end
 
 # the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal

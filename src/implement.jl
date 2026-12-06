@@ -546,16 +546,27 @@ end
 # operation of the same name and arguments, or nothing where it has none. A trait whose name now
 # holds another type (a redeclaration that made a new type) has no members of its own any more.
 function _declared_result(r::_CheckedResult)
-    tn = (Base.unwrap_unionall(r.trait)::DataType).name
+    # the trait the operation belongs to: the membership's trait, or a supertrait whose contract the check read
+    t = (r.contract::Contract).trait
+    tn = (Base.unwrap_unionall(t)::DataType).name
     Base.invokelatest(isdefinedglobal, tn.module, tn.name) &&
         Base.invokelatest(getglobal, tn.module, tn.name) === tn.wrapper || return nothing
-    c = contract(r.trait)
+    c = contract(t)::Union{Contract,Nothing}   # a run-time site (an untyped trait): its result typed here
     c === nothing && return nothing
     op = r.op
     if c !== r.contract
-        k = findfirst(o -> o.name === op.name && length(o.args) == length(op.args) && o.receiver == op.receiver &&
-                           o.vararg == op.vararg && !o.hasdefault, c.operations)
-        k === nothing && return nothing
+        # a loop, not `findfirst` with a closure: the closure is compiled where it first runs (a load under strict mode)
+        k = 0
+        ops = c.operations
+        for j in 1:length(ops)
+            o = ops[j]
+            if o.name === op.name && length(o.args) == length(op.args) && o.receiver == op.receiver &&
+               o.vararg == op.vararg && !o.hasdefault
+                k = j
+                break
+            end
+        end
+        k == 0 && return nothing
         op = c.operations[k]
     end
     d = try _eval_in(c, op.result, r.env, r.receiver) catch; nothing end

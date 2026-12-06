@@ -78,6 +78,17 @@ precompile(_records_at, (Any, Any, Any, How))
 precompile(_record_checks!, (Any, Any, Vector{Any}, Vector{Any}))
 precompile(_forget_records!, (Any, Any))
 precompile(_record_forwarders!, (Any, Any, Symbol))
+# strict mode's path at a load (traits §12.3): what it reaches through run-time sites is compiled into the image too,
+# not where it first runs (GT-2: E-558's load under strict mode compiled these)
+precompile(_report_load_memberships!, ())
+precompile(_report_load_ambiguities!, ())
+precompile(_declared_result, (_CheckedResult,))
+precompile(_kept_check_result, (Any, UInt64))
+precompile(Tuple{typeof(_runtime_site), Function, Type, Vararg{Any}})
+precompile(_owner_only_binding, (DataType,))
+precompile(_strict_image_refusals, (Vector{Any},))
+precompile(_load_pirates, (Vector{Any},))
+precompile(Base.getproperty, (TypeVar, Symbol))     # a pattern's bound, read at an image's membership
 
 function __init__()
     # the member hook (compiler §10.4): a member of a pattern is checked at its first use

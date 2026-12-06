@@ -12,9 +12,11 @@ mutable struct BuildBase
     read::Bool
     files::Vector{String}
     replaced::Vector{Any}     # (module, definition)
-    left_out::Vector{Any}     # (module, statement): what an overlay cannot hold (a binding, a type's setting)
+    left_out::Vector{Any}     # (module, statement): what an overlay cannot hold
+    settings::Vector{Any}     # (TypeName, field, value): a function's setting the build makes (`max_args`), applied
+                              # for the check's duration (`_with_build_settings`)
 end
-const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[])
+const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], Any[])
 
 # the files of replacements, beside the build script
 function _build_base_files()
@@ -57,6 +59,9 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
         catch
             push!(st.left_out, (mod, ex))
         end
+    elseif _setting(mod, ex) !== nothing
+        push!(st.settings, _setting(mod, ex))
+        push!(st.replaced, (mod, ex))
     elseif _rebinding(mod, ex) !== nothing
         # `const f = g`, `g` a function the files add: the build's calls through the name `f` are calls of `g`.
         # Laid over as a method of `f` that calls `g` with its arguments, which every call through the name takes
@@ -73,6 +78,37 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
         push!(st.left_out, (mod, ex))
     end
     return nothing
+end
+
+# `setfield!(typeof(f).name, :max_args, Int32(n), :monotonic)`: `(f's TypeName, :max_args, n)`, else `nothing`. The only
+# setting of a type the build script makes; it decides how many arguments of a varargs call are specialized
+function _setting(mod::Module, @nospecialize(ex))
+    (Meta.isexpr(ex, :call) && length(ex.args) >= 4 && ex.args[1] === :setfield!) || return nothing
+    ex.args[3] == QuoteNode(:max_args) || return nothing
+    tn = try Core.eval(mod, ex.args[2]) catch; return nothing end
+    tn isa Core.TypeName || return nothing
+    v = try Core.eval(mod, ex.args[4]) catch; return nothing end
+    v isa Int32 || return nothing
+    return (tn, :max_args, v)
+end
+
+"""
+Run `f()` with the build's settings of functions applied (`max_args`, `_setting`), as the build applies them for its
+whole process; each is restored after. The check's own inference reads them (traits §16).
+"""
+function _with_build_settings(f)
+    st = _BUILD_BASE_STATE
+    old = Any[(tn, fld, getfield(tn, fld, :monotonic)) for (tn, fld, _) in st.settings]
+    try
+        for (tn, fld, v) in st.settings
+            setfield!(tn, fld, v, :monotonic)
+        end
+        return f()
+    finally
+        for (tn, fld, v) in old
+            setfield!(tn, fld, v, :monotonic)
+        end
+    end
 end
 
 # `const f = g` where `f` names a function of `mod` and `g` a function the files define: `(f, g)`, else `nothing`

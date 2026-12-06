@@ -423,7 +423,7 @@ function _image_membership(m::Method)
     end
     # `UnionAll` keeps a variable only where the body names it
     wrap(@nospecialize(t)) = foldr((v, acc) -> UnionAll(v, acc), vars; init = t)
-    member = pm isa TypeVar ? wrap(pm.ub) : wrap(pm)
+    member = pm isa TypeVar ? wrap(getfield(pm, :ub)) : wrap(pm)
     return (member, px)
 end
 function _membership_method_pirate(m::Method)
@@ -621,7 +621,9 @@ end
 function _kept_check_result(@nospecialize(sig), world::UInt)
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
-    mi = CC.specialize_method(ms[1]::Core.MethodMatch)
+    mm = ms[1]::Core.MethodMatch
+    # the runtime's lookup itself (Base's `specialize_method` wraps it): no edge out of the deep class (W-167)
+    mi = ccall(:jl_specializations_get_linfo, Ref{Core.MethodInstance}, (Any, Any, Any), mm.method, mm.spec_types, mm.sparams)
     ci = isdefined(mi, :cache) ? mi.cache : nothing
     while ci isa Core.CodeInstance
         ci.owner === nothing && ci.min_world <= world <= ci.max_world && return ci.rettype

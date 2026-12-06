@@ -168,3 +168,26 @@ m4(::ME) = 1
     @test thrown(:(@implement Meas4 ME)) === nothing        # a member of the new type, checked anew
     @test thrown(:(m4(::ME) = "x")) isa ImplementError
 end
+
+# A supertrait's operation, checked at a member of the subtrait only: its declared result is the supertrait's, read from
+# the contract the operation belongs to (traits §4.5, §5.10)
+@trait MeasSup begin
+    supop(x::MeasSup)::Int
+end
+@trait MeasSub <: MeasSup begin
+    subop(x::MeasSub)::Int
+end
+struct MT end
+supop(::MT) = 1
+subop(::MT) = 2
+@implement MeasSub MT
+
+@testset "a supertrait's operation" begin
+    @test thrown(:(subop(::MT) = "sub")) isa ImplementError
+    @test thrown(:(supop(::MT) = "sup")) isa ImplementError
+    @test latest(supop, MT()) === 1
+    @test thrown(:(supop(::MT) = 3)) === nothing
+    @test latest(supop, MT()) === 3
+    @test !isempty(get(TraitWorld._CHECKED_RESULTS, supop, Any[]))
+    @test all(r -> TraitWorld._declared_result(r) !== nothing, get(TraitWorld._CHECKED_RESULTS, supop, Any[]))
+end
