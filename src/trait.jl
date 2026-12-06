@@ -53,6 +53,12 @@ end
 function _trait(mod::Module, head, body)
     name, params, bounds, supers = _parse_head(head)
     items = _parse_body(name, params, body)
+    # a module's concreteness (traits §14): each trait it declares asks for every parameter and Self, unless the
+    # trait names its own
+    lvl = get(_MODULE_CONCRETE, mod, nothing)
+    if lvl !== nothing && isempty(items.concrete)
+        append!(items.concrete, Pair{Symbol,Symbol}[n => lvl for n in vcat(params, :Self)])
+    end
     T = isempty(params) ? name : Expr(:curly, name, params...)
     tvdefs = Any[bounds[i] === nothing ? :($(params[i]) = Core.TypeVar($(QuoteNode(params[i])))) :
                  :($(params[i]) = Core.TypeVar($(QuoteNode(params[i])), $(bounds[i]))) for i in eachindex(params)]
@@ -87,6 +93,7 @@ function _trait(mod::Module, head, body)
     # a method of its own type, and the kept forms by their forwarding methods (4b)
     arities = Dict{Tuple{Any,Int},Int}()
     for op in items.ops
+        _check_inputs_fixed(name, params, op, items.inputs, items.equations)
         k = (op.fname, length(op.args))
         arities[k] = get(arities, k, 0) + 1
     end
@@ -359,6 +366,23 @@ function _mentions(@nospecialize(ex), s::Symbol)
 end
 
 _subst(ex, s::Symbol, by) = ex === s ? by : ex isa Expr ? Expr(ex.head, Any[_subst(a, s, by) for a in ex.args]...) : ex
+
+# An input is never left open where an operation's result needs it (traits §3.2): a result that names a parameter
+# differs between a member's instances at two values of an input, so each input is stated in the receiver's type
+# or named by another argument. Checked for every operation, with a default or without.
+function _check_inputs_fixed(trait::Symbol, params::Vector{Symbol}, op, inputs::Vector{Symbol}, equations)
+    # a parameter an equation of Self defines has one value per member, whatever the inputs
+    perinput = Symbol[p for p in params if !any(e -> e[1] === p, equations)]
+    (isempty(inputs) || !any(p -> _mentions(op.result, p), perinput)) && return
+    rty = op.args[op.receiver][2]
+    selfy = rty === nothing || rty === :Self || rty === trait
+    for p in inputs
+        stated = !selfy && !_mentions(rty, p)
+        named = any(i -> i != op.receiver && op.args[i][2] !== nothing && _mentions(op.args[i][2], p), eachindex(op.args))
+        stated || named || error("@trait $trait: $(op.fname)'s result needs the input $p, which no argument fixes: " *
+                                 "name it in another argument (`::Type{$p}`, `::Val{$p}`) or state its value in the receiver's type")
+    end
+end
 
 # The trait's method for an operation with a default (lowering §2): a method at the trait with the declared
 # signature and result. A kept form and a member that forwards get the operation called on the object or the

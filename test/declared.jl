@@ -42,10 +42,10 @@ struct HC <: Hold{Int} end
 hget(::HC) = 1
 @trait Conv{To} begin
     @input To
-    conv(c::Conv{To})::To
+    conv(c::Conv{To}, ::Type{To})::To
 end
 struct CB <: Conv{Int}; x::Int; end
-conv(c::CB) = Float64(c.x)
+conv(c::CB, ::Type{Int}) = Float64(c.x)
 @trait Boxed{T} begin
     v::T
 end
@@ -61,6 +61,20 @@ struct HB3 <: Boxed{Int}; v::Float64; end
     @test count(live, entries(CB)) == 0 && !member(CB, Conv{Float64})
     e = thrown(:(@implement Boxed HB3))                  # a field that differs
     @test e isa ImplementError && occursin("declared", sprint(showerror, e))
+end
+
+## an input is never left open where an operation's result needs it (traits §3.2)
+@testset "an input left open" begin
+    e = thrown(:(@trait OpenIn{N, R} begin
+        @input N
+        oget(x::OpenIn{N, R})::R
+    end))
+    @test e isa Exception && occursin("input N", sprint(showerror, e))
+    @test thrown(:(@trait FixedIn{N, R} begin
+        @input N
+        fget(x::FixedIn{N, R}, ::Val{N})::R
+        fcount(x::FixedIn)::Int
+    end)) === nothing
 end
 
 ## an abstract member's subtypes are checked at their first use

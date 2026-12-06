@@ -713,7 +713,9 @@ end
 
 Before a method: a call where a named part is not concrete (traits §14) raises `TraitUseError`, or
 warns once per method and type. The names are the method's `where` variables and its trait arguments,
-each standing for its `Self`. Without names, all of them. `result` names the method's result: a
+each standing for its `Self`. Without names, all of them. Before `@trait_module`: every trait the module declares
+after it asks for concrete parts, as a trait's declaration without names does, unless it names its own; methods ask
+one by one. `result` names the method's result: a
 signature at which inference gives it a type that is not concrete raises `AbstractTypeError`. In a trait's body, the same macros name the
 trait's parameters and `Self`, checked at each membership.
 """
@@ -729,8 +731,18 @@ macro warn_on_abstract(args...)
     esc(_concrete_method(__module__, args, :warn))
 end
 
+# the modules that declared concreteness before `@trait_module` (traits §14): read where each of their traits is
+# declared, at its expansion
+const _MODULE_CONCRETE = IdDict{Module,Symbol}()
+_module_concrete!(mod::Module, level::Symbol) = (_MODULE_CONCRETE[mod] = level; nothing)
+
 function _concrete_method(mod::Module, args, level::Symbol)
-    isempty(args) && error("@enforce_concrete_only and @warn_on_abstract go before a method, or in a trait's body")
+    isempty(args) && error("@enforce_concrete_only and @warn_on_abstract go before a method, before @trait_module, or in a trait's body")
+    # `@enforce_concrete_only @trait_module`: the module's traits ask for concrete parts, as each trait's
+    # `@enforce_concrete_only` without names does (traits §14); a method asks for them before it
+    if length(args) == 1 && Meta.isexpr(args[1], :macrocall) && _macro_name(args[1].args[1]) === Symbol("@trait_module")
+        return Expr(:block, args[1], :($(GlobalRef(@__MODULE__, :_module_concrete!))($mod, $(QuoteNode(level)))))
+    end
     def = args[end]
     def = Meta.isexpr(def, :macrocall) ? macroexpand(mod, def) : def
     _is_definition(def) || error("@enforce_concrete_only and @warn_on_abstract go before a method's definition, or in a trait's body")

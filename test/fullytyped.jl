@@ -177,3 +177,28 @@ end
     @test FRec.front([1.0], FRec.Prob(:s)) isa FRec.Rec{Float64}
     @test !Core.Compiler.is_fact_sig(Tuple{Type{FRec.Rec{Float64}}, Vector{Float64}, Any})
 end
+
+# Concreteness for a module (traits §14, T-101): `@enforce_concrete_only @trait_module` makes each trait the module
+# declares ask for concrete parts, as a trait's `@enforce_concrete_only` without names does; a trait that names its
+# own keeps them
+module MConc
+using TraitWorld
+@enforce_concrete_only @trait_module
+@trait MCVec{T} begin
+    T = eltype(Self)
+    mclen(v::MCVec)::Int
+end
+mclen(v::Vector) = length(v)
+@trait MCOwn{T} begin
+    @warn_on_abstract T
+    T = eltype(Self)
+    molen(v::MCOwn)::Int
+end
+molen(v::Vector) = length(v)
+end
+@testset "concreteness for a module" begin
+    @test_throws ImplementError Core.eval(MConc, :(@implement MCVec Vector{Any}))
+    Core.eval(MConc, :(@implement MCVec Vector{Float64}))
+    @test Base.invokelatest(<:, Vector{Float64}, MConc.MCVec)
+    @test_logs (:warn,) match_mode = :any Core.eval(MConc, :(@implement MCOwn Vector{Any}))   # its own: a warning
+end
