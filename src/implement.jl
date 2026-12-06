@@ -331,16 +331,26 @@ end
 
 # The calls the wrapper's forwarding methods serve at `member` for `Xb` (lowering §2): for each operation without a
 # default and arity, the receiver `Compiled{member}`, the further arguments untyped.
+# The operations of a contract once per function and arity: whether (f, n, v) is new in `done`, added if so. A tuple
+# that holds a function is typed by that function, so a generic call at it (a `Set`'s `in` and `push!`) is compiled
+# again for each operation's function, at each load that makes a membership's records (E-564). The loop compares the
+# parts and is compiled once.
+function _first_op_key!(done::Vector{Any}, @nospecialize(f), n::Int, v::Bool)
+    for i in 1:3:length(done)
+        done[i] === f && done[i + 1]::Int == n && done[i + 2]::Bool == v && return false
+    end
+    push!(done, f); push!(done, n); push!(done, v)
+    return true
+end
+
 function _kept_form_sigs(@nospecialize(member), @nospecialize(Xb))
     out = Tuple{Any,Any}[]
     c = contract(Xb)
     c === nothing && return out
-    done = Set{Tuple{Any,Int,Bool}}()
+    done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        key = (op.f, length(op.args), op.vararg)
-        key in done && continue
-        push!(done, key)
+        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
         ps = Any[i == op.receiver ? Compiled{member} : Any for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Tuple{Core.Typeof(op.f), ps...}))
@@ -364,12 +374,10 @@ function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
     c = contract(Xb)
     c === nothing && return out
     core = Base.unwrap_unionall(member)
-    done = Set{Tuple{Any,Int,Bool}}()
+    done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        key = (op.f, length(op.args), op.vararg)
-        key in done && continue
-        push!(done, key)
+        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
         ps = Any[i == op.receiver ? core : Any for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Base.rewrap_unionall(Tuple{Core.Typeof(op.f), ps...}, member)))
@@ -686,12 +694,10 @@ function _define_fwd!(mod::Module, @nospecialize(member), @nospecialize(Xb), by:
     defined = Method[m]
     c = contract(Xb)
     c === nothing && return defined
-    done = Set{Tuple{Any,Int,Bool}}()
+    done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        key = (op.f, length(op.args), op.vararg)
-        key in done && continue
-        push!(done, key)
+        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
         fref = GlobalRef(parentmodule(op.f), nameof(op.f))
         names = Symbol[nm for (nm, _) in op.args]
         rname = names[op.receiver]
