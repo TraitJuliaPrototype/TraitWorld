@@ -79,7 +79,7 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
-const _CHECKS_KEPT = Dict{Any,Any}()     # (entry instance, build Base) => the closed check kept for it
+const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base) => the closed check kept for it
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
     "unresolved argument to call" => :splat,
@@ -101,8 +101,10 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
     base = _build_base()
     # the check kept between calls for this entry and this build's Base (open issue 258): its code is ended by the
-    # definitions after it, and the code that read the program's members is inferred again at each call
-    keep = get!(() -> CC.ClosedCheck(base), _CHECKS_KEPT, (mi, base))
+    # definitions after it, and the code that read the program's members is inferred again at each call. Kept by the
+    # entry's signature, not its instance: an edit that redefines the entry's method ends the code that reached it,
+    # and keeps the rest
+    keep = get!(() -> CC.ClosedCheck(base), _CHECKS_KEPT, (sig, base))
     errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
     sites = RuntimeSite[]
     used = Set{Int}()

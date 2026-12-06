@@ -280,3 +280,19 @@ walkroot(x::Int) = walkleaf1(x) + walkleaf2(x)
     r = fully_typed(walkroot, (Int,))
     @test isfullytyped(r) && r.complete && r.unread == 0
 end
+
+# The closed check kept per entry between calls: an edit of a function the entry calls, or of the entry itself, is
+# seen by the next call, with the same kept check (open issue 258)
+keptleaf(x::Int) = x + 1
+keptroot(x::Int) = keptleaf(x) * 2
+@testset "the closed check kept between calls" begin
+    @test isfullytyped(fully_typed(keptroot, (Int,)))
+    n = length(TraitWorld._CHECKS_KEPT)
+    @eval keptleaf(x::Int) = Any[x][1] + 1
+    @test !isfullytyped(fully_typed(keptroot, (Int,)))
+    @eval keptroot(x::Int) = keptleaf(x) * 3
+    @test !isfullytyped(fully_typed(keptroot, (Int,)))
+    @eval keptleaf(x::Int) = x + 2
+    @test isfullytyped(fully_typed(keptroot, (Int,)))
+    @test length(TraitWorld._CHECKS_KEPT) == n
+end
