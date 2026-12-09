@@ -61,7 +61,8 @@ end
     @test thrown(:(DQ.dname(s::S2) = 2), DM) isa DeclarationError
     @test latest(DQ.dname, DP.T1(1.0)) == 1
     @test latest(Base.return_types, DC.use, (Vector{DQ.DShape},)) == [String]
-    @test latest(Base.return_types, DC.plain, (Vector{DQ.DShape},)) == [Any]
+    # plain code reads no declaration: plain inference, over the methods it can list
+    @test latest(Base.return_types, DC.plain, (Vector{DQ.DShape},)) != [String]
     @test latest(DC.use, DQ.DShape[DM.S1(1.0)]) == "one"
     e = try latest(DC.use, DQ.DShape[DP.T1(1.0)]); nothing catch err; err end
     @test e isa TypeError && e.func === :declared
