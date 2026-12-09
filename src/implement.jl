@@ -496,7 +496,7 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
-        _package_check_edit(m)           # a method of a checked fully typed module, defined after its end (traits §14.3)
+        _module_mode(m.module) == 0 || _runtime_site(_package_check_edit, m)   # a method of a checked fully typed module, defined after its end (traits §14.3)
         return _check_bounded(m)
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
@@ -664,7 +664,8 @@ function _module_end_hook(m::Module)
             "$kind $(S.name.name) <: $(X.name.name) needs `@implement $(X.name.name) $(S.name.name)` before the end of module $m"))
     end
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3)
-    _package_check_at_end(m)
+    # (the check is the library's tool over any code: reached through a run-time site, W-167)
+    (_module_mode(m) != 0 || haskey(ENV, "JULIA_TW_PACKAGE_CHECK")) && _runtime_site(_package_check_at_end, m)
     return nothing
 end
 

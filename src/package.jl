@@ -45,7 +45,9 @@ function _open_class(@nospecialize(a))
     a isa Core.TypeofVararg && (a = isdefined(a, :T) ? a.T : Any)
     T = CC.widenconst(a)
     T isa Type || return :none
-    T isa DataType && T <: Core.Dynamic && return :set
+    # a box is a concrete type: its calls are settled by Lemma O (the implementation plan §3.4); one that holds a
+    # stand-in holds an open variable
+    T isa DataType && T <: Core.Dynamic && return mentions_standin(T) ? :holds : :none
     _trait_of(T) !== nothing && return :set
     is_standin(T) && return :standin
     (mentions_standin(T) || (!isconcretetype(T) && ccall(:jl_has_open_set, Cint, (Any,), T) != 0)) && return :holds
@@ -152,7 +154,8 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
         return
     end
     # an owner-only function (facts §3): no other package adds a method of it; the check follows it at the open type
-    CC.is_owner_only(F) && return
+    # (a constructor's function is its type's: `Type{S}`)
+    CC.is_owner_only(f isa Type ? Type{f} : F) && return
     # a struct's constructor, or a store, that keeps the value in a slot typed by its trait; a declared field written
     for k in 2:length(args)
         classes[k-1] === :set || continue
@@ -403,7 +406,14 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             frames = V.verify_create_stackframes(e.codeinst, e.stmtidx, parents)
             at = isempty(frames) ? "" : string(" at ", basename(string(frames[1].file)), ":", frames[1].line)
             call = sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))
-            txt = string(e.desc, ": ", call, at)
+            # named at the first frame of the module's own code that reaches it, once there (as `fully_typed` names a
+            # refusal inside Base at the call in the user's code that leads to it)
+            k = findfirst(f -> (mm = _frame_method(f); mm isa Method && _within_module(mm.module, rootmod)), frames)
+            own = k === nothing ? "" : string(" below ", frames[k].func, " (", basename(string(frames[k].file)), ":", frames[k].line, ")")
+            key = (k === nothing ? Symbol(at) : Symbol(frames[k].file), k === nothing ? 0 : Int(frames[k].line), e.desc)
+            key in seen && continue
+            push!(seen, key)
+            txt = string(e.desc, ": ", call, at, own)
             js = entries_of(CC.get_ci_mi(e.codeinst))
             isempty(js) && (js = collect(1:length(sigs)))
             for j in js
@@ -428,7 +438,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             for j in js
                 c = out[idx[j]]
                 if u.kind === :rests_on
-                    x = string("rests on ", u.what)
+                    x = replace(string("rests on ", u.what), r"Opaque\{1\d{5}\}" => "Opaque{…}")
                     x in c.rests_on || push!(c.rests_on, x)
                 else
                     fault!(j, StandInFault(u.standin, u.rule == 16 ? :existential : u.rule == 13 ? :boundary : u.rule == 14 ? :boundary : :needs_method,
@@ -457,6 +467,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     end
     return MethodCheck[out...]
 end
+_frame_method(f) = (li = f.linfo; li isa Core.CodeInstance && (li = CC.get_ci_mi(li)); li isa Core.MethodInstance ? li.def : li)
 _with_result(c::MethodCheck, @nospecialize(r)) =
     MethodCheck(c.method, c.sig, c.vars, c.verdicts, c.faults, c.narrowed, c.rests_on, c.notes, r, c.unhandled)
 
