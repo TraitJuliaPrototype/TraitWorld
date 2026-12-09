@@ -187,12 +187,13 @@ function _declare_signature!(mod::Module, @nospecialize(f), @nospecialize(sig), 
     fm = F.name.module
     fm === mod || throw(DeclarationError("@declare $(_callform(sig)) in $mod: only $(_owner_name(owner(fm))), " *
         "the owner of `$(nameof(f))` ($fm), declares its signatures; declare a function of your own"))
+    sigfree = _free_vars(sig)
     for v in reverse(vars)
-        any(w -> w === v, _free_vars(sig)) && (sig = UnionAll(v, sig))
+        any(w -> w === v, sigfree) && (sig = UnionAll(v, sig))
     end
     for v in _free_vars(rt)
         any(w -> w === v, vars) || throw(DeclarationError("@declare $(_callform(sig)): the result names $v, which is no `where` variable"))
-        any(w -> w === v, _free_vars(sig)) || throw(DeclarationError(
+        any(w -> w === v, sigfree) || throw(DeclarationError(
             "@declare $(_callform(sig)): the result's variable $v occurs in no argument, so no call fixes it"))
     end
     entry = Core.svec(sig, rt, kw, mod, file, line)
