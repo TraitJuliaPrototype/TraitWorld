@@ -30,6 +30,14 @@ macro trait_module(opts...)
             error("@trait_module: an option is facts, bounded, no_pirates or owner_only = true or false; got $o")
         given[o.args[1]] = o.args[2]
     end
+    # a fully typed module runs under `no_pirates` (the design of fully typed packages, rule 12): a pirate is refused,
+    # not followed
+    if fully_typed !== nothing && get(given, :no_pirates, true) == false
+        msg = "@$(fully_typed === :enforce ? "enforce_fully_typed" : "warn_not_fully_typed") @trait_module: a fully typed " *
+              "module runs under `no_pirates` (traits §14.2, rule 12): a pirate's method would change what its checked " *
+              "code runs. Remove `no_pirates = false`"
+        fully_typed === :enforce ? error(msg) : @warn(msg)
+    end
     settings = Any[Expr(:(=), k, get(given, k, true)) for k in (:facts, :bounded, :no_pirates, :owner_only)]
     fully_typed === nothing || push!(settings, Expr(:(=), :fully_typed, fully_typed))
     return esc(Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@compiler_options")),
