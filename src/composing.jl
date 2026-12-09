@@ -311,8 +311,16 @@ function _sets_at(@nospecialize(p), acc::Vector{Any} = Any[], depth::Int = 0)
 end
 
 # whether any argument position of the signature names a trait
-_names_set(@nospecialize(sig)) = (u = Base.unwrap_unionall(sig); u isa DataType &&
-    any(i -> !isempty(_sets_at(u.parameters[i])), 2:length(u.parameters)))
+# (a loop, not a closure over `u`: a closure would capture `u` at its `Type{…}` and be compiled per signature at a load)
+function _names_set(@nospecialize(sig))
+    u = Base.unwrap_unionall(sig)
+    u isa DataType || return false
+    ps = u.parameters
+    for i in 2:length(ps)
+        isempty(_sets_at(ps[i])) || return true
+    end
+    return false
+end
 
 _morespecific(a::Method, b::Method) = ccall(:jl_type_morespecific, Cint, (Any, Any), a.sig, b.sig) != 0
 
