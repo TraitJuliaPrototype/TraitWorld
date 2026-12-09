@@ -74,7 +74,6 @@ end
 ## Base's declared signatures (traits §6.5, §10.4; the design's rules 21 and 22): `==` by two declared signatures, `Bool`
 ## at two `Base.Equatable`s and a `Base.BoolLike` otherwise; a type joins `Equatable` by its owner's membership, checked
 ## against the declarations that name the set
-@static if isdefined(Base, :Equatable)
 module DB
 using TraitWorld
 struct Money; cents::Int; end
@@ -103,5 +102,4 @@ end
     @test DB.same([DB.Money(1), DB.Money(1)], 2) == 1
     # a box of a trait that is no Equatable: `==` has the general declaration's result, `BoolLike`
     @test Base.infer_return_type(DB.eqany, (Vector{DB.Priced}, Vector{DB.Priced})) <: Base.BoolLike
-end
 end

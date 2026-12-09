@@ -25,7 +25,7 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
     Base.:+(a::IntegerLike, b::Int)::IntegerLike
     Base.:-(a::IntegerLike, b::Int)::IntegerLike
     Base.:*(a::IntegerLike, b::Int)::IntegerLike
-    Base.:<(a::IntegerLike, b::Self)::Bool
+    Base.isless(a::IntegerLike, b::Self)::Bool
     Base.:<=(a::IntegerLike, b::Self)::Bool
     Base.one(a::IntegerLike)::Self
     Base.zero(a::IntegerLike)::Self
@@ -37,7 +37,7 @@ end
 
 An integer type's values: arithmetic closed over the type (`n + m`, `n - m`, `n * m` with `m` of the
 same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a value
-known as `IntegerLike` only), comparison, `one(n)`, `zero(n)`, conversion from and to `Int`
+known as `IntegerLike` only), comparison (`isless`, which `n < m` calls, and `<=`), `one(n)`, `zero(n)`, conversion from and to `Int`
 (`oftype(n, 3)`, `Int(n)`; each may raise `InexactError`). Base's members: `Signed` and `Unsigned`
 (`Bool` is neither: `true + true` is an `Int`).
 """ IntegerLike
