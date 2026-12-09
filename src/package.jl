@@ -218,7 +218,7 @@ end
 function _may_return_at_bound(@nospecialize(tt), world::UInt)
     G = _generalize(_unbox(tt))
     G === nothing && return true
-    ct = try Base.code_typed_by_type(G; optimize = false, world) catch; return true end
+    ct = try Base.code_typed_by_type(G; optimize = false, world, interp = _walk_interp(world)) catch; return true end
     isempty(ct) && return true
     return any(p -> p.second !== Union{}, ct)
 end

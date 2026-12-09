@@ -641,8 +641,12 @@ function _depends(@nospecialize(X), @nospecialize(S))
     return true
 end
 
+# The walk's inference: Julia's own, with an ephemeral cache, so that the code it infers at the stand-ins stays out of
+# the session's cache and out of a package's image (traits §14.1, the check leaves nothing in the world)
+_walk_interp(world::UInt) = CC.DefinitionCheckInterpreter(world, _no_hook, nothing)
+_no_hook(interp, @nospecialize(f), argtypes, sv) = nothing
 function _unopt(@nospecialize(T), world::UInt)
-    ct = try Base.code_typed_by_type(T; optimize = false, world) catch; return nothing end
+    ct = try Base.code_typed_by_type(T; optimize = false, world, interp = _walk_interp(world)) catch; return nothing end
     (length(ct) == 1 && ct[1].first isa Core.CodeInfo) || return nothing
     return ct[1].first::Core.CodeInfo
 end

@@ -223,7 +223,7 @@ function propose_declaration(m::Method; check::Union{Nothing,MethodCheck} = noth
     rt = if check !== nothing && check.sig !== nothing
         check.result
     else
-        ct = try Base.code_typed_by_type(cs.sig; optimize = false) catch; Any[] end
+        ct = try Base.code_typed_by_type(cs.sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
         length(ct) == 1 ? ct[1].second : Any
     end
     rt = CC.widenconst(rt)
