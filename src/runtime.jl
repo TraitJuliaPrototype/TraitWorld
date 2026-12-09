@@ -104,6 +104,6 @@ function _set_declared_fields!(@nospecialize(X), mod::Module, names::Vector{Symb
     end
     keys = Any[n in inputs ? vars[findfirst(v -> v.name === n, vars)::Int] : n for n in names]
     # with each field's `@const` flag: the box reads both through `Core.declared_fieldtype` (compiler §4.1)
-    ccall(:jl_set_declared_fields, Cvoid, (Any, Any, Any, Any), X, Core.svec(keys...), Core.svec(types...), Core.svec(consts...))
+    ccall(:jl_set_declared_fields_const, Cvoid, (Any, Any, Any, Any), X, Core.svec(keys...), Core.svec(types...), Core.svec(consts...))
     return nothing
 end
