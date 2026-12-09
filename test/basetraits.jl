@@ -177,3 +177,33 @@ end
     # member) has none: the kept forms' forwarding methods of the two operations tie (lowering §2)
     @test pairs == ["getindex: Compiled, Compiled", "getindex: Dynamic, Dynamic"]
 end
+
+## the length type (traits §10.1; the design of fully typed packages, rule 22): `HasTLength{L}`, `L` fixed by the
+## member; `HasLength = HasTLength{L} where {L <: IntegerLike}`; `IntegerLike`'s contract, arithmetic closed over the type
+module LenType
+using TraitWorld
+@trait_module
+nextlen(x::HasTLength{L}) where {L <: IntegerLike} = length(x) + one(length(x))
+small(x::HasTLength{L}) where {L <: IntegerLike} = length(x) < oftype(length(x), 3)
+twice(x::HasTLength{L}) where {L <: IntegerLike} = length(x) * 2          # mixed with an Int: a value known as IntegerLike
+intlen(x::HasTLength{Int}) = length(x) + 1
+struct BigBag
+    n::BigInt
+end
+Base.length(b::BigBag) = b.n
+TraitWorld.lengthtype(::Type{BigBag}) = BigInt
+@implement HasTLength{BigInt} BigBag
+end
+@testset "BaseTraits: HasTLength, IntegerLike" begin
+    @test [1, 2] isa HasTLength{Int} && [1, 2] isa HasLength && Dict(1 => 2) isa HasLength
+    @test Int <: IntegerLike && UInt8 <: IntegerLike && BigInt <: IntegerLike && !(Bool <: IntegerLike)
+    @test !(Float64 <: IntegerLike)
+    @test LenType.nextlen([1, 2]) === 3 && LenType.small([1]) && LenType.twice([1, 2]) === 4
+    @test LenType.nextlen(LenType.BigBag(big(5))) == 6 && LenType.nextlen(LenType.BigBag(big(5))) isa BigInt
+    @test LenType.BigBag(big(1)) isa HasLength && !(LenType.BigBag(big(1)) isa HasTLength{Int})
+    @test LenType.intlen([1, 2, 3]) === 4
+    # a method for every length type, checked at the box: the length known as `IntegerLike` only
+    @test_throws TraitUseError Core.eval(LenType, :(halved(x::HasTLength{L}) where {L <: IntegerLike} = length(x) / 2.0))
+    # a subtrait asks for an `Int` length
+    @test Indexable{Int} <: HasTLength{Int}
+end

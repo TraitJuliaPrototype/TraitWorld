@@ -13,21 +13,65 @@ import Dates
 
 @trait_module
 
-export HasLength, Iterable, Indexable, MutableIndexable, Resizable, Keyed, Solvable,
-       LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
+export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, MutableIndexable, Resizable, Keyed,
+       Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
 
 # --- the traits ----------------------------------------------------------------------------------
 
-@trait HasLength begin
-    Base.length(c::HasLength)::Int
+@trait IntegerLike begin
+    Base.:+(a::IntegerLike, b::Self)::Self
+    Base.:-(a::IntegerLike, b::Self)::Self
+    Base.:*(a::IntegerLike, b::Self)::Self
+    Base.:+(a::IntegerLike, b::Int)::IntegerLike
+    Base.:-(a::IntegerLike, b::Int)::IntegerLike
+    Base.:*(a::IntegerLike, b::Int)::IntegerLike
+    Base.:<(a::IntegerLike, b::Self)::Bool
+    Base.:<=(a::IntegerLike, b::Self)::Bool
+    Base.one(a::IntegerLike)::Self
+    Base.zero(a::IntegerLike)::Self
+    Base.oftype(a::IntegerLike, n::Int)::Self
+    Base.Int(a::IntegerLike)::Int
 end
 @doc """
-    HasLength
+    IntegerLike
 
-A finite number of items: `length(c)::Int`, expected in constant time. A membership's check verifies
-the result's type, not its value: trait code does not index without bounds checks on a member's
-`length` alone. Not `Base.HasLength`, the value of `Base.IteratorSize`.
-""" HasLength
+An integer type's values: arithmetic closed over the type (`n + m`, `n - m`, `n * m` with `m` of the
+same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a value
+known as `IntegerLike` only), comparison, `one(n)`, `zero(n)`, conversion from and to `Int`
+(`oftype(n, 3)`, `Int(n)`; each may raise `InexactError`). Base's members: `Signed` and `Unsigned`
+(`Bool` is neither: `true + true` is an `Int`).
+""" IntegerLike
+
+"""
+    lengthtype(T::Type) -> Type
+
+The type of `length(x)` for a member `x` of type `T` of `HasTLength`: `Int` unless the member's
+owner defines it (a range over `BigInt`'s owner would define `BigInt`).
+"""
+lengthtype(::Type) = Int
+
+@trait HasTLength{L} begin
+    L = lengthtype(Self)
+    Base.length(c::HasTLength)::L
+end
+@doc """
+    HasTLength{L}
+
+A finite number of items, of the length type `L = lengthtype(Self)`: `length(c)::L`, expected in
+constant time. The member fixes `L`: code compiled for a member knows it exactly (`Int` for an
+`Array`). A membership's check verifies the result's type, not its value: trait code does not index
+without bounds checks on a member's `length` alone. Code that needs an `Int` bounds by
+`HasTLength{Int}`; code for every length type by [`HasLength`](@ref).
+""" HasTLength
+
+"""
+    HasLength = HasTLength{L} where {L <: IntegerLike}
+
+A finite number of items, of any integer-like length type. A method written once for `HasLength`
+is checked with `L` known by `IntegerLike`'s contract only, and serves every member; compiled for a
+member, `L` is concrete. Not `Base.HasLength`, the value of `Base.IteratorSize`.
+"""
+const HasLength = HasTLength{L} where {L <: IntegerLike}
 
 @trait Iterable{T} begin
     T = eltype(Self)
@@ -41,13 +85,13 @@ Base's iteration protocol, with the item type `T = eltype(Self)`. Iteration is r
 the collection unchanged: a single-pass iterator (`eachline`, `Iterators.Stateful`) is no member.
 """ Iterable
 
-@trait Indexable{T} <: HasLength begin
+@trait Indexable{T} <: HasTLength{Int} begin
     T = eltype(Self)
     Base.getindex(c::Indexable, i::Int)::T
     Base.firstindex(c::Indexable)::Int
 end
 @doc """
-    Indexable{T} <: HasLength
+    Indexable{T} <: HasTLength{Int}
 
 Reading by position: `c[i]` is a `T` for `i` in `firstindex(c):firstindex(c)+length(c)-1`. The first
 position is the member's: an offset vector is a member.
@@ -64,20 +108,20 @@ Writing by position: `c[i] = x` for an `x` of the item type keeps the number of 
 reads `x` back.
 """ MutableIndexable
 
-@trait Resizable{T} <: HasLength begin
+@trait Resizable{T} <: HasTLength{Int} begin
     T = eltype(Self)
     Base.resize!(c::Resizable, n::Int)::Any
     Base.push!(c::Resizable, x::T)::Any
 end
 @doc """
-    Resizable{T} <: HasLength
+    Resizable{T} <: HasTLength{Int}
 
 Changing the number of items: `push!(c, x)` adds an item of the item type at the end; `resize!(c, n)`
 for `n ≤ length(c)` keeps the first `n`. Growing without a value is outside the contract (Julia's
 `resize!` grows a `Vector` with undefined items).
 """ Resizable
 
-@trait Keyed{K, V} <: HasLength begin
+@trait Keyed{K, V} <: HasTLength{Int} begin
     K = keytype(Self)
     V = valtype(Self)
     Base.getindex(d::Keyed, k::K)::V
@@ -85,7 +129,7 @@ for `n ≤ length(c)` keeps the first `n`. Growing without a value is outside th
     Base.get(d::Keyed, k::K, default::D)::Union{V, D} where {D}
 end
 @doc """
-    Keyed{K, V} <: HasLength
+    Keyed{K, V} <: HasTLength{Int}
 
 Reading by key: `d[k]` is a `V` where `haskey(d, k)`; `get(d, k, default)` is the value or the default,
 which may be of any type (`get(d, k, nothing)`). Its pairs are iterated through `Iterable`: a
@@ -160,9 +204,11 @@ declared type, as a declared field's read.
 
 # --- Base's types, by Base's abstract types and Base's own methods (lowering §10) ---------------
 
-@implement HasLength AbstractArray
-@implement HasLength AbstractDict
-@implement HasLength AbstractSet
+@implement IntegerLike Signed
+@implement IntegerLike Unsigned
+@implement HasTLength{Int} AbstractArray
+@implement HasTLength{Int} AbstractDict
+@implement HasTLength{Int} AbstractSet
 @implement Iterable{T} AbstractArray{T} where {T}
 @implement Iterable{Pair{K, V}} AbstractDict{K, V} where {K, V}
 @implement Iterable{T} AbstractSet{T} where {T}

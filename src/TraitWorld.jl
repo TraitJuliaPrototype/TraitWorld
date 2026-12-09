@@ -65,8 +65,8 @@ include("surface.jl")
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
 using .BaseTraits
-export HasLength, Iterable, Indexable, MutableIndexable, Resizable, Keyed, Solvable,
-       LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
+export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, MutableIndexable, Resizable, Keyed,
+       Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
 
 # The hooks the runtime and Base call through `invokelatest` or `jl_apply`: precompiled, so that no session
 # compiles them at its first package load (W-121, E-286: `_strict_at_load!` took half of TraitWorld's load)
