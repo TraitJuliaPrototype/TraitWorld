@@ -418,6 +418,9 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
         kind === :public || continue
         c = get(bycheck, m, nothing)
         by = _declared_by(m, f)
+        # a written result over a signature that is not rule 6's declares nothing (refused at the definition in enforce
+        # mode): a rule 6 fault, not a missing declaration
+        by === nothing && _written_result(m) && !isempty(_signature_not_rule6(m.sig)) && (by = :implicit)
         if by === nothing
             why = String[]
             _written_result(m) || push!(why, "its result is not written")
