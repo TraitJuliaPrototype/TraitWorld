@@ -118,23 +118,18 @@ function _contracts_of!(out, @nospecialize(X))
 end
 
 # The declared fields at the trait instance `X` as a constant of the type, (names, types, @const flags): fixed once
-# `X` is declared, as each field's declared type is (compiler §7.1). Ordinary code that inference evaluates where `X`
-# is known, as `_dynamic_field_type` is: it reads what the Compiler reads for a declared field (`declared_field_type`:
-# the TypeName's declared fields, its supertraits' instances, its supertypes'), with no evaluation of a contract's
-# expressions. No generated function: its generator would see a stand-in where the check reads the code and a member
-# where a build compiles it (the design of fully typed packages, rule 7).
-Base.@assume_effects :foldable function _declared_fields(::Type{X}) where {X}
+# `X` is declared, as each field's declared type is (compiler §7.1), so the generator's answer stands. Read as the
+# Compiler reads a declared field (`declared_field_type`: the TypeName's declared fields, its supertraits' instances,
+# its supertypes'), with no evaluation of a contract's expressions, which a generator may not do.
+@generated function _declared_fields(::Type{X}) where {X}
     names, types, consts = Symbol[], Any[], Bool[]
     u = Base.unwrap_unionall(X)
-    comps = u isa DataType && u.name === Base.unwrap_unionall(Core.All).name ? (u.parameters[1]::DataType).parameters : Core.svec(u)
-    for i in 1:length(comps)
-        _fields_in!(names, types, consts, Base.unwrap_unionall(comps[i]), 0)
+    comps = u isa DataType && u.name === Base.unwrap_unionall(Core.All).name ? (u.parameters[1]::DataType).parameters : Any[u]
+    for c in comps
+        _fields_in!(names, types, consts, Base.unwrap_unionall(c), 0)
     end
-    for i in 1:length(types)
-        T = types[i]
-        Base.has_free_typevars(T) && (types[i] = Base.rewrap_unionall(T, X))
-    end
-    return (Tuple(names), Tuple(types), Tuple(consts))
+    types = Any[Base.has_free_typevars(T) ? Base.rewrap_unionall(T, X) : T for T in types]
+    return QuoteNode((Tuple(names), Tuple(types), Tuple(consts)))
 end
 _instantiate(@nospecialize(T), tn::Core.TypeName, c::DataType) =
     ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, tn.wrapper, c.parameters)
