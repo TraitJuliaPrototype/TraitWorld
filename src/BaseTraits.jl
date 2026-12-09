@@ -21,25 +21,22 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
 @trait IntegerLike begin
     Base.:+(a::IntegerLike, b::Self)::Self
     Base.:-(a::IntegerLike, b::Self)::Self
-    Base.:*(a::IntegerLike, b::Self)::Self
     Base.:+(a::IntegerLike, b::Int)::IntegerLike
     Base.:-(a::IntegerLike, b::Int)::IntegerLike
-    Base.:*(a::IntegerLike, b::Int)::IntegerLike
-    Base.isless(a::IntegerLike, b::Self)::Bool
-    Base.:<=(a::IntegerLike, b::Self)::Bool
     Base.one(a::IntegerLike)::Self
     Base.zero(a::IntegerLike)::Self
-    Base.oftype(a::IntegerLike, n::Int)::Self
     Base.Int(a::IntegerLike)::Int
 end
 @doc """
     IntegerLike
 
-An integer type's values: arithmetic closed over the type (`n + m`, `n - m`, `n * m` with `m` of the
-same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a value
-known as `IntegerLike` only), comparison (`isless`, which `n < m` calls, and `<=`), `one(n)`, `zero(n)`, conversion from and to `Int`
-(`oftype(n, 3)`, `Int(n)`; each may raise `InexactError`). Base's members: `Signed` and `Unsigned`
-(`Bool` is neither: `true + true` is an `Int`).
+An integer type's values: addition and subtraction closed over the type (`n + m`, `n - m` with `m`
+of the same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a
+value known as `IntegerLike` only), `one(n)`, `zero(n)`, and conversion to `Int` (`Int(n)`, which may
+raise `InexactError`). Base's members: `Signed` and `Unsigned` (`Bool` is neither: `true + true` is
+an `Int`). Multiplication, comparison and conversion from an `Int` are not operations: each would be a
+method of Base's function at the kept forms with a second argument, which ends plain code that calls
+the function at an abstract type when the library loads (`oftype(::Any, ::Int)`).
 """ IntegerLike
 
 """
