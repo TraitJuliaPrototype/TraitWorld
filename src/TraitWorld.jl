@@ -76,6 +76,8 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
 precompile(_strict_at_load!, (Base.PkgId,))
 precompile(_report_at_load!, (Base.PkgId,))
 precompile(_report_endings!, (Vector{Any},))
+precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package load (gate n75)
+precompile(_ambiguities_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
 precompile(_expand_definition, (Core.SimpleVector, Core.CodeInfo, Module))
