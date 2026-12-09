@@ -17,7 +17,7 @@ Base.Experimental.@compiler_options facts = true
 
 export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, TraitUseError,
        @bounded, @unbounded, check_definitions, classify, @trait_module, compiled_for, Callable,
-       @enforce_fully_typed, @warn_not_fully_typed, fully_typed, isfullytyped, FullyTypedReport,
+       @enforce_fully_typed, @warn_not_fully_typed, fully_typed, isfullytyped, FullyTypedReport, nomethod_counts,
        NotFullyTypedError, AbstractTypeError, @enforce_concrete_only, @warn_on_abstract,
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
        Compiled, erases, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,

@@ -19,13 +19,35 @@ struct RuntimeSite
 end
 
 """
+A call that no method takes at the types it knows (rule 15; traits §14), and who answers for it: the module of the
+frame that holds it, or of the owned frame above it whose call can only raise because of it (lifting). The site is
+named at that frame's line; `call` is the call there, `cause` the failing call below it, then the calls that reach it.
+`stakeholders` are the owners of the failing call's function and argument types: the ones who can act on it.
+"""
+struct NoMethodSite
+    code::Any               # the MethodInstance whose code holds the statement
+    file::Symbol
+    line::Int
+    call::String            # the call at the types it knows (where lifted, the owned frame's call that can only raise)
+    cause::Vector{String}   # the failing call, then the calls that reach it
+    owner::Union{Nothing,Module}   # the module of the frame that answers for it
+    method::Any             # that frame's method
+    stakeholders::Vector{Module}   # the owners of the failing call's function and argument types (Lemma O, facts §3)
+end
+
+"""
     FullyTypedReport
 
 What `fully_typed` found (traits §14): the calls a closed build refuses (`sites`; none for code fully typed when
-closed), the calls no method takes at the types they know (`nomethods`: code that can only raise `MethodError` there;
-none for code fully typed), the calls a build resolves and a session leaves to run time (`session_sites`), the calls
-that select a pirate's method (`pirates`: settled, but a pirate's later change ends the code; strict mode refuses one
-defined later), the entry's result type and, where it is abstract, its root cause.
+closed), the calls a build resolves and a session leaves to run time (`session_sites`), the calls that select a
+pirate's method (`pirates`: settled, but a pirate's later change ends the code; strict mode refuses one defined later),
+the entry's result type and, where it is abstract, its root cause.
+
+The calls no method takes at the types they know, code that can only raise `MethodError` there, in three lists by
+who answers for them (rule 15): `nomethods`, refused (code in `@enforce_fully_typed`, or the program's own: the entry
+method's module and its submodules; none for code fully typed); `nomethods_reported` (code in `@warn_not_fully_typed`);
+`nomethods_elsewhere` (Base's code, a plain package's: each raises the `MethodError` a session raises), counted per
+owner by `nomethod_counts`.
 """
 struct FullyTypedReport
     sig::Any
@@ -37,15 +59,41 @@ struct FullyTypedReport
     pirates::Vector{RuntimeSite}
     refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
     unread::Int               # the signatures the walk had queued and did not read, where it stopped at its bound
-    nomethods::Vector{RuntimeSite}  # the calls no method takes at the types they know, or that are ambiguous there
+    nomethods::Vector{NoMethodSite}            # refused: the calls no method takes at the types they know, or that are ambiguous there
     package::Bool             # the check of a package (`fully_typed(…; package = true)`), not of a program
+    nomethods_reported::Vector{NoMethodSite}   # in code in `@warn_not_fully_typed`
+    nomethods_elsewhere::Vector{NoMethodSite}  # in code of no mode that is not the program's: counted per owner
+end
+
+"""
+    nomethod_counts(report) -> Vector{Pair{Module,Int}}
+
+The calls with no method at the types known that the report counts and does not refuse (`nomethods_elsewhere`), by
+the package that owns their frame, most first (rule 15). Each raises the `MethodError` a session raises.
+"""
+# the package a module belongs to: its outermost module, or the outermost below `Main` for code of the session
+function _owner_package(m::Module)
+    while true
+        p = parentmodule(m)
+        (p === m || p === Main || Base.is_root_module(m)) && return m
+        m = p
+    end
+end
+function nomethod_counts(r::FullyTypedReport)
+    c = Dict{Module,Int}()
+    for s in r.nomethods_elsewhere
+        s.owner === nothing && continue
+        o = _owner_package(s.owner)
+        c[o] = get(c, o, 0) + 1
+    end
+    return sort!(collect(c); by = p -> (-p.second, string(p.first)))
 end
 
 """
     isfullytyped(report; session = false) -> Bool
 
 Whether the code `fully_typed` checked is fully typed when closed: no call a closed build refuses, and no call that
-no method takes at the types it knows. With `session = true`, fully typed in a session too: no call left to run time
+no method takes at the types it knows in code that answers for it (`nomethods`, rule 15). With `session = true`, fully typed in a session too: no call left to run time
 in a session either (traits §14).
 """
 isfullytyped(r::FullyTypedReport; session::Bool = false) =
@@ -56,8 +104,11 @@ isfullytyped(r::FullyTypedReport; session::Bool = false) =
 
 The calls in `f` at `argtypes`, and in what it calls, that a closed build from that signature cannot
 resolve (traits §14, §16), each with its root cause through any number of layers, and the calls that no
-method takes at the types they know (`nomethods`). `f` is fully typed there exactly where both lists are
-empty: it then builds under `juliac --trim`, and the build refuses the calls listed. The check is the
+method takes at the types they know (rule 15). Such a call is refused (`nomethods`) where its frame is in
+`@enforce_fully_typed` or is the program's own code (`f`'s method's module and its submodules), or where a call
+there can only raise because of it; reported (`nomethods_reported`) in `@warn_not_fully_typed`; counted elsewhere
+(`nomethods_elsewhere`, `nomethod_counts`). `f` is fully typed there exactly where the sites and the refused list
+are empty: it then builds under `juliac --trim`, and the build refuses the calls listed. The check is the
 build's own, run in the session with every member the session has: a call on a value known only by its
 trait is resolved by the members. The report lists apart the calls a build resolves and a session leaves
 to run time (`isfullytyped(report; session = true)` asks for none), and the calls that select a pirate's method.
@@ -81,13 +132,13 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     w = _walk(sig, world)
     got = _build_sites(sig, world, w.sites; package)
     got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates,
-                                               String[], w.unread, RuntimeSite[], package)
-    sites, used, refusals, nomethods = got
+                                               String[], w.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[])
+    sites, used, refusals, nm = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the walk's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread,
-                            nomethods, package)
+                            nm[1], package, nm[2], nm[3])
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
@@ -106,8 +157,9 @@ run in the session. Fully typed code is exactly the code with none. Each call is
 names it; where the session's walk found the same call or a call above it (`known`), the site and its
 root cause are the walk's.
 A call that no method takes at the types it knows (the verifier's "no method", traits §14) is listed apart, with the
-calls that reach it.
-Returns the sites, the indices of the `known` sites they name, the refusals' texts and the "no method" sites;
+calls that reach it, by who answers for it (rule 15): refused, reported, elsewhere.
+Returns the sites, the indices of the `known` sites they name, the refusals' texts and the "no method" sites' three
+lists;
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
 function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite}; package::Bool = false)
@@ -122,12 +174,19 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     keep = get!(() -> CC.ClosedCheck(base; package), _CHECKS_KEPT, (sig, base, package))
     errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
     sites = RuntimeSite[]
-    nomethods = RuntimeSite[]
+    nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
     used = Set{Int}()
     refusals = String[]
     seen = Set{Tuple{Symbol,Int,String}}()
     V = CC.TrimVerifier
     for (warn, e) in errors
+        if e isa V.NoMethod
+            # a call that can only raise `MethodError`, by who answers for it (rule 15)
+            warn || push!(refusals, string(e.site.desc, " from statement ",
+                                           sprint(io -> V.verify_print_stmt(io, e.site.codeinfo, e.site.sptypes, e.site.stmtidx))))
+            _nomethod_sites!(nomethods, seen, e, parents)
+            continue
+        end
         warn && continue                       # a call that only raises: the build accepts it
         push!(refusals, e isa V.CallMissing ?
               string(e.desc, " from statement ", sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))) :
@@ -139,21 +198,6 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         (file, line, call) in seen && continue
         push!(seen, (file, line, call))
         code = CC.get_ci_mi(e.codeinst)
-        if startswith(e.desc, "no method")
-            # a call that can only raise `MethodError`: named as the call, at the types it knows, where it is, with
-            # the calls that reach it
-            st = e.codeinfo.code[e.stmtidx]
-            Meta.isexpr(st, :(=)) && (st = st.args[2])
-            ts = Any[V.verify_argtype(a, e.codeinfo, e.sptypes, code) for a in (st::Expr).args[2:end]]
-            call = _callform(Tuple{ts...})
-            cause = String[e.desc]
-            for f in frames[2:end]
-                push!(cause, "reached from $(f.func) at $(f.file):$(f.line)")
-                length(cause) > 6 && break
-            end
-            push!(nomethods, RuntimeSite(:nomethod, code, file, line, call, cause))
-            continue
-        end
         # the walk's site for it: the same call, or the nearest call above it that the walk reported
         # (the build compiles a callee the session leaves to run time, and refuses a call below it).
         # The report then names the call in the user's code, with its root cause
@@ -197,6 +241,45 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
     return sites, used, refusals, nomethods
+end
+
+# A "no method" (rule 15) as the report's sites: one at the statement's frame where that frame answers for it or no
+# owned frame above it does (named as the call at the types it knows, where it is), and one at each owned frame above
+# it whose call can only raise because of it (named as that call, at that line). Each goes to the list of its severity
+function _nomethod_sites!(lists, seen, e, parents)
+    V = CC.TrimVerifier
+    site = e.site
+    code = CC.get_ci_mi(site.codeinst)
+    frames = V.verify_create_stackframes(site.codeinst, site.stmtidx, parents)
+    failing = _callform(Tuple{e.types...})
+    at = isempty(frames) ? "" : " at $(frames[1].file):$(frames[1].line)"
+    stake = Module[m for m in e.recipients if m isa Module]
+    reached = String[]
+    for f in frames[2:end]
+        push!(reached, "reached from $(f.func) at $(f.file):$(f.line)")
+        length(reached) > 5 && break
+    end
+    owner = e.owner isa Method ? e.owner.module : nothing
+    if e.owner_severity > V.NOMETHOD_COUNTED || isempty(e.lifted)
+        file, line = isempty(frames) ? (Symbol("?"), 0) : (Symbol(frames[1].file), Int(frames[1].line))
+        if !((file, line, failing) in seen)
+            push!(seen, (file, line, failing))
+            push!(lists[3 - e.owner_severity], NoMethodSite(code, file, line, failing,
+                  String[string(site.desc, " (", e.why, ")"); reached], owner, e.owner, stake))
+        end
+    end
+    for x in e.lifted
+        (m, file, line, callee, sev) = x
+        call = callee isa Core.MethodInstance ? _callform(callee.specTypes) :
+               callee isa Method ? string(callee.name, "(…)") : string(callee)
+        key = (Symbol(file), Int(line), call)
+        key in seen && continue
+        push!(seen, key)
+        cause = String["the call can only raise `MethodError`: below it, $failing has no method$at";
+                       string(site.desc); reached]
+        push!(lists[3 - sev], NoMethodSite(code, Symbol(file), Int(line), call, cause, m.module, m, stake))
+    end
+    return lists
 end
 
 # the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal
@@ -620,16 +703,14 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
             print(io, "\n      (", _KIND_HINT[s.kind], ")")
         end
         n > 12 && print(io, "\n  … ", n - 12, " more")
-        m = length(r.nomethods)
-        m > 0 && print(io, "\n  ", m, m == 1 ? " call has" : " calls have", " no method at the types known, and can only raise `MethodError`:")
-        for s in first(r.nomethods, 12)
-            print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
-            for (k, c) in enumerate(s.cause)
-                print(io, "\n      ", k == 1 ? "" : "← ", c)
-            end
-            print(io, "\n      (", _KIND_HINT[s.kind], ")")
-        end
-        m > 12 && print(io, "\n  … ", m - 12, " more")
+        _show_nomethods(io, r.nomethods, " no method at the types known, and can only raise `MethodError` (refused):")
+    end
+    _show_nomethods(io, r.nomethods_reported, " no method at the types known, in code in `@warn_not_fully_typed` (reported):")
+    if !isempty(r.nomethods_elsewhere)
+        m = length(r.nomethods_elsewhere)
+        print(io, "\n  ", m, m == 1 ? " call has" : " calls have", " no method at the types known in code of no mode that is not ",
+              "the program's, and raise", m == 1 ? "s" : "", " `MethodError` as in a session (counted; `nomethods_elsewhere` lists them): ")
+        print(io, join(("$(o) $(c)" for (o, c) in nomethod_counts(r)), ", "))
     end
     if !isempty(r.session_sites)
         n = length(r.session_sites)
@@ -653,9 +734,25 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     end
     r.complete || print(io, "\n  (the walk stopped after $(_WALK_BOUND) signatures, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
+function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
+    m = length(xs)
+    m > 0 || return
+    print(io, "\n  ", m, m == 1 ? " call has" : " calls have", what)
+    for s in first(xs, 12)
+        print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
+        for (k, c) in enumerate(s.cause)
+            print(io, "\n      ", k == 1 ? "" : "← ", c)
+        end
+        isempty(s.stakeholders) || print(io, "\n      (the owners of the call's function and argument types: ",
+                                          join(string.(s.stakeholders), ", "), ")")
+        print(io, "\n      (", _KIND_HINT[:nomethod], ")")
+    end
+    m > 12 && print(io, "\n  … ", m - 12, " more")
+end
 Base.show(io::IO, r::FullyTypedReport) =
-    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed)" :
-              "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method)")
+    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed" : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
+          isempty(r.nomethods_reported) ? "" : ", $(length(r.nomethods_reported)) reported",
+          isempty(r.nomethods_elsewhere) ? "" : ", $(length(r.nomethods_elsewhere)) counted elsewhere", ")")
 
 """
     NotFullyTypedError
@@ -696,7 +793,8 @@ function _ft_error(mi::Core.MethodInstance)
     catch
         nothing
     end
-    return r !== nothing && isfullytyped(r) ? nothing : NotFullyTypedError(mi.specTypes, r)
+    # (a "no method" reported in `@warn_not_fully_typed` code warns, in either mode: rule 15)
+    return r !== nothing && isfullytyped(r) && isempty(r.nomethods_reported) ? nothing : NotFullyTypedError(mi.specTypes, r)
 end
 
 # the compiler's check calls this with svec(mi, level, warned, kind, rt) (compiler §2.7)
@@ -713,7 +811,7 @@ function _fully_typed_hook(site::Core.SimpleVector)
         _FT_ERRORS[mi] = err
     end
     err === nothing && return nothing
-    level == 2 && throw(err)
+    level == 2 && (err.report === nothing || !isfullytyped(err.report)) && throw(err)
     _runtime_site(() -> @warn "@warn_not_fully_typed: " * sprint(showerror, err))
     return nothing
 end
