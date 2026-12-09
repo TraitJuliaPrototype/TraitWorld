@@ -260,6 +260,10 @@ function _load_lines(srcs)
     return unique(lines)
 end
 _ref(s) = s[1] === :package ? join(string.(s[3]), ".") : "Main.$(s[3])"
+# a build's driver names the program whose own code asks to be fully typed: the entry method's module (rule 15;
+# compiler §2.7)
+_program_line(ref::String, tt::String) =
+    "isdefined(Base.Compiler, :trim_program!) && Base.Compiler.trim_program!(which($ref, $tt).module)"
 
 function _run_build(driver::String, out::String, kind::Symbol; project, trim::Symbol, keep::Bool)
     dir = dirname(driver)
@@ -338,6 +342,8 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     driver = joinpath(dir, "driver.jl")
     open(driver, "w") do io
         foreach(l -> println(io, l), _load_lines([src]))
+        # the program asks to be fully typed: its own code's calls that no method takes are refused (rule 15)
+        println(io, _program_line(_ref(src), "Tuple{Vector{String}}"))
         # `juliac` builds `Main.main`, marked as the program's entry
         if src[1] !== :package && src[3] === :main
             println(io, "(@main)")
@@ -382,6 +388,9 @@ function make_library(functions, path::AbstractString; project = Base.active_pro
     driver = joinpath(dir, "driver.jl")
     open(driver, "w") do io
         foreach(l -> println(io, l), _load_lines(srcs))
+        for (s, (f, sig)) in zip(srcs, functions)
+            println(io, _program_line(_ref(s), "Tuple{$(join(string.(sig[2]), ", "))$(length(sig[2]) == 1 ? "," : "")}"))
+        end
         foreach(l -> println(io, l), decls)
     end
     return _run_build(driver, abspath(path), :lib; project, trim, keep)
