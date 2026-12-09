@@ -24,6 +24,7 @@ struct BoundaryUse
     line::Int
     mi::Any
     standin::Int          # the stand-in it names, or 0
+    call::Any             # Tuple{typeof(f), argument types…}: the call as the check met it (rule 19 reads a residual's)
 end
 
 mutable struct _BoundaryState
@@ -140,8 +141,9 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
         ks = standins_in(t)
         isempty(ks) || (sk = minimum(ks); break)
     end
-    add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk))
     F = typeof(f)
+    tt = try Tuple{F, wts...} catch; nothing end
+    add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
     callform = _callform(Tuple{F, wts...})
     # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16)
     isop = _is_operation_fn(F)
@@ -343,13 +345,15 @@ walk of rule 7's type tests, each test narrowed and its branch checked again at 
 nothing in the world: its code is dropped at its end.
 """
 function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothing, overrides = Dict{Int,Any}(),
-                        depth::Int = 0, branch::String = "", nopen::Int = 2, strict_base::Bool = false)
+                        depth::Int = 0, branch::String = "", nopen::Int = 2, strict_base::Bool = false,
+                        css::Union{Nothing,Vector{CheckSignature}} = nothing, residuals::Union{Nothing,Vector{Any}} = nothing,
+                        walk::Bool = true, boundary::Bool = true, lists::Tuple = (1,))
     world = Base.get_world_counter()
     out = Vector{Any}(undef, length(ms))
     sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
     assumed = Any[]
     for (i, m) in enumerate(ms)
-        cs = _served_check_signature(m, check_signature(m; overrides))
+        cs = css === nothing ? _served_check_signature(m, check_signature(m; overrides)) : css[i]
         vars = cs.vars
         verdicts = Dict{Int,Symbol}()
         for v in vars
@@ -393,10 +397,11 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         for (warn, e) in errors
             if e isa V.NoMethod
                 lists = (NoMethodSite[], NoMethodSite[], NoMethodSite[])
-                _nomethod_sites!(lists, seen, e, parents)
+                found = (NoMethodSite[], NoMethodSite[], NoMethodSite[])
+                _nomethod_sites!(found, seen, e, parents)
                 js = entries_of(CC.get_ci_mi(e.site.codeinst))
                 isempty(js) && (js = collect(1:length(sigs)))
-                for s in lists[1], j in js
+                for l in lists, s in found[l], j in js
                     fault!(j, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method (", basename(string(s.file)), ":", s.line, ")"), branch))
                 end
                 continue
@@ -435,6 +440,19 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         for u in st.uses
             js = entries_of(u.mi)
             isempty(js) && (js = [j for (j, i) in enumerate(idx) if ms[i] === u.method])
+            # rule 14's residual, kept for rule 19's second net: the entry, the function and the call with each stand-in a
+            # variable of the entry (`V<k>`), so that a package that adds a method at its own types finds the entry
+            if residuals !== nothing && u.kind === :rests_on && u.call !== nothing
+                pat = _generalize(u.call)
+                if pat !== nothing && Base.has_free_typevars(Base.unwrap_unionall(pat))
+                    F = (Base.unwrap_unionall(u.call)::DataType).parameters[1]
+                    f = F isa DataType && isdefined(F, :instance) ? F.instance : F
+                    for j in js
+                        push!(residuals, (ms[idx[j]], f, pat, u.what))
+                    end
+                end
+            end
+            boundary || continue
             for j in js
                 c = out[idx[j]]
                 if u.kind === :rests_on
@@ -461,6 +479,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         CC.closed_drop!(keep, world)
     end
     # rule 7's walk, per entry: the type tests in the module's own code, and what code followed elsewhere rests on
+    walk || return MethodCheck[out...]
     for (j, i) in enumerate(idx)
         c = out[i]
         _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base)
@@ -603,8 +622,10 @@ function _package_check_at_end(M::Module)
     mode == 0 && return nothing
     err = _outside_the_image() do
         t = time()
-        r = check_fully_typed(M; own = true)
+        res = Any[]
+        r = check_fully_typed(M; own = true, residuals = res)
         _WALK_INTERP[] = nothing                    # the walk's code goes with the check
+        _record_residuals!(M, res)                  # rule 14's residual, for the second net of the packages after (rule 19)
         haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods),
             " entries in ", round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r))
         _PACKAGE_CHECKED[M] = true

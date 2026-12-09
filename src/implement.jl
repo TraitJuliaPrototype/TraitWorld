@@ -272,6 +272,7 @@ function _implement_one!(mod::Module, @nospecialize(X), @nospecialize(member), h
     _is_pattern(member) || _record_checks!(X, member, _records_at(X, member, X, how)...)
     push!(_IMPLEMENTED, (Base.unwrap_unionall(member).name, Base.unwrap_unionall(bare(X)).name))
     _is_pattern(member) || Base.invokelatest(_compile_ahead!, inst, member)   # compiling ahead (traits §16)
+    _is_pattern(member) || _net_membership!(mod, inst, member)                # the second net (rule 19)
     return added
 end
 
@@ -504,6 +505,7 @@ function _definition_checks(m::Method, after::Bool)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
         _module_mode(m.module) == 0 || _runtime_site(_package_check_edit, m)   # a method of a checked fully typed module, defined after its end (traits §14.3)
+        _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
         return _check_bounded(m)
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
@@ -624,6 +626,7 @@ end
 # The image hook (compiler §10.1): an image's method that the membership checks refuse stays inactive,
 # with a warning (traits §5.10, §5.11); strict mode's winning pirates too (lowering §13).
 function _image_methods_hook(ms::Vector{Any}, pkg::String)
+    _ambiguities_pending!(ms)            # rule 17: reported after the load
     drop = Any[]
     for m in ms
         m isa Method || continue
@@ -673,6 +676,8 @@ function _module_end_hook(m::Module)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
     (_module_mode(m) != 0 || haskey(ENV, "JULIA_TW_PACKAGE_CHECK")) && _runtime_site(_package_check_at_end, m)
+    # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
+    _net_on() && _runtime_site(_second_net_at_end, m)
     return nothing
 end
 
