@@ -243,6 +243,29 @@ function _unbox(@nospecialize(T), depth::Int = 0)
     return T
 end
 
+# A method that serves an operation for a member is called only within the operation's declared signature (rule 10):
+# its signature met with the operation's (`cput!(c, x)` of `@implement Col{T} Vector{T} where {T}` at
+# `cput!(::Vector{T}, ::T) where {T}`). Its own signature elsewhere.
+function _served_signature(m::Method)
+    _serves_operation(m) || return m.sig
+    F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
+    X = _operation_of(F)
+    X === nothing && return m.sig
+    es = Any[]
+    CC.operation_entries!(es, F, X, 0)
+    for e in es
+        S = (e::Core.SimpleVector)[2]
+        S isa Type || continue
+        Base.has_free_typevars(S) && (S = try Base.rewrap_unionall(S, X) catch; continue end)
+        I = try typeintersect(m.sig, S) catch; continue end
+        (I === Union{} || I isa Union) && continue
+        u = Base.unwrap_unionall(I)
+        (u isa DataType && length(u.parameters) == length((Base.unwrap_unionall(m.sig)::DataType).parameters)) || continue
+        return I
+    end
+    return m.sig
+end
+
 # --- the package check ----------------------------------------------------------------------------------------------
 
 # the methods that serve an operation for a member, defined in `M` at a type that names no set: entries too (the

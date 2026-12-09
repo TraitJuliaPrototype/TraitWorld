@@ -276,9 +276,8 @@ bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) 
 concrete types as written; a vararg as one value. `overrides` replaces the stand-in of the variable numbered `k` (a
 narrowed variable).
 """
-function check_signature(m::Method; overrides = Dict{Int,Any}())
+function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = _served_signature(m))
     b = _SigBuild(overrides)
-    sig = m.sig
     vars = TypeVar[]
     while sig isa UnionAll
         push!(vars, sig.var)
@@ -625,6 +624,16 @@ function _gen(@nospecialize(T), vs, map, depth = 0)
 end
 # whether a test of a type that holds stand-ins depends on them: not true for every instantiation, nor for none
 function _depends(@nospecialize(X), @nospecialize(S))
+    if mentions_standin(S)
+        # a test against a type that holds the same stand-ins (`isa(v, Vector{T})` at `v::Vector{T}`, a declared
+        # result's check): read with each stand-in a variable shared by both sides
+        G = _generalize(Tuple{X, S})
+        G === nothing && return true
+        R = Tuple{A, B} where {B, A <: B}
+        (try G <: R catch; false end) && return false
+        (try typeintersect(G, R) === Union{} catch; false end) && return false
+        return true
+    end
     G = _generalize(X)
     G === nothing && return true
     (G <: S) && return false
@@ -718,7 +727,8 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
                     union!(res.layout, ks)
                     continue
                 end
-                if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && _builtin_test(f, ats) !== nothing
+                if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && (bt = _builtin_test(f, ats)) !== nothing &&
+                   bt[2] !== :independent
                     push!(res.rests, string("a type test, ", _builtin_test(f, ats)[3], ", in ", m.module, ".", loc))
                     continue
                 end
@@ -793,13 +803,13 @@ function _builtin_test(@nospecialize(f), ats)
     if f === isa && ats[2] isa Core.Const && ats[2].val isa Type
         X, S = CC.widenconst(ats[1]), ats[2].val
         k = standin_id(X)
-        _depends(X, S) || return nothing
+        _depends(X, S) || return (0, :independent, "")
         k != 0 && return (k, S, string("isa(", _tstr(X), ", ", S, ")"))
         return (minimum(standins_in(X)), nothing, string("isa(", _tstr(X), ", ", S, ")"))
     elseif f === (<:) && ats[1] isa Core.Const && ats[2] isa Core.Const && ats[1].val isa Type
         A, B = ats[1].val, ats[2].val
         k = standin_id(A)
-        _depends(A, B) || return nothing
+        _depends(A, B) || return (0, :independent, "")
         k != 0 && return (k, B, string(_tstr(A), " <: ", B))
         return (minimum(standins_in(A)), nothing, string(_tstr(A), " <: ", B))
     elseif f === (===)
@@ -831,6 +841,8 @@ function _branch_test!(res::_WalkResult, src, spt, gsrc, i::Int, @nospecialize(c
         gt isa Core.Const && gt.val === ct.val && return
     end
     t = _test_of(src, spt, cond, 0)
+    # a test that holds, or fails, at every type the variables may take is decided by no variable's type
+    t !== nothing && t[2] === :independent && return
     if t === nothing
         # not a type test, or not on a stand-in: a fault only where the condition depends on one
         ks = _slice_standins(src, spt, cond, 0)
