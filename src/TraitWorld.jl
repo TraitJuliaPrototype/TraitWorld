@@ -22,7 +22,8 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
        Compiled, erases, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
-       check_method, propose_declaration, package_entries, PackageCheckError
+       check_method, propose_declaration, package_entries, PackageCheckError,
+       check_added_behaviour, AddedBehaviour, AddedBehaviourError, method_ambiguities
 public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, MethodCheck, StandInFault, StandInVar,
        CheckSignature, SurfaceFault, DeclarationProposal, BoundaryUse
 
@@ -62,6 +63,7 @@ include("buildbase.jl")
 include("standin.jl")
 include("surface.jl")
 include("package.jl")
+include("composing.jl")
 
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
@@ -130,6 +132,9 @@ function __init__()
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
     ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
     pushfirst!(Base.package_callbacks, _check_at_load!)
+    # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
+    push!(Base.package_callbacks, _residuals_load_hook!)
+    push!(Base.package_callbacks, _ambiguities_load_hook!)
 end
 
 # A trimmed build (traits §16; compiler §7.6) defines its program while it loads it, as a session does, but Julia
