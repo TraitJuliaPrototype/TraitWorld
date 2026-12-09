@@ -143,7 +143,7 @@ function _delete_marked!(mod::Module, @nospecialize(X), @nospecialize(body), tvs
 end
 
 # the library's errors of a check (traits §11.3): raised at the user's line
-const _CheckError = Union{ImplementError,TraitUseError,OwnershipError}
+const _CheckError = Union{ImplementError,TraitUseError,OwnershipError,DeclarationError}
 
 "`_implement_vars!`, with a check's error returned for the macro's code to raise at the caller's line."
 function _implement_caught!(mod::Module, traits::Vector{Any}, @nospecialize(body), tvs::Vector{Any},
@@ -495,9 +495,11 @@ function _definition_checks(m::Method, after::Bool)
         es = _take_endings()             # the deep code the definition ended (compiler §10.2)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
+        _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
         return _check_bounded(m)
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
+    _check_declared_method(m)            # a method of a declared function, against its declarations (traits §6.8)
     _strict_on_definition(m, false)      # strict mode: a pirate that would win at a fact (traits §12.3)
     try
         _check_membership_calls(m)
@@ -636,6 +638,7 @@ end
 # is refused at the module's end (traits §5.2).
 function _module_end_hook(m::Module)
     _end_pending_bounded(m)
+    _end_implicit_declarations(m)
     for name in names(m; all = true)
         isdefined(m, name) || continue
         T = try getglobal(m, name) catch; continue end

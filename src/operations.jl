@@ -39,7 +39,8 @@ end
 What [`operations`](@ref) returns: `subject` (the value or type as printed), `kind` (`:value`, `:type`, `:box`,
 `:wrapper`, `:trait`, `:boxtype` for the box's type), `type` (the type whose operations are listed: the object's for a box or a wrapper), `istrait`, `note` (what a box or a wrapper hides; a function's
 signatures), `traits` (one [`TraitOperations`](@ref) a trait, in the order printed), `members` (a trait's declared
-members), `other` (the methods at the type itself, at most the bound) and `more` (how many of those are not listed).
+members), `other` (the methods at the type itself, at most the bound), `more` (how many of those are not listed) and
+`declared` (the declared signatures that take the value at an argument, traits §6.5).
 """
 struct Operations
     subject::String
@@ -51,6 +52,7 @@ struct Operations
     members::Vector{String}
     other::Vector{OperationLine}
     more::Int
+    declared::Vector{OperationLine}
 end
 
 """
@@ -219,7 +221,34 @@ function _subject_operations(subject::String, @nospecialize(S), @nospecialize(bo
                             string(m.name), string(m.file), m.line))
     shown = other[1:min(limit, length(other))]
     return Operations(subject, kind, S === nothing ? box : S, false, note, groups, String[], _method_lines(shown, nothing; sorted = true),
-                      length(other) - length(shown))
+                      length(other) - length(shown), _declared_lines(S === nothing ? box : S))
+end
+
+# The declared signatures that take a value of type `S` at one of their arguments (traits §6.5): a declared function
+# is what fully typed code calls on a value it knows by its trait
+function _declared_lines(@nospecialize(S))
+    out = OperationLine[]
+    S isa Type || return out
+    for f in _declared_functions()
+        for e in _entries(f)
+            e = e::Core.SimpleVector
+            sig = e[1]
+            u = Base.unwrap_unionall(sig)::DataType
+            takes = false
+            for i in 2:length(u.parameters)
+                p = u.parameters[i]
+                Base.isvarargtype(p) && (p = Base.unwrapva(p))
+                A = Base.rewrap_unionall(p, sig)
+                A === Any && continue                 # an untyped argument takes every value: not listed per value
+                (A isa Type && S <: A) && (takes = true; break)
+            end
+            takes || continue
+            t = _written_decl(f, sig, e[2])
+            any(l -> l.text == t, out) || push!(out, OperationLine(t, string(e[4]), "", nothing))
+        end
+    end
+    sort!(out; by = l -> l.text)
+    return out
 end
 
 _method_function(m::Method) = (ft = Base.unwrap_unionall(m.sig).parameters[1]; ft isa DataType && isdefined(ft, :instance) ? ft.instance : nothing)
@@ -269,7 +298,7 @@ function _trait_operations(@nospecialize(X))
     n = length(members)
     note = _is_all(X) ? "an intersection: a member of each of " * join((_shown(bare(C)) for C in comps), ", ") :
            "a trait with $(n == 0 ? "no" : n) declared member$(n == 1 ? "" : "s")"
-    return Operations(_shown(X), :trait, X, true, note, groups, members, OperationLine[], 0)
+    return Operations(_shown(X), :trait, X, true, note, groups, members, OperationLine[], 0, _declared_lines(X))
 end
 
 # one trait's group: the contract's operations and fields as written, and the methods at the trait
@@ -533,6 +562,11 @@ function Base.show(io::IO, ::MIME"text/plain", ops::Operations)
         for m in ops.members
             print(io, "\n    ", m)
         end
+    end
+    if !isempty(ops.declared)
+        print(io, "\n\n")
+        printstyled(io, "declared functions"; bold = true)
+        _print_lines(io, ops.declared, "    ", 0)
     end
     if !isempty(ops.other) || ops.more > 0
         print(io, "\n\n")

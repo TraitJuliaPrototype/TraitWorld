@@ -1,0 +1,542 @@
+# Declared signatures (traits §6.5, §6.8, §12.2; compiler §6.8, §10.1; the design of fully typed packages, rules 5,
+# 10 and 22). A function's owner declares `f(a::T, …)::R where {…}`, one per form of call, several per function; the
+# entries live on the TypeName of the function's type, where Julia's inference reads them in fully typed code, and a
+# package's image keeps them. Where two entries overlap, the narrower one's result lies within the wider one's. A
+# method another module adds to a declared function lies within an entry, and its result is checked against the
+# entry's where it is defined: within, disjoint or wider. Refused under `@enforce_fully_typed`, reported under
+# `@warn_not_fully_typed`; for a plain module only a disjoint result is reported, and only where its author sees it.
+
+"""
+    DeclaredSignature
+
+One declared signature of a function (traits §6.5): `f`, the signature `sig` as a tuple type of the function's type
+and its arguments wrapped in the declaration's variables, the result `rt` in the same variables, the keywords `kw` (a
+`NamedTuple` type, or `nothing`), and where it was declared.
+"""
+struct DeclaredSignature
+    f::Any
+    sig::Any
+    rt::Any
+    kw::Any
+    mod::Module
+    file::Symbol
+    line::Int
+end
+
+"""
+    declared_signatures(f) -> Vector{DeclaredSignature}
+
+The signatures declared for the function `f` (traits §6.5), from its type's TypeName, where Julia's inference reads
+them and its package's image keeps them; empty where it has none.
+"""
+function declared_signatures(@nospecialize(f))
+    ds = ccall(:jl_declared_signatures, Any, (Any,), f)
+    out = DeclaredSignature[]
+    ds isa Core.SimpleVector || return out
+    for e in ds
+        e = e::Core.SimpleVector
+        push!(out, DeclaredSignature(f, e[1], e[2], e[3], e[4]::Module, e[5]::Symbol, e[6]::Int))
+    end
+    return out
+end
+_entries(@nospecialize(f)) = (ds = ccall(:jl_declared_signatures, Any, (Any,), f); ds isa Core.SimpleVector ? ds : Core.svec())
+
+# --- the macro -------------------------------------------------------------------------------------------------------
+
+"""
+    @declare f(a::T, b::Int; tol::Float64)::R where {T <: X}
+
+At the top level of the function's own module: declares a signature of `f`, one per form of call (traits §6.5). Its
+types are concrete types, traits and the `where` variables; the result is in the same variables. A function may have
+several declared signatures; where two overlap, the narrower one's result must lie within the wider one's
+(`DeclarationError` otherwise). A name the module has not defined yet becomes a function of it.
+
+In fully typed code a call whose argument types do not settle it (a value known by its trait) is typed by the
+declared signatures it falls under, and checked when it returns: its `TypeError` names the method and the
+declaration. A declared result `Nothing` is not used. A method another module adds lies within a declared signature
+and is checked against its result where it is defined (traits §6.8).
+"""
+macro declare(ex)
+    return esc(_declare_expr(__module__, __source__, ex))
+end
+
+function _declare_expr(mod::Module, src::LineNumberNode, ex)
+    wherevars = Any[]
+    sig = ex
+    while Meta.isexpr(sig, :where)
+        append!(wherevars, sig.args[2:end])
+        sig = sig.args[1]
+    end
+    (Meta.isexpr(sig, :(::)) && length(sig.args) == 2 && Meta.isexpr(sig.args[1], :call)) ||
+        error("@declare: a declared signature is f(a::T, …)::R, with an optional `where`; got $ex")
+    call, result = sig.args[1], sig.args[2]
+    # `f(…)::R where {T}` parses as `f(…)::(R where {T})`: the declaration's `where`
+    while Meta.isexpr(result, :where)
+        append!(wherevars, result.args[2:end])
+        result = result.args[1]
+    end
+    fname = call.args[1]
+    fname isa Symbol ||
+        error("@declare: only the function's owner declares its signatures, at the top level of its module: " *
+              "write `@declare $(Meta.isexpr(fname, :.) ? fname.args[end] isa QuoteNode ? fname.args[end].value : fname : fname)(…)` " *
+              "in the module that defines it; got $fname")
+    pos = Any[]
+    kws = Pair{Symbol,Any}[]
+    for (i, a) in enumerate(call.args[2:end])
+        if Meta.isexpr(a, :parameters)
+            for k in a.args
+                Meta.isexpr(k, :kw) && (k = k.args[1])          # a default is the method's, not the declaration's
+                (Meta.isexpr(k, :(::)) && length(k.args) == 2 && k.args[1] isa Symbol) || k isa Symbol ||
+                    error("@declare: a keyword is name::T: $k")
+                push!(kws, k isa Symbol ? (k => :Any) : (k.args[1] => k.args[2]))
+            end
+            continue
+        end
+        va = Meta.isexpr(a, :...)
+        va && (i == length(call.args) - 1 || error("@declare: only the last argument is a vararg: $call"))
+        b = va ? a.args[1] : a
+        ty = b isa Symbol ? :Any :
+             Meta.isexpr(b, :(::)) && length(b.args) == 2 ? b.args[2] :
+             Meta.isexpr(b, :(::)) && length(b.args) == 1 ? b.args[1] :
+             error("@declare: an argument is name, name::T or ::T: $b")
+        push!(pos, va ? Expr(:curly, :Vararg, ty) : ty)
+    end
+    vars = Any[]
+    binds = Any[]
+    for w in wherevars
+        if w isa Symbol
+            push!(binds, :($w = TypeVar($(QuoteNode(w)))))
+        elseif Meta.isexpr(w, :<:) && length(w.args) == 2 && w.args[1] isa Symbol
+            push!(binds, :($(w.args[1]) = TypeVar($(QuoteNode(w.args[1])), $(w.args[2]))))
+            w = w.args[1]
+        elseif Meta.isexpr(w, :>:) && length(w.args) == 2 && w.args[1] isa Symbol
+            push!(binds, :($(w.args[1]) = TypeVar($(QuoteNode(w.args[1])), $(w.args[2]), Any)))
+            w = w.args[1]
+        elseif Meta.isexpr(w, :comparison) && length(w.args) == 5 && w.args[2] === :<: && w.args[4] === :<:
+            push!(binds, :($(w.args[3]) = TypeVar($(QuoteNode(w.args[3])), $(w.args[1]), $(w.args[5]))))
+            w = w.args[3]
+        else
+            error("@declare: a `where` variable is T, T <: U, T >: L or L <: T <: U: $w")
+        end
+        push!(vars, w)
+    end
+    lib = GlobalRef(@__MODULE__, :_declare_signature!)
+    kwex = isempty(kws) ? nothing :
+        :(NamedTuple{$(Tuple(first.(kws))), Tuple{$(last.(kws)...)}})
+    body = Expr(:block, binds...,
+        :($lib($mod, $fname, Tuple{typeof($fname), $(pos...)}, $result, $kwex, TypeVar[$(vars...)],
+               $(QuoteNode(src.file)), $(src.line))))
+    out = Expr(:block)
+    # a name the module has not defined yet: a function of its own
+    isdefined(mod, fname) || push!(out.args, Expr(:function, fname))
+    push!(out.args, Expr(:let, Expr(:block), body), nothing)
+    return out
+end
+
+# --- the declaration ------------------------------------------------------------------------------------------------
+
+# The fully typed mode of a module, 0 off, 1 warn, 2 enforce (compiler §2.7), and of a method (its own, else its
+# module's)
+function _module_mode(m::Module)
+    o = ccall(:jl_get_module_trait_options, Cint, (Any,), m)
+    return (o & 32) != 0 ? 2 : (o & 16) != 0 ? 1 : 0
+end
+_method_mode(m::Method) = Int(ccall(:jl_method_fully_typed, Cint, (Any,), m))
+
+# the entry's relation of arguments and result, `Tuple{R, F, A…}` in the declaration's variables: an entry is narrower
+# than another where its relation lies within the other's
+function _relation(@nospecialize(sig), @nospecialize(rt))
+    vars = TypeVar[]
+    s = sig
+    while s isa UnionAll
+        push!(vars, s.var)
+        s = s.body
+    end
+    r = Tuple{rt, (s::DataType).parameters...}
+    for v in reverse(vars)
+        r = UnionAll(v, r)
+    end
+    return r
+end
+# the relation restricted to the arguments of `I`
+function _relation_at(@nospecialize(sig), @nospecialize(rt), @nospecialize(I))
+    vars = TypeVar[]
+    s = I
+    while s isa UnionAll
+        push!(vars, s.var)
+        s = s.body
+    end
+    a = Tuple{Any, (s::DataType).parameters...}
+    for v in reverse(vars)
+        a = UnionAll(v, a)
+    end
+    return typeintersect(_relation(sig, rt), a)
+end
+
+"""
+    _declare_signature!(mod, f, sig, rt, kw, vars, file, line)
+
+`@declare`'s work (traits §6.5): the declaring module owns `f`; every variable of the result occurs in the signature;
+the entry nests with the entries it overlaps (rule 22); a redeclaration keeps its result. Then the methods `f` has are
+checked against it (rule 10) and the entry is written on `f`'s TypeName (`jl_declare_signature`).
+"""
+function _declare_signature!(mod::Module, @nospecialize(f), @nospecialize(sig), @nospecialize(rt), @nospecialize(kw),
+                             vars::Vector{TypeVar}, file::Symbol, line::Int)
+    F = typeof(f)
+    (F isa DataType && isconcretetype(F)) || throw(DeclarationError("@declare: `$f` is no function"))
+    fm = F.name.module
+    fm === mod || throw(DeclarationError("@declare $(_callform(sig)) in $mod: only $(_owner_name(owner(fm))), " *
+        "the owner of `$(nameof(f))` ($fm), declares its signatures; declare a function of your own"))
+    for v in reverse(vars)
+        any(w -> w === v, _free_vars(sig)) && (sig = UnionAll(v, sig))
+    end
+    for v in _free_vars(rt)
+        any(w -> w === v, vars) || throw(DeclarationError("@declare $(_callform(sig)): the result names $v, which is no `where` variable"))
+        any(w -> w === v, _free_vars(sig)) || throw(DeclarationError(
+            "@declare $(_callform(sig)): the result's variable $v occurs in no argument, so no call fixes it"))
+    end
+    entry = Core.svec(sig, rt, kw, mod, file, line)
+    _check_nesting(f, sig, rt, kw)
+    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, entry)
+    # the methods defined before the declaration: each checked against it, as one defined after it is
+    for m in methods(f)
+        m = m::Method
+        m.sig == sig && continue
+        r = _declared_verdicts(m, Core.svec(entry))
+        for v in r
+            _act_on(v, m; at_declaration = true)
+        end
+    end
+    _note_declared!(f)
+    return nothing
+end
+
+# Rule 22: an entry nests with each entry it overlaps (the narrower one's result within the wider one's, at the
+# arguments both take); an entry at the same signature and keywords keeps its result
+function _check_nesting(@nospecialize(f), @nospecialize(sig), @nospecialize(rt), @nospecialize(kw))
+    for d in _entries(f)
+        d = d::Core.SimpleVector
+        dsig, drt = d[1], d[2]
+        I = typeintersect(sig, dsig)
+        I === Union{} && continue
+        if sig == dsig && (kw === d[3] || (kw !== nothing && d[3] !== nothing && kw == d[3]))
+            _relation(sig, rt) == _relation(dsig, drt) && return nothing
+            throw(DeclarationError("@declare $(_written_decl(f, sig, rt)): `$(nameof(f))` is declared at this signature " *
+                "with the result $drt ($(d[4]), $(basename(string(d[5]))):$(d[6])); a declared result is fixed once declared: " *
+                "code compiled with it asserts it"))
+        end
+        E, D = _relation(sig, rt), _relation(dsig, drt)
+        if sig <: dsig
+            E <: D && continue
+        elseif dsig <: sig
+            D <: E && continue
+        else
+            RE, RD = _relation_at(sig, rt, I), _relation_at(dsig, drt, I)
+            (RE <: RD || RD <: RE) && continue
+        end
+        throw(DeclarationError("@declare $(_written_decl(f, sig, rt)): it overlaps $(_written_decl(f, dsig, drt)) " *
+            "($(d[4]), $(basename(string(d[5]))):$(d[6])), and their results do not nest where both apply: the narrower " *
+            "signature's result lies within the wider one's (rule 22). Declare a result within $drt, or a signature " *
+            "that does not overlap"))
+    end
+    return nothing
+end
+
+# a declared signature as written: `f(::A, ::B)::R where {T <: X}`
+_written_decl(@nospecialize(f), @nospecialize(sig), @nospecialize(rt)) =
+    sprint(Base.show_declared_signature, nameof(f), sig, rt)
+
+# --- rule 10: a method against the declared signatures ---------------------------------------------------------------
+
+"""
+One verdict of a method of a declared function against a declared signature (traits §6.8): `kind` is `:within`,
+`:wider` (its result, inferred where both apply, is wider than the declared one), `:disjoint` (it never returns
+within the declared result), `:outside` (another module's method in no declared signature) or `:owner` (another
+module's method at a position the declaration fixes to a concrete type, which only the function's owner fills).
+`rt` is the method's inferred result there, `declared` the declared result.
+"""
+struct DeclaredVerdict
+    method::Method
+    kind::Symbol
+    sig::Any
+    rt::Any
+    declared::Any
+    entry::Core.SimpleVector
+end
+
+# the signature of a method for the declaration's check: its positional part (a keyword call's, `kwcall`'s method)
+function _positional_sig(m::Method)
+    u = Base.unwrap_unionall(m.sig)
+    u isa DataType || return nothing
+    ps = u.parameters
+    isempty(ps) && return nothing
+    if ps[1] === typeof(Core.kwcall)
+        length(ps) >= 3 || return nothing
+        return Base.rewrap_unionall(Tuple{ps[3:end]...}, m.sig)
+    end
+    return m.sig
+end
+
+# whether the method's function is its definer's own: the same owner (joint owners count)
+function _owners_method(m::Method, @nospecialize(f))
+    fm = typeof(f).name.module
+    return owns(owner(m.module), owner(fm))
+end
+
+"The verdicts of the method `m` against the entries `es` it overlaps (rule 10): one for each, or `:outside`."
+function _declared_verdicts(m::Method, es::Core.SimpleVector)
+    out = DeclaredVerdict[]
+    msig = _positional_sig(m)
+    msig === nothing && return out
+    u = Base.unwrap_unionall(msig)::DataType
+    F = u.parameters[1]
+    (F isa DataType && isdefined(F, :instance)) || return out
+    f = F.instance
+    own = _owners_method(m, f)
+    # a keyword call's method (`kwcall`): its signature only; its result is its positional method's, checked there
+    iskw = msig !== m.sig
+    within_some = false
+    world = Base.get_world_counter()
+    for e in es
+        e = e::Core.SimpleVector
+        esig = e[1]
+        s = typeintersect(msig, esig)
+        s === Union{} && continue
+        msig <: esig && (within_some = true)
+        if !own && msig <: esig && !_method_names_open_position(m, msig, esig)
+            push!(out, DeclaredVerdict(m, :owner, s, nothing, e[2], e))
+            continue
+        end
+        declared = CC.declared_result_at(esig, e[2], s)
+        if iskw
+            msig <: esig && push!(out, DeclaredVerdict(m, :within, s, nothing, declared, e))
+            continue
+        end
+        # (a keyword method's body is inferred through its kwcall method: the positional method's result is its result)
+        rt = _infer_new_method(m, s, world)
+        kind = rt <: declared ? :within :
+               typeintersect(rt, declared) === Union{} ? :disjoint : :wider
+        push!(out, DeclaredVerdict(m, kind, s, rt, declared, e))
+    end
+    if !within_some && !own && !isempty(es)
+        push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
+    end
+    return out
+end
+
+# Rule 10's "who": a method of another module's declared function names one of its definer's own types at a position
+# the declaration leaves open (a trait, a variable, an untyped argument); where every such position is concrete in the
+# declaration, only the function's owner adds the method
+function _method_names_open_position(m::Method, @nospecialize(msig), @nospecialize(esig))
+    definer = owner(m.module)
+    mu = Base.unwrap_unionall(msig)::DataType
+    eu = Base.unwrap_unionall(esig)::DataType
+    n = min(length(mu.parameters), length(eu.parameters))
+    for i in 2:n
+        p = mu.parameters[i]
+        q = eu.parameters[i]
+        Base.isvarargtype(q) && (q = Base.unwrapva(q))
+        q isa TypeVar && (q = q.ub)
+        qq = Base.rewrap_unionall(q, esig)
+        (qq isa Type && isconcretetype(qq)) && continue
+        _owns_any(definer, _owners!(Base.IdSet{Any}(), p)) && return true
+    end
+    return false
+end
+
+const _DECLARED_REPORTED = Set{Tuple{Method,Symbol}}()
+
+# What a verdict does, by the definer's mode (traits §6.8): within passes. Under `@enforce_fully_typed` every other
+# verdict refuses the method; under `@warn_not_fully_typed` it is reported. In a plain module a disjoint result is
+# reported where the method's author sees it (while its package is precompiled, or at the prompt), and nothing else:
+# the fully typed caller's check is the net.
+function _act_on(v::DeclaredVerdict, m::Method; at_declaration::Bool = false)
+    v.kind === :within && return nothing
+    # (at a declaration: the owner's own methods by the stricter of the two modes; another module's method exists
+    # already, and is reported, not refused)
+    mode = _method_mode(m)
+    if at_declaration
+        F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
+        mode = _owners_method(m, (F::DataType).instance) ? max(mode, _module_mode(v.entry[4]::Module)) : min(mode, 1)
+    end
+    if mode == 0
+        v.kind === :disjoint || return nothing
+        _author_sees(m) || return nothing
+    end
+    msg = _verdict_message(v)
+    mode == 2 && throw(DeclarationError(msg))
+    (m, v.kind) in _DECLARED_REPORTED && return nothing
+    push!(_DECLARED_REPORTED, (m, v.kind))
+    _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
+    return nothing
+end
+# a plain module's author sees a report while the package is precompiled, or at the prompt (rule 3)
+_author_sees(m::Method) = ccall(:jl_generating_output, Cint, ()) == 1 || Base.moduleroot(m.module) === Main
+
+function _verdict_message(v::DeclaredVerdict)
+    m = v.method
+    e = v.entry
+    F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
+    f = (F::DataType).instance
+    decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
+    where_ = string(_written_method(m), " at ", m.file, ":", m.line, " (", m.module, ")")
+    if v.kind === :outside
+        sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
+        return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
+                      _owner_name(owner(typeof(f).name.module)), ", its owner, adds a form of call (traits §6.8)")
+    elseif v.kind === :owner
+        return string(where_, " lies in ", decl, ", whose arguments are concrete where the method names its own types: ",
+                      "only ", _owner_name(owner(typeof(f).name.module)), ", the function's owner, defines it (traits §6.8)")
+    elseif v.kind === :disjoint
+        return string(where_, " returns ", v.rt, ", outside ", v.declared, ", the declared result of ", decl,
+                      ". Return within ", v.declared, (v.declared === Nothing ? ": end the method with `nothing`" : ""), " (traits §6.8)")
+    else
+        return string(where_, " infers its result as ", v.rt, ", wider than ", v.declared, ", the declared result of ", decl,
+                      ". Write the method's result (`::", v.declared, "`), or fix the inference (traits §6.8)")
+    end
+end
+
+# Rule 10 in the definition hook (compiler §10.1), before the method enters the table: a method of a declared function
+# is checked against the entries it overlaps
+function _check_declared_method(m::Method)
+    msig = _positional_sig(m)
+    msig === nothing && return nothing
+    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+    F isa DataType || return nothing
+    isdefined(F.name, :declared) || return nothing
+    es = getfield(F.name, :declared)::Core.SimpleVector
+    for v in _declared_verdicts(m, es)
+        _act_on(v, m)
+    end
+    return nothing
+end
+
+# The implicit form (rule 5): in a module in a fully typed mode, a method of the module's own exported or `public`
+# function written with its result declares its signature, where no declared signature contains it
+function _implicit_declaration!(m::Method)
+    _method_mode(m) == 0 && return nothing
+    isdefined(m, :declared_result) || return nothing
+    rt = m.declared_result
+    (rt isa Type || rt isa TypeVar) || return nothing
+    u = Base.unwrap_unionall(m.sig)
+    (u isa DataType && !isempty(u.parameters)) || return nothing
+    F = u.parameters[1]
+    (F isa DataType && isdefined(F, :instance) && F.name.module === m.module) || return nothing
+    f = F.instance
+    nm = nameof(f)
+    Base.ispublic(m.module, nm) || return nothing
+    for e in _entries(f)
+        m.sig <: (e::Core.SimpleVector)[1] && return nothing
+    end
+    _check_nesting(f, m.sig, rt, nothing)
+    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, nothing, m.module, m.file, Int(m.line)))
+    _note_declared!(f)
+    return nothing
+end
+
+# At a module's end (compiler §10.1): the implicit declarations of the methods defined before their function was
+# declared `public` or exported
+function _end_implicit_declarations(mod::Module)
+    _module_mode(mod) == 0 && return nothing
+    for name in names(mod)
+        isdefined(mod, name) || continue
+        f = try getglobal(mod, name) catch; continue end
+        (f isa Function && typeof(f).name.module === mod) || continue
+        for m in methods(f)
+            m = m::Method
+            m.module === mod && _implicit_declaration!(m)
+        end
+    end
+    return nothing
+end
+
+# --- the session's list of declared functions, the report, the hint -----------------------------------------------
+
+# the functions declared in this session; an image's are found by a walk over the methods (`_declared_functions`)
+const _DECLARED_HERE = IdDict{Any,Nothing}()
+_note_declared!(@nospecialize(f)) = (_DECLARED_HERE[f] = nothing; nothing)
+
+"Every function with declared signatures: those of this session, and those an image declared, by a walk of the methods."
+function _declared_functions()
+    seen = IdDict{Any,Nothing}()
+    for f in keys(_DECLARED_HERE)
+        seen[f] = nothing
+    end
+    Base.visit(Core.methodtable) do m
+        m isa Method || return
+        u = Base.unwrap_unionall(m.sig)
+        (u isa DataType && !isempty(u.parameters)) || return
+        F = u.parameters[1]
+        (F isa DataType && isdefined(F, :instance) && isdefined(F.name, :declared)) || return
+        seen[F.instance] = nothing
+    end
+    return collect(keys(seen))
+end
+
+"""
+    DeclaredReport
+
+What [`check_declared`](@ref) returns: the module, the count of its methods within every declared signature they
+fall under, and the verdicts that are not (`faults`), each a `DeclaredVerdict`.
+"""
+struct DeclaredReport
+    mod::Module
+    within::Int
+    faults::Vector{DeclaredVerdict}
+end
+function Base.show(io::IO, ::MIME"text/plain", r::DeclaredReport)
+    print(io, "check_declared(", r.mod, "): ", r.within, " method", r.within == 1 ? "" : "s", " within their declared signatures, ",
+          length(r.faults), " not")
+    for v in r.faults
+        print(io, "\n  - ", v.kind, ": ", _verdict_message(v))
+    end
+end
+
+"""
+    check_declared(M::Module) -> DeclaredReport
+
+Every method `M` (and its submodules) defines of a declared function, against the declared signatures it falls under
+(traits §6.8): within, wider, disjoint, outside every declared signature, or at a position only the function's owner
+fills. For any module, a plain one too: what a plain package's author sees where the library is loaded while the
+package is precompiled, and what the definition hook refuses or reports in a fully typed module.
+"""
+function check_declared(M::Module)
+    within = 0
+    faults = DeclaredVerdict[]
+    for f in _declared_functions()
+        es = _entries(f)
+        for m in methods(f)
+            m = m::Method
+            (m.module === M || _within_module(m.module, M)) || continue
+            # the declarations' own methods: those whose signature is an entry (the implicit form) are their declaration
+            vs = _declared_verdicts(m, es)
+            bad = false
+            for v in vs
+                v.kind === :within || (push!(faults, v); bad = true)
+            end
+            bad || (within += 1)
+        end
+    end
+    return DeclaredReport(M, within, faults)
+end
+function _within_module(m::Module, M::Module)
+    while true
+        m === M && return true
+        p = parentmodule(m)
+        p === m && return false
+        m = p
+    end
+end
+
+"""
+The hint where a declared result fails its check (traits §6.5, §11.4): Base's message names the call, the method and
+the declaration; the hint gives the fix.
+"""
+function _declared_result_hint(io::IO, ex::TypeError)
+    ex.func === :declared || return nothing
+    T = ex.expected
+    print(io, "\n  The method breaks the declaration: fully typed code took its result from the declared signature. ",
+          "Return within ", T, T === Nothing ? " (end the method with `nothing`)" : "",
+          ", or write the method's result; `check_declared(M)` lists the methods of a module that break a declaration.")
+    return nothing
+end

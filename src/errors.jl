@@ -97,6 +97,12 @@ end
 
 _short_type(@nospecialize(T)) = sprint(show, T; context = :compact => true)
 
+"A declared signature, or a method of a declared function that breaks one (traits §6.5, §6.8)."
+struct DeclarationError <: Exception
+    msg::String
+end
+Base.showerror(io::IO, e::DeclarationError) = print(io, "DeclarationError: ", e.msg)
+
 "A use outside the contract where the contract is required (traits §7.3, §11.3)."
 struct TraitUseError <: Exception
     msg::String

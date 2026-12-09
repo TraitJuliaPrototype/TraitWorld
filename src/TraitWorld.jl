@@ -20,7 +20,8 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        @enforce_fully_typed, @warn_not_fully_typed, fully_typed, isfullytyped, FullyTypedReport,
        NotFullyTypedError, AbstractTypeError, @enforce_concrete_only, @warn_on_abstract,
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
-       Compiled, erases, check_at_box, operations
+       Compiled, erases, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
+       check_declared, DeclaredReport, DeclarationError
 
 # Intersections All{X, Y, …} (traits §3.6): Core does not export the name, and the library does,
 # so a module that also uses DataAPI's `All` qualifies one of them (open issue 148)
@@ -45,6 +46,7 @@ include("atbox.jl")
 include("scope.jl")
 include("callable.jl")
 include("fullytyped.jl")
+include("declared.jl")
 include("hints.jl")
 include("operations.jl")
 include("strict.jl")
@@ -111,6 +113,8 @@ function __init__()
     _runtime_site(Base.Experimental.register_error_hint, _method_error_hint, MethodError)
     # and where a `Callable`'s result fails its check (traits §9)
     _runtime_site(Base.Experimental.register_error_hint, _callable_result_hint, TypeError)
+    # and where a declared result fails its check (traits §6.5)
+    _runtime_site(Base.Experimental.register_error_hint, _declared_result_hint, TypeError)
     # strict mode (traits §12.3): JULIA_TW_STRICT=1, the report after each package load
     _strict_init!()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load
