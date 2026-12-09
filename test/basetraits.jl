@@ -178,14 +178,41 @@ end
     @test pairs == ["getindex: Compiled, Compiled", "getindex: Dynamic, Dynamic"]
 end
 
+# A kept form's forwarding method has the operation's declared signature (lowering §2): a further argument declared
+# `Self` is typed by the trait, so that the method takes no call outside the declaration and ties with no method of the
+# function at a non-member (`isless(::Any, ::Missing)`)
+module FwdSig
+using TraitWorld
+@trait_module
+lt69(a, ::Missing) = false
+@trait Ord69 begin
+    lt69(a::Ord69, b::Self)::Bool
+end
+struct O69; v::Int; end
+lt69(a::O69, b::O69) = a.v < b.v
+@implement Ord69 O69
+end
+@testset "a kept form's forwarding method: the declared signature" begin
+    for K in (Dynamic, Compiled)
+        m = only(filter(m -> Base.unwrap_unionall(m.sig).parameters[2] <: K, collect(methods(FwdSig.lt69))))
+        @test Base.unwrap_unionall(m.sig).parameters[3] === FwdSig.Ord69
+    end
+    @test isempty(Test.detect_ambiguities(FwdSig))
+    d = Dynamic{FwdSig.Ord69}(FwdSig.O69(1))
+    @test FwdSig.lt69(d, FwdSig.O69(2)) === true
+    @test FwdSig.lt69(d, missing) === false            # Base's-shaped method at a non-member, no tie
+end
+
 ## the length type (traits §10.1; the design of fully typed packages, rule 22): `HasTLength{L}`, `L` fixed by the
 ## member; `HasLength = HasTLength{L} where {L <: IntegerLike}`; `IntegerLike`'s contract, arithmetic closed over the type
 module LenType
 using TraitWorld
 @trait_module
 nextlen(x::HasTLength{L}) where {L <: IntegerLike} = length(x) + one(length(x))
-small(x::HasTLength{L}) where {L <: IntegerLike} = Int(length(x)) < 3
-plus2(x::HasTLength{L}) where {L <: IntegerLike} = length(x) + 2          # mixed with an Int: a value known as IntegerLike
+small(x::HasTLength{L}) where {L <: IntegerLike} = length(x) < oftype(length(x), 3)
+twice(x::HasTLength{L}) where {L <: IntegerLike} = length(x) * 2          # mixed with an Int: a value known as IntegerLike
+plus2(x::HasTLength{L}) where {L <: IntegerLike} = length(x) + 2
+upto(x::HasTLength{L}) where {L <: IntegerLike} = (n = zero(length(x)); while n <= length(x); n += one(n); end; n)
 intlen(x::HasTLength{Int}) = length(x) + 1
 struct BigBag
     n::BigInt
@@ -198,12 +225,26 @@ end
     @test [1, 2] isa HasTLength{Int} && [1, 2] isa HasLength && Dict(1 => 2) isa HasLength
     @test Int <: IntegerLike && UInt8 <: IntegerLike && BigInt <: IntegerLike && !(Bool <: IntegerLike)
     @test !(Float64 <: IntegerLike)
-    @test LenType.nextlen([1, 2]) === 3 && LenType.small([1]) && LenType.plus2([1, 2]) === 4
+    @test LenType.nextlen([1, 2]) === 3 && LenType.small([1]) && LenType.twice([1, 2]) === 4 && LenType.plus2([1, 2]) === 4
+    @test LenType.upto([1, 2]) === 3 && LenType.upto(LenType.BigBag(big(2))) == 3
     @test LenType.nextlen(LenType.BigBag(big(5))) == 6 && LenType.nextlen(LenType.BigBag(big(5))) isa BigInt
     @test LenType.BigBag(big(1)) isa HasLength && !(LenType.BigBag(big(1)) isa HasTLength{Int})
     @test LenType.intlen([1, 2, 3]) === 4
     # a method for every length type, checked at the box: the length known as `IntegerLike` only
-    @test_throws TraitUseError Core.eval(LenType, :(halved(x::HasTLength{L}) where {L <: IntegerLike} = length(x) * 2))
+    @test_throws TraitUseError Core.eval(LenType, :(halved(x::HasTLength{L}) where {L <: IntegerLike} = length(x) / 2.0))
     # a subtrait asks for an `Int` length
     @test Indexable{Int} <: HasTLength{Int}
+    # the traits are Base's, declared in its image (traits §10.4); BaseTraits exports them
+    @test IntegerLike === Base.IntegerLike && HasTLength === Base.HasTLength && lengthtype === Base.lengthtype
+    @test parentmodule(only(filter(m -> m.sig <: Tuple{typeof(oftype), Dynamic, Any}, collect(methods(oftype))))) === Base
+end
+
+# A range of a wide integer type is a member of `HasTLength{Int}` through `AbstractArray`, and its check fails at
+# first use (traits §10.1): its `length` is its element type, outside `Int`
+@testset "BaseTraits: a wide range's check at HasTLength{Int} fails at first use" begin
+    r = Base.OneTo(Int128(3))
+    @test r isa HasTLength{Int}                       # the membership, by AbstractArray; `isa` runs no check
+    @test_throws ImplementError LenType.intlen(r)
+    @test_throws ImplementError LenType.nextlen(UInt(1):UInt(3))
+    @test LenType.intlen(Base.OneTo(3)) === 4          # an `Int` range passes
 end

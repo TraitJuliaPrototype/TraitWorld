@@ -566,25 +566,14 @@ function _kept_answers(@nospecialize(f))
     return any(m -> m.sig == sig, methods(f))
 end
 
-"what `_equation_value` answers where no equation of the trait instance or a supertrait names the function"
-struct NoEquation end
-
-"""
-    _equation_value(f, X) -> the parameter's value, or NoEquation()
-
-The value at the trait instance `X` of the parameter that an equation `P = f(Self)` of `X` or of a supertrait defines.
-Each `@trait` adds its method at its exact instances, `Type{X{P…}}`, so the methods of two traits never meet; it
-compares `f` with its equations' functions and asks its supertraits' instances in order. An intersection asks its
-components in order. Every step is a call at constant types, so the value folds where the code is compiled.
-"""
-_equation_value(f::F, ::Type{X}) where {F, X} =
-    X isa DataType && X.name === _ALL_NAME ? _equation_value_first(f, X.parameters[1]) : NoEquation()
-const _ALL_NAME = Base.unwrap_unionall(Core.All).name     # (a signature at `All{C}` with `C` free is at `C`)
-_equation_value_first(f::F, ::Type{Tuple{}}) where {F} = NoEquation()
-function _equation_value_first(f::F, ::Type{C}) where {F, C <: Tuple}
-    v = _equation_value(f, fieldtype(C, 1))
-    return v isa NoEquation ? _equation_value_first(f, Base.tuple_type_tail(C)) : v
-end
+# `_equation_value(f, X)` and `NoEquation` are Base's (`base/declared.jl`), since Base's own sets with an equation
+# (`HasTLength{L}`, `L = lengthtype(Self)`) answer through the kept forms as a library's trait does: the value at the
+# trait instance `X` of the parameter that an equation `P = f(Self)` of `X` or of a supertrait defines, or
+# `NoEquation()`. Each `@trait` adds its method of Base's function at its exact instances, `Type{X{P…}}`, so the
+# methods of two traits never meet; it compares `f` with its equations' functions and asks its supertraits'
+# instances in order. An intersection asks its components in order. Every step is a call at constant types, so the
+# value folds where the code is compiled.
+import Base: _equation_value, NoEquation
 
 # a trait's method of `_equation_value`: its equations `P = f(Self)`, then its supertraits' instances
 function _equation_value_method(trait::Symbol, params::Vector{Symbol}, bounds::Vector{Any}, supers::Vector{Any},
