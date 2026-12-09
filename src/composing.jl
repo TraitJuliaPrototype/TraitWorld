@@ -436,3 +436,8 @@ function _ambiguities_at_definition!(m::Method)
         "\n  Define that method to resolve it.")
     return nothing
 end
+
+# The load callbacks: the library's tools over any code, reached through a run-time site (W-167), so that the hooks'
+# own code stays in the deep class
+_residuals_load_hook!(pkg = nothing) = (_runtime_site(_residuals_at_load!, pkg); nothing)
+_ambiguities_load_hook!(pkg = nothing) = (_runtime_site(_ambiguities_at_load!, pkg); nothing)

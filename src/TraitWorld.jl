@@ -133,8 +133,8 @@ function __init__()
     ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
     pushfirst!(Base.package_callbacks, _check_at_load!)
     # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
-    push!(Base.package_callbacks, _residuals_at_load!)
-    push!(Base.package_callbacks, _ambiguities_at_load!)
+    push!(Base.package_callbacks, _residuals_load_hook!)
+    push!(Base.package_callbacks, _ambiguities_load_hook!)
 end
 
 # A trimmed build (traits §16; compiler §7.6) defines its program while it loads it, as a session does, but Julia

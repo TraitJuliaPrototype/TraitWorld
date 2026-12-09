@@ -396,7 +396,6 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         seen = Set{Tuple{Symbol,Int,String}}()
         for (warn, e) in errors
             if e isa V.NoMethod
-                lists = (NoMethodSite[], NoMethodSite[], NoMethodSite[])
                 found = (NoMethodSite[], NoMethodSite[], NoMethodSite[])
                 _nomethod_sites!(found, seen, e, parents)
                 js = entries_of(CC.get_ci_mi(e.site.codeinst))
