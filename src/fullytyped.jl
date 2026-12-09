@@ -140,7 +140,12 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         push!(seen, (file, line, call))
         code = CC.get_ci_mi(e.codeinst)
         if startswith(e.desc, "no method")
-            # a call that can only raise `MethodError`: named where it is, with the calls that reach it
+            # a call that can only raise `MethodError`: named as the call, at the types it knows, where it is, with
+            # the calls that reach it
+            st = e.codeinfo.code[e.stmtidx]
+            Meta.isexpr(st, :(=)) && (st = st.args[2])
+            ts = Any[V.verify_argtype(a, e.codeinfo, e.sptypes, code) for a in (st::Expr).args[2:end]]
+            call = _callform(Tuple{ts...})
             cause = String[e.desc]
             for f in frames[2:end]
                 push!(cause, "reached from $(f.func) at $(f.file):$(f.line)")
