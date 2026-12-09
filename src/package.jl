@@ -602,7 +602,7 @@ function _package_check_at_end(M::Module)
     mode == 0 && string(nameof(M)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',') && (mode = 1)
     mode == 0 && return nothing
     t = time()
-    r = check_fully_typed(M; own = true)
+    r = _outside_the_image(() -> check_fully_typed(M; own = true))
     haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods), " entries in ",
         round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r))
     _PACKAGE_CHECKED[M] = true
@@ -610,6 +610,19 @@ function _package_check_at_end(M::Module)
     mode == 2 && throw(PackageCheckError(r))
     _runtime_site(() -> @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r)))
     return nothing
+end
+
+# The check's own code, compiled while a package is precompiled, is the library's, not the package's: it is not recorded
+# for the package's image (traits §14.1, the check leaves nothing in the world), as Julia records none of the code it
+# compiles for a load's validation (`Base.include_package_for_output`)
+function _outside_the_image(f)
+    ccall(:jl_generating_output, Cint, ()) == 0 && return f()
+    ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+    try
+        return f()
+    finally
+        ccall(:jl_set_newly_inferred, Cvoid, (Any,), Base.newly_inferred)
+    end
 end
 
 # A method of a checked module defined after its end (an edit): checked alone, refused in enforce mode (the method goes)
