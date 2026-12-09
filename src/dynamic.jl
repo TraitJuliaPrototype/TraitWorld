@@ -61,8 +61,7 @@ Base.propertynames(d::Dynamic{X}) where {X} = Tuple(_declared_field_names(X))
 # (compiler §7.1), from the declared fields the library writes on the trait's `TypeName` at its
 # declaration (`jl_set_declared_fields`) and its supertraits'. Fixed once `X` is declared, hence
 # foldable.
-Base.@assume_effects :foldable _dynamic_field_type(@nospecialize(X), s::Symbol) =
-    Base.Compiler.declared_field_type(X, s)
+_dynamic_field_type(@nospecialize(X), s::Symbol) = Core.declared_fieldtype(X, s)
 # a declared field's name at the instance: a field named by an input is named by its value (`HasProperty{:ps, R}`)
 _field_name(c::Contract, f::FieldDecl, env) = f.name in c.inputs ? get(env, f.name, nothing) : f.name
 
@@ -117,50 +116,9 @@ function _contracts_of!(out, @nospecialize(X))
     return out
 end
 
-# The declared fields at the trait instance `X` as a constant of the type, (names, types, @const flags): fixed once
-# `X` is declared, as each field's declared type is (compiler §7.1), so the generator's answer stands. Read as the
-# Compiler reads a declared field (`declared_field_type`: the TypeName's declared fields, its supertraits' instances,
-# its supertypes'), with no evaluation of a contract's expressions, which a generator may not do.
-@generated function _declared_fields(::Type{X}) where {X}
-    names, types, consts = Symbol[], Any[], Bool[]
-    u = Base.unwrap_unionall(X)
-    comps = u isa DataType && u.name === Base.unwrap_unionall(Core.All).name ? (u.parameters[1]::DataType).parameters : Any[u]
-    for c in comps
-        _fields_in!(names, types, consts, Base.unwrap_unionall(c), 0)
-    end
-    types = Any[Base.has_free_typevars(T) ? Base.rewrap_unionall(T, X) : T for T in types]
-    return QuoteNode((Tuple(names), Tuple(types), Tuple(consts)))
-end
-_instantiate(@nospecialize(T), tn::Core.TypeName, c::DataType) =
-    ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T, tn.wrapper, c.parameters)
-function _fields_in!(names::Vector{Symbol}, types::Vector{Any}, consts::Vector{Bool}, @nospecialize(c), depth::Int)
-    while c isa DataType && c !== Any
-        tn = c.name
-        if isdefined(tn, :declared_fields)
-            df = tn.declared_fields::Core.SimpleVector
-            ks, ts, ct = df[1]::Core.SimpleVector, df[2]::Core.SimpleVector, contract(c)
-            for k in 1:length(ks)
-                key = ks[k]
-                n = key isa TypeVar ? _instantiate(key, tn, c) : key
-                (n isa Symbol && !(n in names)) || continue
-                T = Base.has_free_typevars(ts[k]) ? _instantiate(ts[k], tn, c) : ts[k]
-                f = ct === nothing ? nothing : findfirst(f -> f.name === (key isa TypeVar ? key.name : key), ct.fields)
-                push!(names, n); push!(types, T); push!(consts, f !== nothing && ct.fields[f].isconst)
-            end
-        end
-        if depth < 8 && ccall(:jl_is_open_set, Cint, (Any,), c) != 0
-            for s in ccall(:jl_supertrait_instances, Any, (Any,), c)::Vector{Any}
-                _fields_in!(names, types, consts, Base.unwrap_unionall(s), depth + 1)
-            end
-        end
-        c = c.super
-    end
-    return nothing
-end
-# the declared type of the field `s` at `X`, or `nothing`; whether it is `@const`: a scan of the constant table, one
-# name at a time, so that at a constant name it folds
-@inline _field_type_at(::Type{X}, s::Symbol) where {X} = _scan_fields(s, _declared_fields(X)[1], _declared_fields(X)[2])
-@inline _const_at(::Type{X}, s::Symbol) where {X} = _scan_fields(s, _declared_fields(X)[1], _declared_fields(X)[3]) === true
-@inline _scan_fields(s::Symbol, ::Tuple{}, ::Tuple{}) = nothing
-@inline _scan_fields(s::Symbol, names::Tuple, vals::Tuple) =
-    s === names[1] ? vals[1] : _scan_fields(s, Base.tail(names), Base.tail(vals))
+# The declared type of the field `s` at the trait instance `X`, or `nothing`; whether it is `@const`: the runtime's
+# answer, `Core.declared_fieldtype` (compiler §4.1; traits §14.1), the set's counterpart of `fieldtype`. A contract is
+# fixed at its declaration, so inference folds it at a constant set and a constant name, with no edge: a box's field
+# read at a constant name is the held object's read and its assertion.
+@inline _field_type_at(::Type{X}, s::Symbol) where {X} = Core.declared_fieldtype(X, s)
+@inline _const_at(::Type{X}, s::Symbol) where {X} = Core.declared_fieldtype(X, s, :const)

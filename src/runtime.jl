@@ -88,7 +88,7 @@ end
 # of the trait's wrapper; a type that names `Self` is recorded as `Any`. A field named by an input
 # parameter (`HasProperty{N, R}`'s `N`) is recorded under that parameter's variable.
 function _set_declared_fields!(@nospecialize(X), mod::Module, names::Vector{Symbol}, tyexs::Vector{Any},
-                               inputs::Vector{Symbol} = Symbol[])
+                               inputs::Vector{Symbol} = Symbol[], consts::Vector{Bool} = fill(false, length(names)))
     w = Base.unwrap_unionall(X).name.wrapper
     vars = TypeVar[]
     s = w
@@ -103,6 +103,7 @@ function _set_declared_fields!(@nospecialize(X), mod::Module, names::Vector{Symb
         push!(types, T isa Type || T isa TypeVar ? T : Any)
     end
     keys = Any[n in inputs ? vars[findfirst(v -> v.name === n, vars)::Int] : n for n in names]
-    ccall(:jl_set_declared_fields, Cvoid, (Any, Any, Any), X, Core.svec(keys...), Core.svec(types...))
+    # with each field's `@const` flag: the box reads both through `Core.declared_fieldtype` (compiler §4.1)
+    ccall(:jl_set_declared_fields, Cvoid, (Any, Any, Any, Any), X, Core.svec(keys...), Core.svec(types...), Core.svec(consts...))
     return nothing
 end

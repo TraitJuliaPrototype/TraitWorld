@@ -486,7 +486,7 @@ function _definition_hook(m::Method, after::Bool)
         _definition_checks(m, after)
         return nothing
     catch e
-        (e isa _CheckError || e isa PirateError) || rethrow()
+        (e isa _CheckError || e isa PirateError || e isa PackageCheckError) || rethrow()
         return e
     end
 end
@@ -496,6 +496,7 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
+        _package_check_edit(m)           # a method of a checked fully typed module, defined after its end (traits §14.3)
         return _check_bounded(m)
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
@@ -662,6 +663,8 @@ function _module_end_hook(m::Module)
         throw(ImplementError(X.name.wrapper, S.name.wrapper,
             "$kind $(S.name.name) <: $(X.name.name) needs `@implement $(X.name.name) $(S.name.name)` before the end of module $m"))
     end
+    # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3)
+    _package_check_at_end(m)
     return nothing
 end
 

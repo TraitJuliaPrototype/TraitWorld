@@ -397,23 +397,26 @@ The rules of a fully typed module, as a report: it refuses nothing. For any modu
 - **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
 - **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
 """
-function check_fully_typed(M::Module; methods::Bool = true)
+function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false)
     faults = SurfaceFault[]
     exempt = String[]
-    checks = MethodCheck[]
     mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
     pms = _package_methods(M)
+    # the entries, all in one closed check of a package (traits §14.3): the module's own and, unless `own`, its
+    # submodules'
+    entries = methods ? package_entries(M; own) : Method[]
+    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base)
+    bycheck = IdDict{Method,MethodCheck}(c.method => c for c in checks)
     for (m, kind) in pms
+        own && m.module !== M && continue
         f = _function_of_method(m)
         if kind === :default
             push!(exempt, string(_callform(m.sig), " at ", _where(m)))
             continue
         end
-        kind in (:public, :foreign) || continue
-        c = methods ? check_method(m; root = M) : nothing
-        c === nothing || push!(checks, c)
         kind === :public || continue
+        c = get(bycheck, m, nothing)
         by = _declared_by(m, f)
         if by === nothing
             why = String[]

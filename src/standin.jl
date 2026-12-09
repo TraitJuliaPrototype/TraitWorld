@@ -51,15 +51,17 @@ methods only.
 function opaque_under(@nospecialize(S), k::Int)
     get!(_UNDER, (S, k)) do
         name = Symbol("Opaque_", k, "_under_", replace(string(S), r"[^A-Za-z0-9]" => "")[1:min(end, 40)])
-        T = try
-            Core.eval(StandIns, :(mutable struct $name <: $S end))
-            Base.invokelatest(getglobal, StandIns, name)
-        catch
-            nothing
-        end
+        T = try _unbound_type(name, S) catch; nothing end
         T === nothing || (_UNDER_OF[T] = (S, k); _set_standin(T))
         T
     end
+end
+# A `mutable struct <: S end` made with no binding (traits §14.1, the check leaves nothing in the world): lowering's
+# builtins, called directly, define no global, so they work while another package's module is closed to evaluation
+function _unbound_type(name::Symbol, @nospecialize(S))
+    T = Core._structtype(StandIns, name, Core.svec(), Core.svec(), Core.svec(), true, 0)
+    Core._setsuper!(T, S)
+    return Core._typebody!(false, T, Core.svec())
 end
 
 "The number of the variable a stand-in stands for, or 0."
@@ -452,38 +454,6 @@ function _place_seeds(@nospecialize(sig), nopen::Int = 2)
     return seeds, vars
 end
 
-const _SINKS = IdDict{Any,Any}()
-_sink(@nospecialize(P)) = get!(() -> Vector{P}(), _SINKS, P)
-const _ENTRY_N = Ref(0)
-
-# The entry the check reads where values are read from a place: it keeps each seed at its place, so that the check
-# counts it as a member, then calls the method at its check signature
-function _make_entry(@nospecialize(sig), seeds)
-    isempty(seeds) && return sig
-    _ENTRY_N[] += 1
-    name = Symbol("entry_", _ENTRY_N[])
-    ps = (sig::DataType).parameters
-    F = ps[1]
-    fx = F isa DataType && isdefined(F, :instance) ? F.instance :
-         (F isa DataType && F <: Type && length(F.parameters) == 1) ? F.parameters[1] : nothing
-    fx === nothing && return sig
-    args = [Symbol("a", i) for i in 2:length(ps)]
-    sargs = [Symbol("s", i) for i in 1:length(seeds)]
-    body = Expr(:block)
-    for (i, (P, M)) in enumerate(seeds)
-        push!(body.args, :(push!($(_sink(P)), $(sargs[i]))))
-    end
-    push!(body.args, :(@noinline $(fx)($(args...))))
-    sigex = vcat([:($(sargs[i])::$(seeds[i][2])) for i in 1:length(seeds)], [:($(args[i - 1])::$(ps[i])) for i in 2:length(ps)])
-    try
-        Core.eval(StandIns, :(@noinline function $name($(sigex...)); $body; end))
-    catch
-        return sig
-    end
-    f = Base.invokelatest(getglobal, StandIns, name)
-    return Tuple{typeof(f), Any[s[2] for s in seeds]..., ps[2:end]...}
-end
-
 # --- the check of a method at its check signature ---------------------------------------------------------------------
 
 """
@@ -548,173 +518,10 @@ function _package_root(mod::Module)
 end
 
 function check_method(m::Method; root::Module = _package_root(m.module), depth::Int = 0, overrides = Dict{Int,Any}(),
-                      branch::String = "", nopen::Int = 2)
-    cs = check_signature(m; overrides)
-    vars = cs.vars
-    verdicts = Dict{Int,Symbol}()
-    for v in vars
-        verdicts[v.k] = v.kind === :trait ? :bounded : v.kind in (:concrete, :count, :contract) ? :none : :parametric
-    end
-    faults = StandInFault[]; narrowed = String[]; rests = String[]; notes = String[]
-    cs.sig === nothing && return MethodCheck(m, nothing, vars, verdicts, faults, narrowed, rests, notes, nothing, join(cs.unhandled, "; "))
-    sig = cs.sig
-    seeds, pvars = _place_seeds(sig, nopen)
-    append!(vars, pvars)
-    for v in pvars; verdicts[v.k] = :parametric; end
-    esig = _make_entry(sig, seeds)
-    result = Any
-    try
-        r = fully_typed_by_type(esig; package = true)
-        result = r.result
-        for s in r.sites
-            txt = string(s.call, isempty(s.cause) ? "" : string(" (", s.cause[end], ")"))
-            push!(faults, StandInFault(_named_standin(txt), :refusal, txt, branch))
-        end
-        for s in r.nomethods
-            push!(faults, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method"), branch))
-        end
-        for (k, what) in _own_raises(esig, root, Set{Int}(v.k for v in pvars))
-            push!(faults, StandInFault(k, :throws, what, branch))
-        end
-    catch err
-        push!(notes, string("the check failed: ", first(sprint(showerror, err), 200)))
-    finally
-        _forget_check!(esig)
-    end
-    # the walk: type tests in the module's own code, and what code followed elsewhere rests on
-    w = _walk_tests(sig, root)
-    append!(rests, w.rests)
-    for f in w.faults
-        push!(faults, StandInFault(f[1], f[2], f[3], branch))
-    end
-    append!(notes, w.notes)
-    # rule 7: each type test narrows the stand-in; its branch is checked at a fresh stand-in under the tested type
-    known = Set{String}(f.what for f in faults)
-    if depth < 2
-        done = Set{Tuple{Int,Any}}()
-        for (k, S, what) in w.tests
-            (k, S) in done && continue
-            push!(done, (k, S))
-            v = findfirst(x -> x.k == k || standin_id(x.standin) == k, vars)
-            v === nothing && (push!(narrowed, string(what, ": not followed (a variable of a place)")); continue)
-            k = vars[v].k
-            for val in _narrowed_standins(S, vars[v])
-                if val === nothing
-                    push!(narrowed, string(what, ": the branch is dead at the variable's bound"))
-                    continue
-                end
-                if val isa String
-                    push!(narrowed, string(what, ": not followed (", val, ")"))
-                    continue
-                end
-                ov = copy(overrides); ov[k] = val
-                c2 = check_method(m; root, depth = depth + 1, overrides = ov, branch = string(what, " → ", _tstr(val)), nopen)
-                n = 0
-                for f in c2.faults
-                    # the faults the branch adds; one that names no variable, or the narrowed stand-in, is the variable's
-                    f.what in known && continue
-                    kk = (f.k == 0 || f.k == standin_id(val)) ? k : f.k
-                    push!(faults, StandInFault(kk, f.kind, f.what, f.branch)); n += 1
-                end
-                for x in c2.rests_on; x in rests || push!(rests, x); end
-                push!(narrowed, string(what, " → ", _tstr(val), ": ", n, " fault", n == 1 ? "" : "s"))
-                append!(narrowed, c2.narrowed)
-            end
-        end
-    end
-    # a layout test met in code followed elsewhere: the variable is read at the immutable stand-in too
-    if depth == 0
-        for k in w.layout
-            v = findfirst(x -> x.k == k, vars)
-            (v === nothing || vars[v].kind !== :open) && continue
-            ov = copy(overrides); ov[k] = OpaqueBits{k}
-            c2 = check_method(m; root, depth = 2, overrides = ov, branch = string("at the immutable stand-in OpaqueBits{", k, "}"), nopen)
-            n = 0
-            for f in c2.faults
-                (f.k == k && !(f.what in known)) || continue
-                push!(faults, f); n += 1
-            end
-            push!(narrowed, string("a test of layout of ", vars[v].name, " → OpaqueBits{", k, "}: ", n, " fault", n == 1 ? "" : "s"))
-        end
-    end
-    unique!(f -> (f.k, f.kind, f.what, f.branch), faults)
-    for f in faults
-        haskey(verdicts, f.k) && verdicts[f.k] === :parametric && (verdicts[f.k] = :fault)
-    end
-    return MethodCheck(m, sig, vars, verdicts, faults, unique!(narrowed), unique!(rests), unique!(notes), result, join(cs.unhandled, "; "))
+                      branch::String = "", nopen::Int = 2, strict_base::Bool = false)
+    return _check_methods([m]; root, depth, overrides, branch, nopen, strict_base)[1]
 end
 
-# In the code the package's check compiled, the module's own calls at an open value that only raise: the generic code
-# they reach raises for every type the variable may take (a cell of one column stored into another, `push!(::Vector{A},
-# ::B)`, raises in `convert`). It needs a method the stand-ins have not: a "no method" in disguise. A raise written on
-# purpose is none, nor a "no method" the verifier names.
-function _own_raises(@nospecialize(esig), root::Module, places::Set{Int})
-    out = Tuple{Int,String}[]
-    world = Base.get_world_counter()
-    base = _build_base()
-    keep = get(_CHECKS_KEPT, (esig, base, true), nothing)
-    keep === nothing && return out
-    ms = Base._methods_by_ftype(esig, 1, world)
-    (ms isa Vector && length(ms) == 1) || return out
-    mi = CC.specialize_method(ms[1]::Core.MethodMatch)
-    _, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
-    cis = IdSet{Any}()
-    for (k, v) in parents
-        push!(cis, k); push!(cis, v[1])
-    end
-    if isdefined(mi, :cache)
-        ci = mi.cache
-        while true
-            ci.owner === keep && push!(cis, ci)
-            isdefined(ci, :next) || break
-            ci = ci.next
-        end
-    end
-    for ci in cis
-        ci isa Core.CodeInstance || continue
-        cmi = CC.get_ci_mi(ci)
-        m = cmi.def
-        m isa Method || continue
-        own = _within_module(m.module, root) && m.module !== StandIns
-        inf = ci.inferred
-        src = inf isa Core.CodeInfo ? inf : inf isa String ? (try Base._uncompressed_ir(ci, inf) catch; nothing end) : nothing
-        src isa Core.CodeInfo || continue
-        sv = src.ssavaluetypes
-        sv isa Vector || continue
-        spt = CC.sptypes_from_meth_instance(cmi)
-        for (i, st) in enumerate(src.code)
-            sv[i] === Union{} || continue
-            Meta.isexpr(st, :(=)) && (st = st.args[2])
-            (Meta.isexpr(st, :call) || Meta.isexpr(st, :invoke)) || continue
-            args = st.head === :invoke ? st.args[2:end] : st.args
-            fT = try CC.argextype(args[1], src, spt) catch; continue end
-            f = fT isa Core.Const ? fT.val : (fT isa DataType && isdefined(fT, :instance)) ? fT.instance : nothing
-            if f === Core.throw_methoderror && length(args) >= 2
-                # the rest of a split over a union of stand-ins: two values of an existential that meet (rule 7, a
-                # trait's open parameter at a place), wherever the statement is (rule 15's stand-in clause)
-                ts = Any[_ci_argtype(a, src, spt, cmi) for a in args[2:end]]
-                bad = _mismatched_standins(ts, world, places)
-                bad === nothing || push!(out, (minimum(standins_in(bad)), string(_callform(bad),
-                    " has no method: two values of an open parameter meet, in ", m.name, " (", basename(string(m.file)), ":", m.line, ")")))
-                continue
-            end
-            own || continue
-            (f === nothing || f isa Core.Builtin || f in _RAISES) && continue
-            f isa Function && startswith(string(nameof(f)), "throw") && continue
-            ts = Any[_ci_argtype(a, src, spt, cmi) for a in args[2:end]]
-            ks = Set{Int}()
-            for t in ts; standins_in(t, ks); end
-            isempty(ks) && continue
-            tt = try Tuple{typeof(f), ts...} catch; continue end
-            # reported where it raises: a callee of the module's own that only raises is reported in its own code
-            cm = try Base._methods_by_ftype(tt, 1, world) catch; nothing end
-            (cm isa Vector && length(cm) == 1 && _within_module((cm[1]::Core.MethodMatch).method.module, root)) && continue
-            push!(out, (minimum(ks), string(_callform(tt), " only raises at the open value, in ", m.name, " (",
-                                             basename(string(m.file)), ":", m.line, ")")))
-        end
-    end
-    return unique!(out)
-end
 # Where a call's types hold a union of stand-ins: a member of the union's product that holds two stand-ins and that no
 # method takes, as a tuple type with the function's type first; else nothing
 function _mismatched_standins(ts::Vector{Any}, world::UInt, places::Set{Int})
@@ -899,7 +706,6 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
                 end
                 continue
             end
-            own && _outside_operation!(res, f, ats, loc)
             isempty(ks) && continue
             if f in _BY_METHODS
                 what = string("a test by methods, ", f, ", at ", _tstr(CC.widenconst(ats[end])), " in ", loc)
@@ -924,10 +730,11 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
             got = try Base._methods_by_ftype(tt, 1, world) catch; nothing end
             # in the module's own code, a call at an open value that a method takes and that only raises: the generic
             # code it reaches raises for every type the variable may take (Base's `+(::T, ::T) where {T <: Number}`
-            # raises `no_op_err` on purpose). It needs a method the stand-in has not: a "no method" in disguise
-            if own && rt === Union{} && got isa Vector && !isempty(got) && !(f in _RAISES) &&
+            # raises `no_op_err` on purpose). It needs a method the stand-in has not: a "no method" in disguise. A raise
+            # on purpose raises at the variable's bound too (rule 7): `error("…", x)`, Base's `sametype_error`
+            if own && rt === Union{} && got isa Vector && !isempty(got) && _may_return_at_bound(tt, world) &&
                !(length(got) == 1 && _within_module((got[1]::Core.MethodMatch).method.module, root))
-                push!(res.faults, (minimum(ks), :throws, string(_callform(tt), " only raises at the open value, in ", loc)))
+                push!(res.faults, (minimum(ks), :throws, string(_callform(tt), " only raises at the open value and may return at its bound, in ", loc)))
                 continue
             end
             (got isa Vector && length(got) == 1) || continue
@@ -942,42 +749,6 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
     return res
 end
 
-# In the module's own code, an operation's call at a value known by a trait with an open parameter (a value read from a
-# place typed `Vector{Column}`), at types that lie in none of the operation's declared signatures: `put3!(c::Col3{T},
-# x::T)` called at `(::Col3, ::Any)`, the cell of one column passed to another. Each value read from the place is opened
-# at a type of its own (rule 7's existential); the call relates two openings the code cannot know equal. A method at
-# `Col3{T}` opens one value, and its check reads the call at one `T`.
-function _outside_operation!(res::_WalkResult, @nospecialize(f), ats, loc)
-    F = typeof(f)
-    _is_operation_fn(F) || return
-    wts = Any[CC.widenconst(a) for a in ats]
-    sets = Any[w for w in wts if !isconcretetype(w) && ccall(:jl_has_open_set, Cint, (Any,), w) != 0]
-    isempty(sets) && return
-    any(w -> w isa UnionAll, sets) || return            # a trait's parameter left open: an existential
-    tt = try Tuple{F, wts...} catch; return end
-    es = Any[]
-    for p in sets
-        CC.operation_entries!(es, F, p, 0)
-    end
-    isempty(es) && return
-    for e in es
-        S = (e::Core.SimpleVector)[2]
-        S isa Type || continue
-        if Base.has_free_typevars(S)
-            for p in sets
-                S2 = try Base.rewrap_unionall(S, bare(p)) catch; S end
-                Base.has_free_typevars(S2) || (S = S2; break)
-            end
-        end
-        (try tt <: S catch; false end) && return
-    end
-    push!(res.faults, (0, :existential, string(_callform(tt), " lies in no declared signature of the operation `",
-        nameof(f), "`: its values may come from two values of a trait with an open parameter, each of a type of its own; ",
-        "a method at the trait with its parameter (`f(c::X{T}) where {T}`) opens one value, in ", loc)))
-end
-
-# a raise written on purpose
-const _RAISES = Set{Any}([throw, error, rethrow, Base.throw_boundserror, Base.throw_checksize_error, Core.throw_methoderror])
 
 # The statements of an inferred, unoptimized body that run: from the first, along the branches a condition does not
 # fold away, to a return or a statement that never returns
