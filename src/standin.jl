@@ -276,7 +276,7 @@ bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) 
 concrete types as written; a vararg as one value. `overrides` replaces the stand-in of the variable numbered `k` (a
 narrowed variable).
 """
-function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = _served_signature(m))
+function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
     b = _SigBuild(overrides)
     vars = TypeVar[]
     while sig isa UnionAll

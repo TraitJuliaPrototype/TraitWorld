@@ -188,18 +188,10 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
             "that this check cannot see. Make it an operation, declare it, or keep it internal; in ", loc))
         return
     end
-    # a stand-in itself, passed where no argument holds its type: the call needs a method at the open variable (rule 7)
-    for (i, c) in enumerate(classes)
-        c === :standin || continue
-        k = standin_id(wts[i])
-        related = any(j -> j != i && classes[j] === :holds && k in standins_in(wts[j]), eachindex(classes))
-        related && continue
-        add!(7, :fault, string(callform, " calls `", f isa Function ? nameof(f) : f, "` on a value of an open type, ",
-            "which needs a method at it: bound the variable by a trait that declares the operation, or call a declared ",
-            "function; in ", loc))
-        return
-    end
-    # rule 14: a value whose type holds an open variable, passed to a function whose result is not declared in its terms
+    # rule 14: a value of an open variable, or whose type holds one, passed to a function whose result is not declared in
+    # its terms. Where the function is Julia's (Base, Core, a standard library) it waits on Base's declarations (rule 22)
+    # and is listed; a call that needs a method the variable has not is a "no method" there, the package's by rule 15's
+    # stand-in clause, or a call that only raises at the stand-in (rule 7)
     if base && !st.strict_base
         add!(14, :rests_on, string("Base's `", f isa Function ? nameof(f) : f, "` at ", callform, " in ", loc))
     else
@@ -244,26 +236,39 @@ function _unbox(@nospecialize(T), depth::Int = 0)
 end
 
 # A method that serves an operation for a member is called only within the operation's declared signature (rule 10):
-# its signature met with the operation's (`cput!(c, x)` of `@implement Col{T} Vector{T} where {T}` at
-# `cput!(::Vector{T}, ::T) where {T}`). Its own signature elsewhere.
-function _served_signature(m::Method)
-    _serves_operation(m) || return m.sig
-    F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
+# its untyped arguments are read at the declared types at the member's trait instance (`cput!(c, x)` of `@implement
+# Col{T} Vector{T} where {T}` at `cput!(::Vector{T}, ::T)`, the trait's `T` the member's). Subtyping meets a set with a
+# member pattern without binding the trait's parameters, so the instance comes from the membership (`_member_instance_at`).
+function _served_check_signature(m::Method, cs::CheckSignature)
+    cs.sig === nothing && return cs
+    _serves_operation(m) || return cs
+    msig = Base.unwrap_unionall(m.sig)::DataType
+    F = msig.parameters[1]
     X = _operation_of(F)
-    X === nothing && return m.sig
+    X === nothing && return cs
+    ps = Any[(cs.sig::DataType).parameters...]
+    length(ps) >= 2 || return cs
+    at = try _member_instance_at(ps[2], X) catch; nothing end
+    at === nothing && return cs
+    inst = at.inst
     es = Any[]
     CC.operation_entries!(es, F, X, 0)
     for e in es
         S = (e::Core.SimpleVector)[2]
         S isa Type || continue
         Base.has_free_typevars(S) && (S = try Base.rewrap_unionall(S, X) catch; continue end)
-        I = try typeintersect(m.sig, S) catch; continue end
-        (I === Union{} || I isa Union) && continue
-        u = Base.unwrap_unionall(I)
-        (u isa DataType && length(u.parameters) == length((Base.unwrap_unionall(m.sig)::DataType).parameters)) || continue
-        return I
+        length((Base.unwrap_unionall(S)::DataType).parameters) == length(ps) || continue
+        probe = try Tuple{F, inst, Any[Any for _ in 3:length(ps)]...} catch; continue end
+        I = try typeintersect(probe, S) catch; continue end
+        (I isa DataType && !Base.has_free_typevars(I)) || continue
+        out = copy(ps)
+        for k in 3:length(ps)
+            msig.parameters[k] === Any && (out[k] = I.parameters[k])
+        end
+        sig = try Tuple{out...} catch; continue end
+        return CheckSignature(cs.method, sig, cs.vars, cs.unhandled)
     end
-    return m.sig
+    return cs
 end
 
 # --- the package check ----------------------------------------------------------------------------------------------
@@ -341,7 +346,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
     assumed = Any[]
     for (i, m) in enumerate(ms)
-        cs = check_signature(m; overrides)
+        cs = _served_check_signature(m, check_signature(m; overrides))
         vars = cs.vars
         verdicts = Dict{Int,Symbol}()
         for v in vars
