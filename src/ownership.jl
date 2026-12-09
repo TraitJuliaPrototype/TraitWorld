@@ -121,7 +121,16 @@ _joint_names(@nospecialize(o)) =
 owns(@nospecialize(definer), @nospecialize(o)) =
     definer === o || (definer isa Module && nameof(definer) in _joint_names(o))
 
-_type_owner(@nospecialize(T)) = (S = Base.unwrap_unionall(T); S isa DataType ? owner(S.name.module) : nothing)
+# a type value, `Type{S}` with `S` given, is owned as `S` is (traits §3.1): the package that defines a cell type declares
+# its type value a member of a trait over type values (`@implement CellType Type{MyCell}`)
+function _type_owner(@nospecialize(T))
+    S = Base.unwrap_unionall(T)
+    S isa DataType || return nothing
+    if S.name === (Base.unwrap_unionall(Type)::DataType).name && length(S.parameters) == 1 && S.parameters[1] isa Type
+        return _type_owner(S.parameters[1])
+    end
+    return owner(S.name.module)
+end
 
 function _owners!(acc::Base.IdSet{Any}, @nospecialize(T))
     if T isa Union

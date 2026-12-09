@@ -66,3 +66,27 @@ end
         :(Core.implements(::Type{$(Main.OwnTrait.Greets)}, ::Type{Rational{Int}}) = nothing))
     @test !(Rational{Int} <: Main.OwnTrait.Greets)
 end
+
+# A type value `Type{S}` is owned as `S` is (traits §12.1): the module that defines a type declares its type value a
+# member of a foreign trait over type values, with the trait's operations in a block
+@eval Main module OwnValueTrait
+using TraitWorld
+@trait Kind begin
+    kindname(T::Kind)::Symbol
+end
+end
+@eval Main module OwnValueType
+using TraitWorld
+struct Cell end
+end
+@testset "a type value is owned as its type" begin
+    Core.eval(Main.OwnValueType, :(@implement Main.OwnValueTrait.Kind Type{Cell} begin
+        kindname(T) = :Cell
+    end))
+    @test Main.OwnValueType.Cell isa Main.OwnValueTrait.Kind
+    @test Main.OwnValueTrait.kindname(Main.OwnValueType.Cell) === :Cell
+    # a third module owns neither the trait nor the type value's type
+    @test_throws OwnershipError Core.eval(Main.OwnThird, :(@implement Main.OwnValueTrait.Kind Type{Int8} begin
+        kindname(T) = :Int8
+    end))
+end
