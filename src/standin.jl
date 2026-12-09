@@ -573,7 +573,7 @@ function check_method(m::Method; root::Module = _package_root(m.module), depth::
         for s in r.nomethods
             push!(faults, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method"), branch))
         end
-        for (k, what) in _own_raises(esig, root)
+        for (k, what) in _own_raises(esig, root, Set{Int}(v.k for v in pvars))
             push!(faults, StandInFault(k, :throws, what, branch))
         end
     catch err
@@ -648,7 +648,7 @@ end
 # they reach raises for every type the variable may take (a cell of one column stored into another, `push!(::Vector{A},
 # ::B)`, raises in `convert`). It needs a method the stand-ins have not: a "no method" in disguise. A raise written on
 # purpose is none, nor a "no method" the verifier names.
-function _own_raises(@nospecialize(esig), root::Module)
+function _own_raises(@nospecialize(esig), root::Module, places::Set{Int})
     out = Tuple{Int,String}[]
     world = Base.get_world_counter()
     base = _build_base()
@@ -693,7 +693,7 @@ function _own_raises(@nospecialize(esig), root::Module)
                 # the rest of a split over a union of stand-ins: two values of an existential that meet (rule 7, a
                 # trait's open parameter at a place), wherever the statement is (rule 15's stand-in clause)
                 ts = Any[_ci_argtype(a, src, spt, cmi) for a in args[2:end]]
-                bad = _mismatched_standins(ts, world)
+                bad = _mismatched_standins(ts, world, places)
                 bad === nothing || push!(out, (minimum(standins_in(bad)), string(_callform(bad),
                     " has no method: two values of an open parameter meet, in ", m.name, " (", basename(string(m.file)), ":", m.line, ")")))
                 continue
@@ -706,6 +706,9 @@ function _own_raises(@nospecialize(esig), root::Module)
             for t in ts; standins_in(t, ks); end
             isempty(ks) && continue
             tt = try Tuple{typeof(f), ts...} catch; continue end
+            # reported where it raises: a callee of the module's own that only raises is reported in its own code
+            cm = try Base._methods_by_ftype(tt, 1, world) catch; nothing end
+            (cm isa Vector && length(cm) == 1 && _within_module((cm[1]::Core.MethodMatch).method.module, root)) && continue
             push!(out, (minimum(ks), string(_callform(tt), " only raises at the open value, in ", m.name, " (",
                                              basename(string(m.file)), ":", m.line, ")")))
         end
@@ -714,12 +717,13 @@ function _own_raises(@nospecialize(esig), root::Module)
 end
 # Where a call's types hold a union of stand-ins: a member of the union's product that holds two stand-ins and that no
 # method takes, as a tuple type with the function's type first; else nothing
-function _mismatched_standins(ts::Vector{Any}, world::UInt)
-    any(t -> t isa Union && mentions_standin(t), ts[2:end]) || return nothing
+function _mismatched_standins(ts::Vector{Any}, world::UInt, places::Set{Int})
+    isempty(places) && return nothing
+    any(t -> t isa Union && !isempty(intersect(standins_in(t), places)), ts[2:end]) || return nothing
     comps = Any[t isa Union ? Base.uniontypes(t) : Any[t] for t in ts]
     prod(length, comps) > 64 && return nothing
     for c in Iterators.product(comps...)
-        length(standins_in(Tuple{c[2:end]...})) >= 2 || continue
+        length(intersect(standins_in(Tuple{c[2:end]...}), places)) >= 2 || continue
         tt = try Tuple{c...} catch; continue end
         ms = try Base._methods_by_ftype(tt, -1, world) catch; continue end
         ms isa Vector && isempty(ms) && return tt
@@ -909,7 +913,7 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
                     continue
                 end
                 if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && _builtin_test(f, ats) !== nothing
-                    push!(res.rests, string("a type test, ", _builtin_test(f, ats)[2], ", in ", m.module, ".", loc))
+                    push!(res.rests, string("a type test, ", _builtin_test(f, ats)[3], ", in ", m.module, ".", loc))
                     continue
                 end
             end
@@ -921,7 +925,8 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
             # in the module's own code, a call at an open value that a method takes and that only raises: the generic
             # code it reaches raises for every type the variable may take (Base's `+(::T, ::T) where {T <: Number}`
             # raises `no_op_err` on purpose). It needs a method the stand-in has not: a "no method" in disguise
-            if own && rt === Union{} && got isa Vector && !isempty(got) && !(f in _RAISES)
+            if own && rt === Union{} && got isa Vector && !isempty(got) && !(f in _RAISES) &&
+               !(length(got) == 1 && _within_module((got[1]::Core.MethodMatch).method.module, root))
                 push!(res.faults, (minimum(ks), :throws, string(_callform(tt), " only raises at the open value, in ", loc)))
                 continue
             end
@@ -1017,13 +1022,15 @@ function _builtin_test(@nospecialize(f), ats)
     if f === isa && ats[2] isa Core.Const && ats[2].val isa Type
         X, S = CC.widenconst(ats[1]), ats[2].val
         k = standin_id(X)
+        _depends(X, S) || return nothing
         k != 0 && return (k, S, string("isa(", _tstr(X), ", ", S, ")"))
-        _depends(X, S) && return (minimum(standins_in(X)), nothing, string("isa(", _tstr(X), ", ", S, ")"))
+        return (minimum(standins_in(X)), nothing, string("isa(", _tstr(X), ", ", S, ")"))
     elseif f === (<:) && ats[1] isa Core.Const && ats[2] isa Core.Const && ats[1].val isa Type
         A, B = ats[1].val, ats[2].val
         k = standin_id(A)
+        _depends(A, B) || return nothing
         k != 0 && return (k, B, string(_tstr(A), " <: ", B))
-        _depends(A, B) && return (minimum(standins_in(A)), nothing, string(_tstr(A), " <: ", B))
+        return (minimum(standins_in(A)), nothing, string(_tstr(A), " <: ", B))
     elseif f === (===)
         for (a, b) in ((ats[1], ats[2]), (ats[2], ats[1]))
             if a isa Core.Const && a.val isa Type && standin_id(a.val) != 0 && b isa Core.Const && b.val isa Type
