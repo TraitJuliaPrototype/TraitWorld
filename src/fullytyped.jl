@@ -22,9 +22,10 @@ end
     FullyTypedReport
 
 What `fully_typed` found (traits §14): the calls a closed build refuses (`sites`; none for code fully typed when
-closed), the calls a build resolves and a session leaves to run time (`session_sites`), the calls that select a
-pirate's method (`pirates`: settled, but a pirate's later change ends the code; strict mode refuses one defined
-later), the entry's result type and, where it is abstract, its root cause.
+closed), the calls no method takes at the types they know (`nomethods`: code that can only raise `MethodError` there;
+none for code fully typed), the calls a build resolves and a session leaves to run time (`session_sites`), the calls
+that select a pirate's method (`pirates`: settled, but a pirate's later change ends the code; strict mode refuses one
+defined later), the entry's result type and, where it is abstract, its root cause.
 """
 struct FullyTypedReport
     sig::Any
@@ -36,50 +37,61 @@ struct FullyTypedReport
     pirates::Vector{RuntimeSite}
     refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
     unread::Int               # the signatures the walk had queued and did not read, where it stopped at its bound
+    nomethods::Vector{RuntimeSite}  # the calls no method takes at the types they know, or that are ambiguous there
+    package::Bool             # the check of a package (`fully_typed(…; package = true)`), not of a program
 end
 
 """
     isfullytyped(report; session = false) -> Bool
 
-Whether the code `fully_typed` checked is fully typed when closed: no call a closed build refuses. With
-`session = true`, fully typed in a session too: no call left to run time in a session either (traits §14).
+Whether the code `fully_typed` checked is fully typed when closed: no call a closed build refuses, and no call that
+no method takes at the types it knows. With `session = true`, fully typed in a session too: no call left to run time
+in a session either (traits §14).
 """
-isfullytyped(r::FullyTypedReport; session::Bool = false) = isempty(r.sites) && (!session || isempty(r.session_sites))
+isfullytyped(r::FullyTypedReport; session::Bool = false) =
+    isempty(r.sites) && isempty(r.nomethods) && (!session || isempty(r.session_sites))
 
 """
-    fully_typed(f, argtypes) -> FullyTypedReport
+    fully_typed(f, argtypes; package = false) -> FullyTypedReport
 
 The calls in `f` at `argtypes`, and in what it calls, that a closed build from that signature cannot
-resolve (traits §14, §16), each with its root cause through any number of layers. `f` is fully typed
-there exactly where the list is empty: it then builds under `juliac --trim`, and where the list is not
-empty the build refuses these calls. The check is the build's own, run in the session with every
-member the session has: a call on a value known only by its trait is resolved by the members. The report lists apart
-the calls a build resolves and a session leaves to run time (`isfullytyped(report; session = true)` asks for none), and
-the calls that select a pirate's method.
+resolve (traits §14, §16), each with its root cause through any number of layers, and the calls that no
+method takes at the types they know (`nomethods`). `f` is fully typed there exactly where both lists are
+empty: it then builds under `juliac --trim`, and the build refuses the calls listed. The check is the
+build's own, run in the session with every member the session has: a call on a value known only by its
+trait is resolved by the members. The report lists apart the calls a build resolves and a session leaves
+to run time (`isfullytyped(report; session = true)` asks for none), and the calls that select a pirate's method.
+
+With `package = true`, the check of a package's code rather than a program's (traits §14): a trait with no
+member yet passes no code vacuously. An operation's call at it is typed by its declared result, and the
+code after it is checked.
 """
-fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple)) =
-    fully_typed_by_type(Base.signature_type(f, argtypes))
-fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple})) = fully_typed(f, Tuple(argtypes.parameters))
+fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple); package::Bool = false) =
+    fully_typed_by_type(Base.signature_type(f, argtypes); package)
+fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}); package::Bool = false) =
+    fully_typed(f, Tuple(argtypes.parameters); package)
 
 const _WALK_BOUND = 400
 # `verify_main` walks a whole program
 const _VERIFY_BOUND = 100_000
 
-function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing)
+function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false)
     _build_base()                                   # (read before the world is taken)
     world === nothing && (world = Base.get_world_counter())
     w = _walk(sig, world)
-    got = _build_sites(sig, world, w.sites)
-    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates, String[], w.unread)
-    sites, used, refusals = got
+    got = _build_sites(sig, world, w.sites; package)
+    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates,
+                                               String[], w.unread, RuntimeSite[], package)
+    sites, used, refusals, nomethods = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the walk's sites and causes are cut where it stopped (open issue 259)
-    return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread)
+    return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread,
+                            nomethods, package)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
-const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base) => the closed check kept for it
+const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package) => the closed check kept for it
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
     "unresolved argument to call" => :splat,
@@ -93,9 +105,12 @@ The calls a closed build from `sig` refuses (traits §14, §16; compiler §2.7):
 run in the session. Fully typed code is exactly the code with none. Each call is named as the build
 names it; where the session's walk found the same call or a call above it (`known`), the site and its
 root cause are the walk's.
-Returns the sites and the indices of the `known` sites they name; `nothing` where `sig` selects no one method.
+A call that no method takes at the types it knows (the verifier's "no method", traits §14) is listed apart, with the
+calls that reach it.
+Returns the sites, the indices of the `known` sites they name, the refusals' texts and the "no method" sites;
+`nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
-function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite})
+function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite}; package::Bool = false)
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
@@ -104,9 +119,10 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     # definitions after it, and the code that read the program's members is inferred again at each call. Kept by the
     # entry's signature, not its instance: an edit that redefines the entry's method ends the code that reached it,
     # and keeps the rest
-    keep = get!(() -> CC.ClosedCheck(base), _CHECKS_KEPT, (sig, base))
+    keep = get!(() -> CC.ClosedCheck(base; package), _CHECKS_KEPT, (sig, base, package))
     errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
     sites = RuntimeSite[]
+    nomethods = RuntimeSite[]
     used = Set{Int}()
     refusals = String[]
     seen = Set{Tuple{Symbol,Int,String}}()
@@ -123,6 +139,21 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         (file, line, call) in seen && continue
         push!(seen, (file, line, call))
         code = CC.get_ci_mi(e.codeinst)
+        if startswith(e.desc, "no method")
+            # a call that can only raise `MethodError`: named as the call, at the types it knows, where it is, with
+            # the calls that reach it
+            st = e.codeinfo.code[e.stmtidx]
+            Meta.isexpr(st, :(=)) && (st = st.args[2])
+            ts = Any[V.verify_argtype(a, e.codeinfo, e.sptypes, code) for a in (st::Expr).args[2:end]]
+            call = _callform(Tuple{ts...})
+            cause = String[e.desc]
+            for f in frames[2:end]
+                push!(cause, "reached from $(f.func) at $(f.file):$(f.line)")
+                length(cause) > 6 && break
+            end
+            push!(nomethods, RuntimeSite(:nomethod, code, file, line, call, cause))
+            continue
+        end
         # the walk's site for it: the same call, or the nearest call above it that the walk reported
         # (the build compiles a callee the session leaves to run time, and refuses a call below it).
         # The report then names the call in the user's code, with its root cause
@@ -165,7 +196,7 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites, used, refusals
+    return sites, used, refusals, nomethods
 end
 
 # the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal
@@ -571,15 +602,16 @@ const _KIND_HINT = Dict(
     :splat    => "pass a tuple, or the elements",
     :latest   => "a call in the latest world (`invokelatest`) is never fully typed",
     :build    => "a closed build cannot compile this call",
+    :nomethod => "no method takes the call here: define the method, give the values the types it takes, or bound them by a trait whose contract has it",
 )
 
 function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if isfullytyped(r)
-        print(io, "fully typed: ", _callform(r.sig))
+        print(io, "fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
     else
         n = length(r.sites)
-        print(io, "not fully typed: ", _callform(r.sig), "\n  ", n, n == 1 ? " call is" : " calls are",
-              " left to run time, which a closed build refuses:")
+        print(io, "not fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
+        n > 0 && print(io, "\n  ", n, n == 1 ? " call is" : " calls are", " left to run time, which a closed build refuses:")
         for s in first(r.sites, 12)
             print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
             for (k, c) in enumerate(s.cause)
@@ -588,6 +620,16 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
             print(io, "\n      (", _KIND_HINT[s.kind], ")")
         end
         n > 12 && print(io, "\n  … ", n - 12, " more")
+        m = length(r.nomethods)
+        m > 0 && print(io, "\n  ", m, m == 1 ? " call has" : " calls have", " no method at the types known, and can only raise `MethodError`:")
+        for s in first(r.nomethods, 12)
+            print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
+            for (k, c) in enumerate(s.cause)
+                print(io, "\n      ", k == 1 ? "" : "← ", c)
+            end
+            print(io, "\n      (", _KIND_HINT[s.kind], ")")
+        end
+        m > 12 && print(io, "\n  … ", m - 12, " more")
     end
     if !isempty(r.session_sites)
         n = length(r.session_sites)
@@ -612,7 +654,8 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     r.complete || print(io, "\n  (the walk stopped after $(_WALK_BOUND) signatures, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
 Base.show(io::IO, r::FullyTypedReport) =
-    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed)" : "FullyTypedReport($(length(r.sites)) run-time sites)")
+    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed)" :
+              "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method)")
 
 """
     NotFullyTypedError

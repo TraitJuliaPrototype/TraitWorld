@@ -211,8 +211,10 @@ function handon9(d::Dynamic{Callable{Tuple{Float64}, Float64}})
     return sig9b(ws[1], 3) + sig9a(d, 1.0)
 end
 @noinline anyhand9(v::Vector{Any}) = (x = v[1]; x isa Callable{Tuple{Float64}, Float64} ? sig9a(x, 1.0) : 0.0)
-two9(n::Int) = sig9a(double9, Float64(n)) + sig9b(inc9, n) + keep9(Holder9(triple9)).f(1)
-passed9(n::Int) = sig9a(double9, Float64(n)) + sig9b(keep9(Holder9(triple9)).f, n)
+# (a build compiles each call at its own argument types, compiler §7.6: a function passed as itself is compiled at its
+# own type and is no member; it is one where it reaches a place typed by the signature, an element here)
+two9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(F9b[inc9][1], n) + keep9(Holder9(triple9)).f(1)
+passed9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(keep9(Holder9(triple9)).f::F9b, n)
 wrapped9(n::Int) = handon9(Dynamic{F9a}(double9)) + sig9b(inc9, n)
 viaany9(n::Int) = anyhand9(Any[quad9]) + sig9a(double9, Float64(n))
 

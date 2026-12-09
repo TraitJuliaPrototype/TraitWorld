@@ -300,7 +300,10 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple))
     r = fully_typed(f, argtypes)
     isfullytyped(r) && return nothing
     n = length(r.sites)
-    throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: a build refuses $n call$(n == 1 ? "" : "s") it cannot resolve",
+    m = length(r.nomethods)
+    what = n > 0 ? "a build refuses $n call$(n == 1 ? "" : "s") it cannot resolve" : ""
+    m > 0 && (what = string(what, n > 0 ? ", and " : "", m, m == 1 ? " call has" : " calls have", " no method at the types known"))
+    throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what",
                      sprint(show, MIME"text/plain"(), r)))
 end
 

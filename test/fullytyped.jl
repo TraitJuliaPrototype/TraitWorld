@@ -251,9 +251,11 @@ end
     end
 end
 
-# A recursion cycle through plain code: the plain member passes a value typed `Any` to a method with one method that
-# specializes, a call only the optimizer leaves to dispatch. The check raises and the report names it (traits §14,
-# T-100's cycle part).
+# A recursion cycle through plain code: the plain member passes a value typed `Any` to a function with one method that
+# specializes, a call only the optimizer leaves to dispatch in a session. A build resolves it: a call at an abstract
+# type that one method takes runs that method, compiled at the call's own types (compiler §7.6). So the code is fully
+# typed when closed and the mode does not raise; the report lists the call apart, as dispatched in a session
+# (traits §14, T-100's cycle part).
 module CyclePlain71
 const P = parentmodule(@__MODULE__)
 @noinline hh(x) = x
@@ -265,8 +267,10 @@ import ..CyclePlain71
 @enforce_fully_typed f(v::Vector{Any}, n::Int) = n <= 0 ? 0 : CyclePlain71.g(v, n - 1)
 end
 @testset "a recursion cycle through plain code" begin
-    @test_throws TraitWorld.NotFullyTypedError CycleTyped71.f(Any[1], 3)
-    @test !isfullytyped(fully_typed(CycleTyped71.f, (Vector{Any}, Int)))
+    @test CycleTyped71.f(Any[1], 3) == 1
+    r = fully_typed(CycleTyped71.f, (Vector{Any}, Int))
+    @test isfullytyped(r) && !isfullytyped(r; session = true)
+    @test any(s -> occursin("hh(::Any)", s.call), r.session_sites)
 end
 
 # A walk cut at its bound says so, with the signatures it did not read; the verdict stays the build's (open issue 259)
@@ -295,4 +299,34 @@ keptroot(x::Int) = keptleaf(x) * 2
     @eval keptleaf(x::Int) = x + 2
     @test isfullytyped(fully_typed(keptroot, (Int,)))
     @test length(TraitWorld._CHECKS_KEPT) == n
+end
+
+# A call no method takes at the types it knows is a fault of its own kind, "no method" (traits §14): code that can
+# only raise `MethodError` there is not fully typed. A union's rest and a raise on purpose are none
+nomethod_int(x::Int) = x + "a"
+nomethod_rest(x::Int) = (i = findfirst(==(x), [1, 2, 3]); i + 1)
+nomethod_throw(x::Int) = x > 0 ? x : throw(ArgumentError("negative"))
+@testset "a call no method takes" begin
+    r = fully_typed(nomethod_int, (Int,))
+    @test !isfullytyped(r) && isempty(r.sites) && length(r.nomethods) == 1
+    @test occursin("+", r.nomethods[1].call) && occursin("String", r.nomethods[1].call)
+    @test occursin("no method", sprint(show, MIME"text/plain"(), r))
+    @test isfullytyped(fully_typed(nomethod_rest, (Int,)))
+    @test isfullytyped(fully_typed(nomethod_throw, (Int,)))
+end
+
+# A package's check (traits §14): a trait with no member yet passes no code vacuously. An operation's call at it is
+# typed by its declared result, and the code after it is checked; a program's check takes the call as raising
+@trait Unmet begin
+    unmetval(x::Unmet)::Float64
+end
+unmet_hole(v) = Base.inferencebarrier(v) + 1
+unmet_use(x::Unmet) = unmet_hole(unmetval(x))
+unmet_ok(x::Unmet) = unmetval(x) + 1.0
+@testset "a package's check at a trait with no member" begin
+    r = fully_typed(unmet_use, (Dynamic{Unmet},); package = true)
+    @test !isfullytyped(r) && r.package && any(s -> occursin("+", s.call), r.sites)
+    @test !any(s -> occursin("unmetval", s.call), r.sites)
+    @test isfullytyped(fully_typed(unmet_ok, (Dynamic{Unmet},); package = true))
+    @test isfullytyped(fully_typed(unmet_use, (Dynamic{Unmet},)))
 end
