@@ -70,3 +70,38 @@ end
     @test length(r.faults) == 1 && r.faults[1].kind === :disjoint
     @test isempty(check_declared(DM).faults)
 end
+
+## Base's declared signatures (traits §6.5, §10.4; the design's rules 21 and 22): `==` by two declared signatures, `Bool`
+## at two `Base.Equatable`s and a `Base.BoolLike` otherwise; a type joins `Equatable` by its owner's membership, checked
+## against the declarations that name the set
+if isdefined(Base, :Equatable)
+module DB
+using TraitWorld
+struct Money; cents::Int; end
+Base.:(==)(a::Money, b::Money) = a.cents == b.cents
+@implement Base.Equatable Money
+struct Fuzzy; x::Float64; end
+Base.:(==)(a::Fuzzy, b::Fuzzy) = isnan(a.x) ? missing : a.x == b.x
+@trait Priced begin
+    price(p::Priced)::Money
+end
+struct Item; m::Money; end
+price(i::Item) = i.m
+@implement Priced Item
+@enforce_fully_typed same(a::Vector{Money}, i::Int) = a[i] == a[1] ? 1 : 0
+@enforce_fully_typed eqany(a::Vector{Priced}, b::Vector{Priced}) = a[1] == b[1]
+end
+@testset "Base's declared signatures: ==, Equatable, BoolLike" begin
+    @test Base.Equatable isa Type && Int <: Base.Equatable && Bool <: Base.BoolLike && Missing <: Base.BoolLike
+    ds = declared_signatures(==)
+    @test length(ds) == 2 && any(d -> d.rt === Bool, ds) && any(d -> d.rt === Base.BoolLike, ds)
+    @test DB.Money <: Base.Equatable
+    # a type whose == may return `missing` is no Equatable: refused at its membership, naming the method
+    e = thrown(:(@implement Base.Equatable Fuzzy), DB)
+    @test e isa ImplementError && occursin("outside Bool", sprint(showerror, e))
+    @test !(DB.Fuzzy <: Base.Equatable)
+    @test DB.same([DB.Money(1), DB.Money(1)], 2) == 1
+    # a box of a trait that is no Equatable: `==` has the general declaration's result, `BoolLike`
+    @test Base.infer_return_type(DB.eqany, (Vector{DB.Priced}, Vector{DB.Priced})) <: Base.BoolLike
+end
+end

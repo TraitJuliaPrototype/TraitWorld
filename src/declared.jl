@@ -405,6 +405,9 @@ function _check_declared_method(m::Method)
     F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
     F isa DataType || return nothing
     isdefined(F.name, :declared) || return nothing
+    # a plain module's method is reported only where its author sees it (`_act_on`): elsewhere nothing is inferred, so a
+    # package loaded beside the library pays nothing for Base's declarations
+    _method_mode(m) == 0 && !_author_sees(m) && return nothing
     es = getfield(F.name, :declared)::Core.SimpleVector
     for v in _declared_verdicts(m, es)
         _act_on(v, m)
@@ -539,5 +542,83 @@ function _declared_result_hint(io::IO, ex::TypeError)
     print(io, "\n  The method breaks the declaration: fully typed code took its result from the declared signature. ",
           "Return within ", T, T === Nothing ? " (end the method with `nothing`)" : "",
           ", or write the method's result; `check_declared(M)` lists the methods of a module that break a declaration.")
+    return nothing
+end
+
+# --- Base's sets whose contract is the declared signatures that name them (traits §10.4) --------------------------
+
+"""
+Whether `X` is one of Base's sets whose contract is the declared signatures that name it (`Base.Equatable`,
+`Base.BoolLike`): a set of Base's with no contract of the library's (traits §10.4).
+"""
+function _is_declared_set(@nospecialize(X))
+    istrait(X) || return false
+    b = Base.unwrap_unionall(X)
+    return b isa DataType && b.name.module === Base && b.name !== Base.unwrap_unionall(Core.Callable).name &&
+           contract(X) === nothing
+end
+
+# whether the type `T` names the set `X`'s TypeName at any depth (a `where` variable's bound included)
+function _names_set(@nospecialize(T), tn::Core.TypeName)
+    T isa TypeVar && return _names_set(T.ub, tn) || _names_set(T.lb, tn)
+    T isa UnionAll && return _names_set(T.var, tn) || _names_set(T.body, tn)
+    T isa Union && return _names_set(T.a, tn) || _names_set(T.b, tn)
+    T isa DataType || return false
+    T.name === tn && return true
+    return any(p -> _names_set(p, tn), T.parameters)
+end
+
+# `T` with the set `X` (a `where` variable's bound, an argument's type) replaced by the member `M`
+function _member_for_set(@nospecialize(T), tn::Core.TypeName, @nospecialize(M))
+    T isa TypeVar && return T
+    if T isa UnionAll
+        v = T.var
+        if v.ub isa DataType && (v.ub::DataType).name === tn
+            # a variable bounded by the set: at the member, the member itself
+            # (substituted without the bound's check: the member is not one yet)
+            body = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T.body, T, Ref{Any}(M))
+            return _member_for_set(body, tn, M)
+        end
+        return UnionAll(v, _member_for_set(T.body, tn, M))
+    end
+    T isa DataType || return T
+    T.name === tn && return M
+    isempty(T.parameters) && return T
+    return T.name.wrapper{Any[_member_for_set(p, tn, M) for p in T.parameters]...}
+end
+
+"""
+    _implement_declared_set!(mod, X, member)
+
+`@implement Base.Equatable T` (traits §10.4): `member` joins `X`, one of Base's sets whose contract is the declared
+signatures that name it. Its owner or the set's declares it (as any membership, traits §12.2). The check, as a
+membership's check verifies a contract's results: at each declared signature that names `X`, the call at the member
+in each such position infers within the declared result (`==(::T, ::T)` a `Bool` for `Equatable`); otherwise
+`ImplementError`, naming the method.
+"""
+function _implement_declared_set!(mod::Module, @nospecialize(X), @nospecialize(member))
+    _check_membership_owner(mod, X, member)
+    tn = (Base.unwrap_unionall(X)::DataType).name
+    problems = String[]
+    world = Base.get_world_counter()
+    for f in _declared_functions()
+        for e in _entries(f)
+            e = e::Core.SimpleVector
+            _names_set(e[1], tn) || continue
+            sig = _member_for_set(e[1], tn, member)
+            sig isa DataType || continue          # a member that is a family: checked at its instances' first use
+            args = Tuple{(sig::DataType).parameters[2:end]...}
+            rt = Base.infer_return_type(f, args; world)
+            declared = e[2] isa TypeVar ? Any : e[2]
+            if !(rt <: declared)
+                m = try which(f, args) catch; nothing end
+                push!(problems, string("`", nameof(f), "` at ", args, " infers ", rt, ", outside ", declared,
+                    ", the declared result of `", _written_decl(f, e[1], e[2]), "`",
+                    m === nothing ? "" : string(" (", m.module, ", ", basename(string(m.file)), ":", m.line, ")")))
+            end
+        end
+    end
+    isempty(problems) || throw(ImplementError(X, member, problems))
+    _declare_checked!(member, X, mod, nothing, :self)
     return nothing
 end

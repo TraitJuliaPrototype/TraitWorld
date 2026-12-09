@@ -190,6 +190,11 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
             throw(ArgumentError("@implement Callable T: alone, with no block and no forwarding field"))
         return _implement_callable!(mod, member)
     end
+    if length(traits) == 1 && _is_declared_set(traits[1])
+        (by === nothing && block === nothing) ||
+            throw(ArgumentError("@implement $(traits[1]) T: alone, with no block and no forwarding field: its contract is the declared signatures that name it"))
+        return _implement_declared_set!(mod, traits[1], member)
+    end
     how = How(by)
     pirates = Base.IdSet{Any}()                         # the traits this membership is a pirate's at
     for X in traits
