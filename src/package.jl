@@ -601,14 +601,19 @@ function _package_check_at_end(M::Module)
     # (a measurement's knob, X-5: `JULIA_TW_PACKAGE_CHECK=<module names>` checks those modules as in warn mode)
     mode == 0 && string(nameof(M)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',') && (mode = 1)
     mode == 0 && return nothing
-    t = time()
-    r = _outside_the_image(() -> check_fully_typed(M; own = true))
-    haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods), " entries in ",
-        round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r))
-    _PACKAGE_CHECKED[M] = true
-    isfullytyped(r) && return nothing
-    mode == 2 && throw(PackageCheckError(r))
-    _runtime_site(() -> @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r)))
+    err = _outside_the_image() do
+        t = time()
+        r = check_fully_typed(M; own = true)
+        _WALK_INTERP[] = nothing                    # the walk's code goes with the check
+        haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods),
+            " entries in ", round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r))
+        _PACKAGE_CHECKED[M] = true
+        isfullytyped(r) && return nothing
+        mode == 2 && return PackageCheckError(r)
+        @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r))
+        return nothing
+    end
+    err === nothing || throw(err)
     return nothing
 end
 

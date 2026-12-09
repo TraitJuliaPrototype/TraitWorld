@@ -643,7 +643,16 @@ end
 
 # The walk's inference: Julia's own, with an ephemeral cache, so that the code it infers at the stand-ins stays out of
 # the session's cache and out of a package's image (traits §14.1, the check leaves nothing in the world)
-_walk_interp(world::UInt) = CC.DefinitionCheckInterpreter(world, _no_hook, nothing)
+# One per world, shared by the walks of a check (X-5's profile: each walk inferring its callees afresh took nine
+# tenths of a module's check); dropped with the next world's
+const _WALK_INTERP = Ref{Any}(nothing)
+function _walk_interp(world::UInt)
+    w = _WALK_INTERP[]
+    (w !== nothing && (w::CC.DefinitionCheckInterpreter).world == world) && return w::CC.DefinitionCheckInterpreter
+    w = CC.DefinitionCheckInterpreter(world, _no_hook, nothing)
+    _WALK_INTERP[] = w
+    return w
+end
 _no_hook(interp, @nospecialize(f), argtypes, sv) = nothing
 function _unopt(@nospecialize(T), world::UInt)
     ct = try Base.code_typed_by_type(T; optimize = false, world, interp = _walk_interp(world)) catch; return nothing end
