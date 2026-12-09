@@ -193,7 +193,9 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
     if length(traits) == 1 && _is_declared_set(traits[1])
         (by === nothing && block === nothing) ||
             throw(ArgumentError("@implement $(traits[1]) T: alone, with no block and no forwarding field: its contract is the declared signatures that name it"))
-        return _implement_declared_set!(mod, traits[1], member)
+        # (its check infers Base's functions at the member: code outside the library's class, behind a run-time site)
+        _runtime_site(_implement_declared_set!, mod, traits[1], member)
+        return nothing
     end
     how = How(by)
     pirates = Base.IdSet{Any}()                         # the traits this membership is a pirate's at
