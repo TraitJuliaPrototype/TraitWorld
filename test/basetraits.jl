@@ -175,7 +175,9 @@ end
     # `getindex` by position and by key: no one answer is right for every type in both, so each common member
     # defines its own (as `Dict` does), and a kept form of both (a box of their intersection, a wrapper of a common
     # member) has none: the kept forms' forwarding methods of the two operations tie (lowering §2)
-    @test pairs == ["getindex: Compiled, Compiled", "getindex: Dynamic, Dynamic"]
+    # `isless` of `IntegerLike` at a kept form and any value: the forwarder's second argument, typed `Self`, is open,
+    # and ties with Base's `isless(::Any, ::Missing)` at a kept form and `missing`, a call no member answers
+    @test pairs == ["getindex: Compiled, Compiled", "getindex: Dynamic, Dynamic", "isless: Any, Compiled", "isless: Any, Dynamic"]
 end
 
 ## the length type (traits §10.1; the design of fully typed packages, rule 22): `HasTLength{L}`, `L` fixed by the
