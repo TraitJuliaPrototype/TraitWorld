@@ -471,10 +471,13 @@ end
 # `getfield(d, :object)`: read so, a closed build knows the value for the object a box holds, never a box (compiler
 # §7.6). Marked `:kept_forwarding`, so that the library's readers take them as the contract's own, as a trait's
 # method that reads its receiver through `_fwd` (not checked at the box, no forwarder).
-# A further argument keeps its declared type where that type names neither the trait's parameters, nor `Self`, nor
-# the operation's own variables (`io::IO`, `i::Int`), so that the method is more specific than one of the function
-# that types those arguments and takes any receiver (Base's `show(io::IO, x)`); the others are untyped, but where
-# two declarations at one arity differ in them.
+# The signature is the operation's declared signature (lowering §2): `Self` the kept form at the receiver and the
+# trait at every further argument declared `Self` (at a kept form such an argument is any member, answered by the
+# member's method when it runs). A further argument keeps its declared type where that type names neither the
+# trait's parameters, nor `Self`, nor the operation's own variables (`io::IO`, `i::Int`), so that the method is more
+# specific than one of the function that types those arguments and takes any receiver (Base's `show(io::IO, x)`);
+# the others are untyped, but where two declarations at one arity differ in them: a parameter is bound by the box's
+# instance, not by a further argument, and a member's own method may convert there (`push!(::Vector{Float64}, 1)`).
 function _kept_forwarders(trait::Symbol, params::Vector{Symbol}, bounds::Vector{Any}, op, overloaded::Bool)
     lib(s) = GlobalRef(@__MODULE__, s)
     full = isempty(params) ? trait : Expr(:curly, trait, params...)
@@ -488,6 +491,10 @@ function _kept_forwarders(trait::Symbol, params::Vector{Symbol}, bounds::Vector{
         for (i, (nm, ty)) in enumerate(op.args)
             a = if i == op.receiver
                 Expr(:(::), nm, Expr(:curly, lib(K), Expr(:<:, recty)))
+            elseif ty === :Self && !overloaded
+                # a further argument declared `Self` is any member at a kept form: typed by the trait, so that the
+                # method lies within the operation's declaration (lowering §2): `isless(a::Dynamic{<:X}, b::X)`
+                Expr(:(::), nm, trait)
             elseif ty !== nothing && (overloaded || !_mentions_any(ty, vcat(params, Symbol[:Self], wnames)))
                 Expr(:(::), nm, _subst(ty, :Self, full))
             else
