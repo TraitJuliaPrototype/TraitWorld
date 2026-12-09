@@ -456,6 +456,7 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
         push!(faults, SurfaceFault(12, string(M), "a module in a fully typed mode runs under `no_pirates`; this one declares `no_pirates = false`",
                                    "remove `no_pirates = false` from `@trait_module`", Symbol(""), 0))
     end
+    _WALK_INTERP[] = nothing      # the walk's code at the stand-ins goes with the check
     return FullyTypedModuleReport(M, mode, faults, checks, exempt)
 end
 
