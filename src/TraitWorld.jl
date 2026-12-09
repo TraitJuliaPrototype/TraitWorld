@@ -22,9 +22,9 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
        Compiled, erases, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
-       check_method, propose_declaration
+       check_method, propose_declaration, package_entries, PackageCheckError
 public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, MethodCheck, StandInFault, StandInVar,
-       CheckSignature, SurfaceFault, DeclarationProposal
+       CheckSignature, SurfaceFault, DeclarationProposal, BoundaryUse
 
 # Intersections All{X, Y, …} (traits §3.6): Core does not export the name, and the library does,
 # so a module that also uses DataAPI's `All` qualifies one of them (open issue 148)
@@ -61,6 +61,7 @@ include("build.jl")
 include("buildbase.jl")
 include("standin.jl")
 include("surface.jl")
+include("package.jl")
 
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")

@@ -223,7 +223,7 @@ function propose_declaration(m::Method; check::Union{Nothing,MethodCheck} = noth
     rt = if check !== nothing && check.sig !== nothing
         check.result
     else
-        ct = try Base.code_typed_by_type(cs.sig; optimize = false) catch; Any[] end
+        ct = try Base.code_typed_by_type(cs.sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
         length(ct) == 1 ? ct[1].second : Any
     end
     rt = CC.widenconst(rt)
@@ -397,24 +397,30 @@ The rules of a fully typed module, as a report: it refuses nothing. For any modu
 - **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
 - **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
 """
-function check_fully_typed(M::Module; methods::Bool = true)
+function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false)
     faults = SurfaceFault[]
     exempt = String[]
-    checks = MethodCheck[]
     mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
     pms = _package_methods(M)
+    # the entries, all in one closed check of a package (traits §14.3): the module's own and, unless `own`, its
+    # submodules'
+    entries = methods ? package_entries(M; own) : Method[]
+    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base)
+    bycheck = IdDict{Method,MethodCheck}(c.method => c for c in checks)
     for (m, kind) in pms
+        own && m.module !== M && continue
         f = _function_of_method(m)
         if kind === :default
             push!(exempt, string(_callform(m.sig), " at ", _where(m)))
             continue
         end
-        kind in (:public, :foreign) || continue
-        c = methods ? check_method(m; root = M) : nothing
-        c === nothing || push!(checks, c)
         kind === :public || continue
+        c = get(bycheck, m, nothing)
         by = _declared_by(m, f)
+        # a written result over a signature that is not rule 6's declares nothing (refused at the definition in enforce
+        # mode): a rule 6 fault, not a missing declaration
+        by === nothing && _written_result(m) && !isempty(_signature_not_rule6(m.sig)) && (by = :implicit)
         if by === nothing
             why = String[]
             _written_result(m) || push!(why, "its result is not written")
@@ -450,6 +456,7 @@ function check_fully_typed(M::Module; methods::Bool = true)
         push!(faults, SurfaceFault(12, string(M), "a module in a fully typed mode runs under `no_pirates`; this one declares `no_pirates = false`",
                                    "remove `no_pirates = false` from `@trait_module`", Symbol(""), 0))
     end
+    _WALK_INTERP[] = nothing      # the walk's code at the stand-ins goes with the check
     return FullyTypedModuleReport(M, mode, faults, checks, exempt)
 end
 

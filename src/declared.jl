@@ -432,6 +432,20 @@ function _implicit_declaration!(m::Method)
     for e in _entries(f)
         m.sig <: (e::Core.SimpleVector)[1] && return nothing
     end
+    # rule 6 at the definition, a cheap rule (traits §14.2, §14.3): a declared type is built from concrete types, traits,
+    # types with a contract and variables; in `@enforce_fully_typed` the method does not exist, in warn mode the module's
+    # report names it
+    bad = _signature_not_rule6(m.sig)
+    (rt isa TypeVar || is_declared_type(rt)) || push!(bad, string("the result ", rt))
+    if !isempty(bad)
+        if _method_mode(m) == 2
+            ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
+            throw(DeclarationError(string(_callform(m.sig), "::", rt, " at ", m.file, ":", m.line, " in `@enforce_fully_typed`: ",
+                "its declared signature is not built from concrete types, traits, types with a contract and `where` ",
+                "variables (rule 6): ", join(bad, "; "))))
+        end
+        return nothing
+    end
     _check_nesting(f, m.sig, rt, nothing)
     ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, nothing, m.module, m.file, Int(m.line)))
     _note_declared!(f)

@@ -1,0 +1,650 @@
+# The package check (the design of fully typed packages, rules 1, 2, 7, 9, 13, 14, 16; its implementation plan §3.1,
+# §3.4; traits §14.3; compiler §2.7). Every entry of a module is checked at its check signature, all of them in one
+# closed check of a package: a set's members are not final there, an operation's call and a declared function's at an
+# open value has its declared result, and the members the check assumes at its places are its input. The boundary pass,
+# the library's hook on the check, judges where each call that takes an open value goes. The modes act on the report:
+# `@enforce_fully_typed @trait_module` refuses at the module's end (the package's precompile fails, with every fault in
+# one report); `@warn_not_fully_typed @trait_module` reports.
+
+# --- the boundary pass (rules 13, 14, 16's half for arguments) ---------------------------------------------------------
+
+"""
+    BoundaryUse
+
+A call in the checked module's own code that takes an open value (a value known by its set, a box, a stand-in, or a
+type that holds one at any depth), with the boundary pass's verdict: `:fault` (rule 13, 7, 14 or 16) or `:rests_on`
+(rule 14's residual: a call of Base's undeclared function at a type that holds an open variable, until Base declares
+it). `rule` is the rule it falls under.
+"""
+struct BoundaryUse
+    rule::Int
+    kind::Symbol
+    what::String
+    method::Method
+    line::Int
+    mi::Any
+    standin::Int          # the stand-in it names, or 0
+end
+
+mutable struct _BoundaryState
+    root::Module
+    strict_base::Bool       # rule 14's residual a fault too (Base's own audit)
+    uses::Vector{BoundaryUse}
+    seen::Set{Any}
+end
+
+# the hook the compiler calls at each known call that takes an open value (`ClosedCheck.hook`, compiler §2.7)
+struct _BoundaryHook
+    st::_BoundaryState
+end
+(h::_BoundaryHook)(interp, @nospecialize(f), argtypes::Vector{Any}, sv) = (_boundary!(h.st, interp, f, argtypes, sv); nothing)
+
+# How an argument's type is open: `:set` (a value known by its trait: a set instance or an intersection, not a concrete
+# member, or a box), `:standin` (a stand-in itself), `:holds` (a type that holds one at any depth), or `:none`
+function _open_class(@nospecialize(a))
+    a isa Core.TypeofVararg && (a = isdefined(a, :T) ? a.T : Any)
+    T = CC.widenconst(a)
+    T isa Type || return :none
+    # a box is a concrete type: its calls are settled by Lemma O (the implementation plan §3.4); one that holds a
+    # stand-in holds an open variable
+    T isa DataType && T <: Core.Dynamic && return mentions_standin(T) ? :holds : :none
+    _trait_of(T) !== nothing && return :set
+    is_standin(T) && return :standin
+    (mentions_standin(T) || (!isconcretetype(T) && ccall(:jl_has_open_set, Cint, (Any,), T) != 0)) && return :holds
+    return :none
+end
+
+# The library's machinery and Core's kept forms act on any member: the box's own API (`unwrap`, `like`, `withfields`,
+# `compiled_for`, `Dynamic{X}(x)`) and the forwarders the library makes. A call of one is no call at the member's type.
+function _trait_machinery(@nospecialize(f))
+    o = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : nothing) :
+        f isa Function ? parentmodule(typeof(f)) : nothing
+    o === nothing && return false
+    return o === Core && f isa Type ? (Base.unwrap_unionall(f)::DataType).name in _KEPT_NAMES :
+           _within_module(o, @__MODULE__)
+end
+
+# each combination of the argument types over their unions, up to 64; `nothing` past that
+function _combinations(ts::Vector{Any})
+    comps = Any[t isa Union ? Base.uniontypes(t) : Any[t] for t in ts]
+    prod(length, comps) > 64 && return nothing
+    return Any[collect(c) for c in Iterators.product(comps...)]
+end
+
+# Rule 16's half for arguments: each combination of the call's argument types lies within one of the function's
+# declared signatures (an operation's entries, or a declared function's). Returns the first combination outside
+# every one, or nothing.
+function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
+    F = typeof(f)
+    sigs = Any[]
+    if isop
+        es = Any[]
+        for p in wts
+            ccall(:jl_has_open_set, Cint, (Any,), p) != 0 && CC.operation_entries!(es, F, p, 0)
+        end
+        for e in es
+            S = (e::Core.SimpleVector)[2]
+            if S isa Type && Base.has_free_typevars(S)
+                for p in wts
+                    ccall(:jl_has_open_set, Cint, (Any,), p) != 0 || continue
+                    S2 = try Base.rewrap_unionall(S, bare(p)) catch; S end
+                    Base.has_free_typevars(S2) || (S = S2; break)
+                end
+            end
+            push!(sigs, S)
+        end
+    else
+        for e in _entries(f)
+            push!(sigs, (e::Core.SimpleVector)[1])
+        end
+    end
+    isempty(sigs) && return nothing
+    combos = _combinations(wts)
+    combos === nothing && return nothing
+    for c in combos
+        tt = try Tuple{F, c...} catch; continue end
+        any(S -> (try tt <: S catch; false end), sigs) || return tt
+    end
+    return nothing
+end
+
+function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vector{Any}, sv)
+    sv isa CC.InferenceState || return
+    mi = sv.linfo
+    m = mi.def
+    m isa Method || return
+    # the module's own code (the owner rule, traits §14.1): Base's and other packages' code is theirs
+    _within_module(m.module, st.root) || return
+    (_is_trait_method(m) || _is_forwarder(m)) && return
+    # a call with keywords is the call of the function it names
+    args = argtypes
+    if f === Core.kwcall && length(argtypes) >= 3
+        g = CC.singleton_type(CC.widenconst(argtypes[3]))
+        g === nothing && return
+        f = g
+        args = Any[argtypes[3], argtypes[4:end]...]
+    end
+    _trait_machinery(f) && return
+    f === Base.kwerr && return                         # a keyword method's sorter reporting an unknown keyword
+    classes = Symbol[_open_class(args[k]) for k in 2:length(args)]
+    all(c -> c === :none, classes) && return
+    line = _line(sv, m)
+    key = (m, line, f, Any[CC.widenconst(a) for a in args[2:end] if !(a isa Core.TypeofVararg)])
+    key in st.seen && return
+    push!(st.seen, key)
+    any(a -> a isa Core.TypeofVararg, args) && return  # a splat: judged where its elements are passed on
+    wts = Any[CC.widenconst(a) for a in args[2:end]]
+    loc = string(m.name, " (", basename(string(m.file)), ":", line, ")")
+    sk = 0
+    for t in wts
+        ks = standins_in(t)
+        isempty(ks) || (sk = minimum(ks); break)
+    end
+    add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk))
+    F = typeof(f)
+    callform = _callform(Tuple{F, wts...})
+    # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16)
+    isop = _is_operation_fn(F)
+    if isop || !isempty(_entries(f))
+        bad = _outside_declarations(f, wts, isop)
+        bad === nothing && return
+        add!(16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
+            isop && any(w -> w isa UnionAll, wts) ? ": its values may come from two values of a trait with an open parameter, each of a type of its own; a method at the trait with its parameter (`f(c::X{T}) where {T}`) opens one value" : "",
+            ", in ", loc))
+        return
+    end
+    # an owner-only function (facts §3): no other package adds a method of it; the check follows it at the open type
+    # (a constructor's function is its type's: `Type{S}`)
+    CC.is_owner_only(f isa Type ? Type{f} : F) && return
+    # a struct's constructor, or a store, that keeps the value in a slot typed by its trait; a declared field written
+    for k in 2:length(args)
+        classes[k-1] === :set || continue
+        X = _trait_of(wts[k-1])
+        X === nothing && (X = wts[k-1] <: Core.Dynamic ? (wts[k-1]::DataType).parameters[1] : nothing)
+        X === nothing && continue
+        _stores_in_slot(f, args, k, X) && (classes[k-1] = :none; continue)
+        if f isa Type
+            S = Base.unwrap_unionall(f)
+            if S isa DataType && isstructtype(S) && !isabstracttype(S) && k - 1 <= fieldcount(S)
+                FT = fieldtype(S, k - 1)
+                FT isa TypeVar && (FT = FT.ub)
+                (FT isa Type && X <: FT) && (classes[k-1] = :none; continue)
+            end
+        end
+        if (f === convert && k == 3) || (f === isa && k == 2)
+            Y = _type_bound(args[f === convert ? 2 : 3])
+            (Y !== nothing && istrait(Base.unwrap_unionall(Y)) && X <: Y) && (classes[k-1] = :none; continue)
+        end
+        if f === setproperty! && k == 2 && length(args) == 4 && args[3] isa CC.Const && args[3].val isa Symbol
+            any(fd -> fd.name === args[3].val && !fd.isconst, (fd for (c, _) in _contracts_of(X) for fd in c.fields)) &&
+                (classes[k-1] = :none; continue)
+        end
+        k == 2 && length(args) == 2 && _equation_function(X, f) && (classes[k-1] = :none; continue)
+    end
+    all(c -> c === :none, classes) && return
+    owner = f isa Function ? parentmodule(F) : f isa Type ? _owner_module(f) : nothing
+    base = owner !== nothing && (owner === Base || owner === Core || _within_module(owner, Base) || _is_stdlib(owner))
+    if any(c -> c === :set, classes)
+        # rule 13: a value known by its trait passed to a function outside its contract
+        add!(13, :fault, string(callform, " passes a value known by its trait to `", f isa Function ? nameof(f) : f,
+            "`: no operation of its trait, no declared signature, not owner-only. A member's owner may add a method of it ",
+            "that this check cannot see. Make it an operation, declare it, or keep it internal; in ", loc))
+        return
+    end
+    # rule 14: a value of an open variable, or whose type holds one, passed to a function whose result is not declared in
+    # its terms. Where the function is Julia's (Base, Core, a standard library) it waits on Base's declarations (rule 22)
+    # and is listed; a call that needs a method the variable has not is a "no method" there, the package's by rule 15's
+    # stand-in clause, or a call that only raises at the stand-in (rule 7)
+    if base && !st.strict_base
+        add!(14, :rests_on, string("Base's `", f isa Function ? nameof(f) : f, "` at ", callform, " in ", loc))
+    else
+        add!(14, :fault, string(callform, " passes a value whose type holds an open variable to `",
+            f isa Function ? nameof(f) : f, "`, whose result is not declared in terms of it; in ", loc))
+    end
+    return
+end
+_is_stdlib(m::Module) = (r = _package_root_of(m); r !== nothing && occursin(string(Sys.STDLIB), string(pathof(r))))
+function _package_root_of(m::Module)
+    while true
+        p = parentmodule(m)
+        (p === m || Base.is_root_module(m)) && return m
+        m = p
+    end
+end
+
+# --- raises on purpose (rule 7: what the check decides because of the stand-in's type) ---------------------------------
+
+# Whether a call at types that hold stand-ins may return where nothing is known of the variables (the generalized
+# signature: each stand-in replaced by a variable under its bound, a box by its trait). A call that only raises at the
+# stand-in and may return at the bound needs a method the stand-in has not; one that raises at the bound too raises
+# on purpose.
+function _may_return_at_bound(@nospecialize(tt), world::UInt)
+    G = _generalize(_unbox(tt))
+    G === nothing && return true
+    ct = try Base.code_typed_by_type(G; optimize = false, world, interp = _walk_interp(world)) catch; return true end
+    isempty(ct) && return true
+    return any(p -> p.second !== Union{}, ct)
+end
+
+# a box `Dynamic{X}` read as a value known by its trait `X`, at any depth (the generalized form of a box, traits §7.3)
+function _unbox(@nospecialize(T), depth::Int = 0)
+    depth > 8 && return T
+    if T isa DataType
+        T <: Core.Dynamic && !isempty(T.parameters) && return T.parameters[1]
+        isempty(T.parameters) && return T
+        ps = Any[p isa Type ? _unbox(p, depth + 1) : p for p in T.parameters]
+        return try T.name.wrapper{ps...} catch; T end
+    end
+    return T
+end
+
+# A method that serves an operation for a member is called only within the operation's declared signature (rule 10):
+# its untyped arguments are read at the declared types at the member's trait instance (`cput!(c, x)` of `@implement
+# Col{T} Vector{T} where {T}` at `cput!(::Vector{T}, ::T)`, the trait's `T` the member's). Subtyping meets a set with a
+# member pattern without binding the trait's parameters, so the instance comes from the membership (`_member_instance_at`).
+function _served_check_signature(m::Method, cs::CheckSignature)
+    cs.sig === nothing && return cs
+    _serves_operation(m) || return cs
+    msig = Base.unwrap_unionall(m.sig)::DataType
+    F = msig.parameters[1]
+    X = _operation_of(F)
+    X === nothing && return cs
+    ps = Any[(cs.sig::DataType).parameters...]
+    length(ps) >= 2 || return cs
+    at = try _member_instance_at(ps[2], X) catch; nothing end
+    at === nothing && return cs
+    inst = at.inst
+    es = Any[]
+    CC.operation_entries!(es, F, X, 0)
+    for e in es
+        S = (e::Core.SimpleVector)[2]
+        S isa Type || continue
+        Base.has_free_typevars(S) && (S = try Base.rewrap_unionall(S, X) catch; continue end)
+        length((Base.unwrap_unionall(S)::DataType).parameters) == length(ps) || continue
+        probe = try Tuple{F, inst, Any[Any for _ in 3:length(ps)]...} catch; continue end
+        I = try typeintersect(probe, S) catch; continue end
+        (I isa DataType && !Base.has_free_typevars(I)) || continue
+        out = copy(ps)
+        for k in 3:length(ps)
+            msig.parameters[k] === Any && (out[k] = I.parameters[k])
+        end
+        sig = try Tuple{out...} catch; continue end
+        return CheckSignature(cs.method, sig, cs.vars, cs.unhandled)
+    end
+    return cs
+end
+
+# --- the package check ----------------------------------------------------------------------------------------------
+
+# the methods that serve an operation for a member, defined in `M` at a type that names no set: entries too (the
+# review's P6, a family's implementation at an open parameter)
+function _serves_operation(m::Method)
+    u = Base.unwrap_unionall(m.sig)
+    (u isa DataType && !isempty(u.parameters)) || return false
+    _is_operation_fn(u.parameters[1]) || return false
+    return !any(p -> ccall(:jl_has_open_set, Cint, (Any,), p) != 0, u.parameters[2:end])
+end
+
+"""
+The entries of a module (the implementation plan §3.1): the methods of its exported and `public` functions and types,
+its methods of other packages' functions, the methods that serve an operation for its members. `own`: only the methods
+of `M` itself, not of its submodules (a module's mode does not cover its submodules, compiler §2.7).
+"""
+function package_entries(M::Module; own::Bool = false)
+    out = Method[]
+    for (m, kind) in _package_methods(M)
+        own && m.module !== M && continue
+        if kind in (:public, :foreign)
+            push!(out, m)
+        elseif kind === :machinery && !_is_trait_method(m) && !_is_forwarder(m) && _serves_operation(m) &&
+               !startswith(string(m.name), "#")
+            push!(out, m)
+        elseif kind === :internal && _serves_operation(m)
+            push!(out, m)
+        end
+    end
+    return out
+end
+
+# the code instance of each method instance the check made, and the roots each reaches, through the edges
+function _check_reach(keep, mis::Vector{Any})
+    byMI = IdDict{Any,Vector{Any}}()
+    for ci in keep.codes
+        ci = ci::Core.CodeInstance
+        push!(get!(() -> Any[], byMI, CC.get_ci_mi(ci)), ci)
+    end
+    roots = IdDict{Any,Vector{Int}}()     # method instance => the entries whose code reaches it
+    for (r, mi) in enumerate(mis)
+        work = Any[mi]
+        seen = IdSet{Any}()
+        while !isempty(work)
+            x = pop!(work)
+            x in seen && continue
+            push!(seen, x)
+            push!(get!(() -> Int[], roots, x), r)
+            for ci in get(byMI, x, Any[])
+                es = isdefined(ci, :edges) ? ci.edges : Core.svec()
+                for e in es
+                    e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+                    e isa Core.MethodInstance && push!(work, e)
+                end
+            end
+        end
+    end
+    return byMI, roots
+end
+
+"""
+    _check_methods(ms; root, overrides, depth, branch, strict_base) -> Vector{MethodCheck}
+
+The methods `ms` checked at their check signatures, all in one closed check of a package (`fully_typed(…; package =
+true)`), with the boundary pass as its hook and the members it assumes at each place as its input; then, for each, the
+walk of rule 7's type tests, each test narrowed and its branch checked again at a fresh stand-in. The check leaves
+nothing in the world: its code is dropped at its end.
+"""
+function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothing, overrides = Dict{Int,Any}(),
+                        depth::Int = 0, branch::String = "", nopen::Int = 2, strict_base::Bool = false)
+    world = Base.get_world_counter()
+    out = Vector{Any}(undef, length(ms))
+    sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
+    assumed = Any[]
+    for (i, m) in enumerate(ms)
+        cs = _served_check_signature(m, check_signature(m; overrides))
+        vars = cs.vars
+        verdicts = Dict{Int,Symbol}()
+        for v in vars
+            verdicts[v.k] = v.kind === :trait ? :bounded : v.kind in (:concrete, :count, :contract) ? :none : :parametric
+        end
+        if cs.sig === nothing
+            out[i] = MethodCheck(m, nothing, vars, verdicts, StandInFault[], String[], String[], String[], nothing, join(cs.unhandled, "; "))
+            continue
+        end
+        seeds, pvars = _place_seeds(cs.sig, nopen)
+        append!(vars, pvars)
+        for v in pvars; verdicts[v.k] = :parametric; end
+        for (X, M) in seeds; push!(assumed, M => X); end
+        out[i] = MethodCheck(m, cs.sig, vars, verdicts, StandInFault[], String[], String[], String[], Any, join(cs.unhandled, "; "))
+        push!(sigs, cs.sig); push!(idx, i); push!(allvars, vars); push!(places, Set{Int}(v.k for v in pvars))
+    end
+    isempty(sigs) && return MethodCheck[out...]
+    rootmod = root === nothing ? _package_root(ms[1].module) : root
+    st = _BoundaryState(rootmod, strict_base, BoundaryUse[], Set{Any}())
+    base = _build_base()
+    keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed)
+    mis = Any[]
+    entry_of = IdDict{Any,Int}()
+    for (j, sig) in enumerate(sigs)
+        mm = Base._methods_by_ftype(sig, 1, world)
+        if mm isa Vector && length(mm) == 1
+            mi = CC.specialize_method(mm[1]::Core.MethodMatch)
+            push!(mis, mi); entry_of[mi] = j
+        else
+            push!(out[idx[j]].notes, "the check signature selects no one method")
+        end
+    end
+    fault!(j, f::StandInFault) = (c = out[idx[j]]; f in c.faults || push!(c.faults, f))
+    try
+        errors, parents = isempty(mis) ? (Any[], nothing) :
+            _with_build_settings(() -> CC.closed_check(mis, world, base; keep))[1:2]
+        byMI, reach = _check_reach(keep, mis)
+        entries_of(mi) = [entry_of[mis[r]] for r in get(reach, mi, Int[])]
+        V = CC.TrimVerifier
+        seen = Set{Tuple{Symbol,Int,String}}()
+        for (warn, e) in errors
+            if e isa V.NoMethod
+                lists = (NoMethodSite[], NoMethodSite[], NoMethodSite[])
+                _nomethod_sites!(lists, seen, e, parents)
+                js = entries_of(CC.get_ci_mi(e.site.codeinst))
+                isempty(js) && (js = collect(1:length(sigs)))
+                for s in lists[1], j in js
+                    fault!(j, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method (", basename(string(s.file)), ":", s.line, ")"), branch))
+                end
+                continue
+            end
+            warn && continue
+            e isa V.CallMissing || continue
+            frames = V.verify_create_stackframes(e.codeinst, e.stmtidx, parents)
+            at = isempty(frames) ? "" : string(" at ", basename(string(frames[1].file)), ":", frames[1].line)
+            call = sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))
+            # named at the first frame of the module's own code that reaches it, once there (as `fully_typed` names a
+            # refusal inside Base at the call in the user's code that leads to it)
+            k = findfirst(f -> (mm = _frame_method(f); mm isa Method && _within_module(mm.module, rootmod)), frames)
+            own = k === nothing ? "" : string(" below ", frames[k].func, " (", basename(string(frames[k].file)), ":", frames[k].line, ")")
+            key = (k === nothing ? Symbol(at) : Symbol(frames[k].file), k === nothing ? 0 : Int(frames[k].line), e.desc)
+            key in seen && continue
+            push!(seen, key)
+            txt = string(e.desc, ": ", call, at, own)
+            js = entries_of(CC.get_ci_mi(e.codeinst))
+            isempty(js) && (js = collect(1:length(sigs)))
+            for j in js
+                fault!(j, StandInFault(_named_standin(txt), :refusal, txt, branch))
+            end
+        end
+        # the module's own calls at an open value that only raise there and may return at the variable's bound
+        for (mi, cis) in byMI
+            js = entries_of(mi)
+            isempty(js) && continue
+            pl = union(Set{Int}(), (places[j] for j in js)...)
+            for (k, what) in _raises_in(cis, rootmod, pl, world)
+                for j in js
+                    fault!(j, StandInFault(k, :throws, what, branch))
+                end
+            end
+        end
+        # the boundary pass's verdicts
+        for u in st.uses
+            js = entries_of(u.mi)
+            isempty(js) && (js = [j for (j, i) in enumerate(idx) if ms[i] === u.method])
+            for j in js
+                c = out[idx[j]]
+                if u.kind === :rests_on
+                    x = replace(string("rests on ", u.what), r"Opaque\{1\d{5}\}" => "Opaque{…}")
+                    x in c.rests_on || push!(c.rests_on, x)
+                else
+                    fault!(j, StandInFault(u.standin, u.rule == 16 ? :existential : u.rule == 13 ? :boundary : u.rule == 14 ? :boundary : :needs_method,
+                                            string("rule ", u.rule, ": ", u.what), branch))
+                end
+            end
+        end
+        # each entry's result at its check signature
+        for mi in mis
+            for ci in get(byMI, mi, Any[])
+                out[idx[entry_of[mi]]] = _with_result(out[idx[entry_of[mi]]], (ci::Core.CodeInstance).rettype)
+                break
+            end
+        end
+    catch err
+        for i in idx
+            push!(out[i].notes, string("the check failed: ", first(sprint(showerror, err), 300)))
+        end
+    finally
+        CC.closed_drop!(keep, world)
+    end
+    # rule 7's walk, per entry: the type tests in the module's own code, and what code followed elsewhere rests on
+    for (j, i) in enumerate(idx)
+        c = out[i]
+        _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base)
+    end
+    return MethodCheck[out...]
+end
+_frame_method(f) = (li = f.linfo; li isa Core.CodeInstance && (li = CC.get_ci_mi(li)); li isa Core.MethodInstance ? li.def : li)
+_with_result(c::MethodCheck, @nospecialize(r)) =
+    MethodCheck(c.method, c.sig, c.vars, c.verdicts, c.faults, c.narrowed, c.rests_on, c.notes, r, c.unhandled)
+
+# In a check's code instances of one method instance: the rest of a split over a union of stand-ins where two values of
+# an existential meet, wherever the statement is (rule 15's stand-in clause). (The module's own calls that only raise
+# at an open value are read by the walk, on the code as written, rule 7.)
+function _raises_in(cis::Vector{Any}, root::Module, places::Set{Int}, world::UInt)
+    out = Tuple{Int,String}[]
+    for ci in cis
+        ci = ci::Core.CodeInstance
+        cmi = CC.get_ci_mi(ci)
+        m = cmi.def
+        m isa Method || continue
+        own = _within_module(m.module, root)
+        inf = ci.inferred
+        src = inf isa Core.CodeInfo ? inf : inf isa String ? (try Base._uncompressed_ir(ci, inf) catch; nothing end) : nothing
+        src isa Core.CodeInfo || continue
+        sv = src.ssavaluetypes
+        sv isa Vector || continue
+        spt = CC.sptypes_from_meth_instance(cmi)
+        for (i, st) in enumerate(src.code)
+            sv[i] === Union{} || continue
+            Meta.isexpr(st, :(=)) && (st = st.args[2])
+            (Meta.isexpr(st, :call) || Meta.isexpr(st, :invoke)) || continue
+            args = st.head === :invoke ? st.args[2:end] : st.args
+            fT = try CC.argextype(args[1], src, spt) catch; continue end
+            f = fT isa Core.Const ? fT.val : (fT isa DataType && isdefined(fT, :instance)) ? fT.instance : nothing
+            if f === Core.throw_methoderror && length(args) >= 2
+                ts = Any[_ci_argtype(a, src, spt, cmi) for a in args[2:end]]
+                bad = _mismatched_standins(ts, world, places)
+                bad === nothing || push!(out, (minimum(standins_in(bad)), string(_callform(bad),
+                    " has no method: two values of an open parameter meet, in ", m.name, " (", basename(string(m.file)), ":", m.line, ")")))
+                continue
+            end
+        end
+    end
+    return unique!(out)
+end
+
+# rule 7's walk and narrowing for one checked method (the second half of `check_method`)
+function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, root::Module; overrides, depth, branch,
+                           nopen, strict_base)
+    sig = c.sig
+    sig === nothing && return c
+    faults, narrowed, rests, notes, verdicts = c.faults, c.narrowed, c.rests_on, c.notes, c.verdicts
+    w = _walk_tests(sig, root)
+    append!(rests, w.rests)
+    for f in w.faults
+        push!(faults, StandInFault(f[1], f[2], f[3], branch))
+    end
+    append!(notes, w.notes)
+    known = Set{String}(f.what for f in faults)
+    if depth < 2
+        done = Set{Tuple{Int,Any}}()
+        for (k, S, what) in w.tests
+            (k, S) in done && continue
+            push!(done, (k, S))
+            v = findfirst(x -> x.k == k || standin_id(x.standin) == k, vars)
+            v === nothing && (push!(narrowed, string(what, ": not followed (a variable of a place)")); continue)
+            k = vars[v].k
+            for val in _narrowed_standins(S, vars[v])
+                if val === nothing
+                    push!(narrowed, string(what, ": the branch is dead at the variable's bound"))
+                    continue
+                end
+                if val isa String
+                    push!(narrowed, string(what, ": not followed (", val, ")"))
+                    continue
+                end
+                ov = copy(overrides); ov[k] = val
+                c2 = _check_methods([m]; root, depth = depth + 1, overrides = ov, branch = string(what, " → ", _tstr(val)), nopen, strict_base)[1]
+                n = 0
+                for f in c2.faults
+                    f.what in known && continue
+                    kk = (f.k == 0 || f.k == standin_id(val)) ? k : f.k
+                    push!(faults, StandInFault(kk, f.kind, f.what, f.branch)); n += 1
+                end
+                for x in c2.rests_on; x in rests || push!(rests, x); end
+                push!(narrowed, string(what, " → ", _tstr(val), ": ", n, " fault", n == 1 ? "" : "s"))
+                append!(narrowed, c2.narrowed)
+            end
+        end
+    end
+    if depth == 0
+        for k in w.layout
+            v = findfirst(x -> x.k == k, vars)
+            (v === nothing || vars[v].kind !== :open) && continue
+            ov = copy(overrides); ov[k] = OpaqueBits{k}
+            c2 = _check_methods([m]; root, depth = 2, overrides = ov, branch = string("at the immutable stand-in OpaqueBits{", k, "}"), nopen, strict_base)[1]
+            n = 0
+            for f in c2.faults
+                (f.k == k && !(f.what in known)) || continue
+                push!(faults, f); n += 1
+            end
+            push!(narrowed, string("a test of layout of ", vars[v].name, " → OpaqueBits{", k, "}: ", n, " fault", n == 1 ? "" : "s"))
+        end
+    end
+    unique!(f -> (f.k, f.kind, f.what, f.branch), faults)
+    for f in faults
+        haskey(verdicts, f.k) && verdicts[f.k] === :parametric && (verdicts[f.k] = :fault)
+    end
+    unique!(narrowed); unique!(rests); unique!(notes)
+    return c
+end
+
+# --- the modes: refused at the module's end, reported, checked again at an edit -------------------------------------
+
+"""
+    PackageCheckError
+
+Raised at the end of a module in `@enforce_fully_typed @trait_module` whose package check has a fault (traits §14.3):
+the package's precompile fails, with every fault in one report. Raised too where a method defined after the module's
+end fails the check; the method does not exist.
+"""
+struct PackageCheckError <: Exception
+    report::FullyTypedModuleReport
+end
+function Base.showerror(io::IO, e::PackageCheckError)
+    print(io, "PackageCheckError: the module ", e.report.mod, " is in `@enforce_fully_typed`, and its package check found ",
+          "faults (traits §14.3):\n")
+    show(io, MIME"text/plain"(), e.report)
+end
+
+# the modules whose package check ran at their end in this session: a method defined later is checked alone
+const _PACKAGE_CHECKED = IdDict{Module,Bool}()
+
+# At a module's end (the module-end hook, compiler §10.1; it runs while a package's image is written): a module in a
+# fully typed mode is checked, its surface and all its entries in one closed check of a package
+function _package_check_at_end(M::Module)
+    mode = _module_mode(M)
+    # (a measurement's knob, X-5: `JULIA_TW_PACKAGE_CHECK=<module names>` checks those modules as in warn mode)
+    mode == 0 && string(nameof(M)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',') && (mode = 1)
+    mode == 0 && return nothing
+    err = _outside_the_image() do
+        t = time()
+        r = check_fully_typed(M; own = true)
+        _WALK_INTERP[] = nothing                    # the walk's code goes with the check
+        haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods),
+            " entries in ", round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r))
+        _PACKAGE_CHECKED[M] = true
+        isfullytyped(r) && return nothing
+        mode == 2 && return PackageCheckError(r)
+        @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r))
+        return nothing
+    end
+    err === nothing || throw(err)
+    return nothing
+end
+
+# The check's own code, compiled while a package is precompiled, is the library's, not the package's: it is not recorded
+# for the package's image (traits §14.1, the check leaves nothing in the world), as Julia records none of the code it
+# compiles for a load's validation (`Base.include_package_for_output`)
+function _outside_the_image(f)
+    ccall(:jl_generating_output, Cint, ()) == 0 && return f()
+    ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+    try
+        return f()
+    finally
+        ccall(:jl_set_newly_inferred, Cvoid, (Any,), Base.newly_inferred)
+    end
+end
+
+# A method of a checked module defined after its end (an edit): checked alone, refused in enforce mode (the method goes)
+function _package_check_edit(m::Method)
+    M = m.module
+    get(_PACKAGE_CHECKED, M, false) || return nothing
+    mode = _module_mode(M)
+    mode == 0 && return nothing
+    entries = package_entries(M; own = true)
+    m in entries || return nothing
+    c = check_method(m; root = _package_root(M))
+    isfullytyped(c) && return nothing
+    r = FullyTypedModuleReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c], String[])
+    if mode == 2
+        ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
+        throw(PackageCheckError(r))
+    end
+    _runtime_site(() -> @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r)))
+    return nothing
+end

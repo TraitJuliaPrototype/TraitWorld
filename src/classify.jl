@@ -419,6 +419,8 @@ end
 const _PENDING_BOUNDED = Tuple{Method, Vector{Symbol}}[]
 
 function _check_bounded(m::Method)
+    # in a module in a fully typed mode the package check is the bounded check (traits §7.3, §14.3)
+    _module_mode(m.module) == 0 || return nothing
     _check_pending_bounded(m.module, m.name)
     _at_box_checked(m) || return nothing
     _bounded(m) || return nothing
