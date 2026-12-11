@@ -18,48 +18,12 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
 
 # --- the traits ----------------------------------------------------------------------------------
 
-@trait IntegerLike begin
-    Base.:+(a::IntegerLike, b::Self)::Self
-    Base.:-(a::IntegerLike, b::Self)::Self
-    Base.:+(a::IntegerLike, b::Int)::IntegerLike
-    Base.:-(a::IntegerLike, b::Int)::IntegerLike
-    Base.one(a::IntegerLike)::Self
-    Base.zero(a::IntegerLike)::Self
-    Base.Int(a::IntegerLike)::Int
-end
-@doc """
-    IntegerLike
-
-An integer type's values: addition and subtraction closed over the type (`n + m`, `n - m` with `m`
-of the same type, a value of the type), mixed with an `Int` through Julia's promotion (`n + 1`, a
-value known as `IntegerLike` only), `one(n)`, `zero(n)`, and conversion to `Int` (`Int(n)`, which may
-raise `InexactError`). Base's members: `Signed` and `Unsigned` (`Bool` is neither: `true + true` is
-an `Int`). Multiplication, comparison and conversion from an `Int` are not operations: each would be a
-method of Base's function at the kept forms with a second argument, which ends plain code that calls
-the function at an abstract type when the library loads (`oftype(::Any, ::Int)`).
-""" IntegerLike
-
-"""
-    lengthtype(T::Type) -> Type
-
-The type of `length(x)` for a member `x` of type `T` of `HasTLength`: `Int` unless the member's
-owner defines it (a range over `BigInt`'s owner would define `BigInt`).
-"""
-lengthtype(::Type) = Int
-
-@trait HasTLength{L} begin
-    L = lengthtype(Self)
-    Base.length(c::HasTLength)::L
-end
-@doc """
-    HasTLength{L}
-
-A finite number of items, of the length type `L = lengthtype(Self)`: `length(c)::L`, expected in
-constant time. The member fixes `L`: code compiled for a member knows it exactly (`Int` for an
-`Array`). A membership's check verifies the result's type, not its value: trait code does not index
-without bounds checks on a member's `length` alone. Code that needs an `Int` bounds by
-`HasTLength{Int}`; code for every length type by [`HasLength`](@ref).
-""" HasTLength
+# `IntegerLike` and `HasTLength{L}` (with `lengthtype`) are Base's (traits §10.1, §10.4; lowering §10): declared in its
+# image, in `base/declared.jl`, with their kept forms' forwarding methods and Base's types' memberships. Their
+# operations are Base's functions over Base's types, and only `length`'s owner declares its signature: a library that
+# declared them would add methods of Base's functions at the kept forms at its load, which end plain code (GT-37).
+# BaseTraits exports them; `HasLength` is its alias.
+using Base: IntegerLike, HasTLength, lengthtype
 
 """
     HasLength = HasTLength{L} where {L <: IntegerLike}
@@ -201,11 +165,6 @@ declared type, as a declared field's read.
 
 # --- Base's types, by Base's abstract types and Base's own methods (lowering §10) ---------------
 
-@implement IntegerLike Signed
-@implement IntegerLike Unsigned
-@implement HasTLength{Int} AbstractArray
-@implement HasTLength{Int} AbstractDict
-@implement HasTLength{Int} AbstractSet
 @implement Iterable{T} AbstractArray{T} where {T}
 @implement Iterable{Pair{K, V}} AbstractDict{K, V} where {K, V}
 @implement Iterable{T} AbstractSet{T} where {T}

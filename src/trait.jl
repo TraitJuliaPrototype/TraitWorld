@@ -471,10 +471,13 @@ end
 # `getfield(d, :object)`: read so, a closed build knows the value for the object a box holds, never a box (compiler
 # §7.6). Marked `:kept_forwarding`, so that the library's readers take them as the contract's own, as a trait's
 # method that reads its receiver through `_fwd` (not checked at the box, no forwarder).
-# A further argument keeps its declared type where that type names neither the trait's parameters, nor `Self`, nor
-# the operation's own variables (`io::IO`, `i::Int`), so that the method is more specific than one of the function
-# that types those arguments and takes any receiver (Base's `show(io::IO, x)`); the others are untyped, but where
-# two declarations at one arity differ in them.
+# The signature is the operation's declared signature (lowering §2): `Self` the kept form at the receiver and the
+# trait at every further argument declared `Self` (at a kept form such an argument is any member, answered by the
+# member's method when it runs). A further argument keeps its declared type where that type names neither the
+# trait's parameters, nor `Self`, nor the operation's own variables (`io::IO`, `i::Int`), so that the method is more
+# specific than one of the function that types those arguments and takes any receiver (Base's `show(io::IO, x)`);
+# the others are untyped, but where two declarations at one arity differ in them: a parameter is bound by the box's
+# instance, not by a further argument, and a member's own method may convert there (`push!(::Vector{Float64}, 1)`).
 function _kept_forwarders(trait::Symbol, params::Vector{Symbol}, bounds::Vector{Any}, op, overloaded::Bool)
     lib(s) = GlobalRef(@__MODULE__, s)
     full = isempty(params) ? trait : Expr(:curly, trait, params...)
@@ -488,6 +491,10 @@ function _kept_forwarders(trait::Symbol, params::Vector{Symbol}, bounds::Vector{
         for (i, (nm, ty)) in enumerate(op.args)
             a = if i == op.receiver
                 Expr(:(::), nm, Expr(:curly, lib(K), Expr(:<:, recty)))
+            elseif ty === :Self && !overloaded
+                # a further argument declared `Self` is any member at a kept form: typed by the trait, so that the
+                # method lies within the operation's declaration (lowering §2): `isless(a::Dynamic{<:X}, b::X)`
+                Expr(:(::), nm, trait)
             elseif ty !== nothing && (overloaded || !_mentions_any(ty, vcat(params, Symbol[:Self], wnames)))
                 Expr(:(::), nm, _subst(ty, :Self, full))
             else
@@ -559,25 +566,14 @@ function _kept_answers(@nospecialize(f))
     return any(m -> m.sig == sig, methods(f))
 end
 
-"what `_equation_value` answers where no equation of the trait instance or a supertrait names the function"
-struct NoEquation end
-
-"""
-    _equation_value(f, X) -> the parameter's value, or NoEquation()
-
-The value at the trait instance `X` of the parameter that an equation `P = f(Self)` of `X` or of a supertrait defines.
-Each `@trait` adds its method at its exact instances, `Type{X{P…}}`, so the methods of two traits never meet; it
-compares `f` with its equations' functions and asks its supertraits' instances in order. An intersection asks its
-components in order. Every step is a call at constant types, so the value folds where the code is compiled.
-"""
-_equation_value(f::F, ::Type{X}) where {F, X} =
-    X isa DataType && X.name === _ALL_NAME ? _equation_value_first(f, X.parameters[1]) : NoEquation()
-const _ALL_NAME = Base.unwrap_unionall(Core.All).name     # (a signature at `All{C}` with `C` free is at `C`)
-_equation_value_first(f::F, ::Type{Tuple{}}) where {F} = NoEquation()
-function _equation_value_first(f::F, ::Type{C}) where {F, C <: Tuple}
-    v = _equation_value(f, fieldtype(C, 1))
-    return v isa NoEquation ? _equation_value_first(f, Base.tuple_type_tail(C)) : v
-end
+# `_equation_value(f, X)` and `NoEquation` are Base's (`base/declared.jl`), since Base's own sets with an equation
+# (`HasTLength{L}`, `L = lengthtype(Self)`) answer through the kept forms as a library's trait does: the value at the
+# trait instance `X` of the parameter that an equation `P = f(Self)` of `X` or of a supertrait defines, or
+# `NoEquation()`. Each `@trait` adds its method of Base's function at its exact instances, `Type{X{P…}}`, so the
+# methods of two traits never meet; it compares `f` with its equations' functions and asks its supertraits'
+# instances in order. An intersection asks its components in order. Every step is a call at constant types, so the
+# value folds where the code is compiled.
+import Base: _equation_value, NoEquation
 
 # a trait's method of `_equation_value`: its equations `P = f(Self)`, then its supertraits' instances
 function _equation_value_method(trait::Symbol, params::Vector{Symbol}, bounds::Vector{Any}, supers::Vector{Any},
