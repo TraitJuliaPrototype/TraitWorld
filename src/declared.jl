@@ -314,7 +314,10 @@ function _declared_verdicts(m::Method, es::Core.SimpleVector)
             continue
         end
         # (a keyword method's body is inferred through its kwcall method: the positional method's result is its result)
-        kind, rt, declared = _judge_at_check_signature(m, s, esig, e[2], world)
+        # (the stand-ins, the walk and inference handle types of any kind: a run-time site by intent, the definition
+        # hook's own code stays in the deep class, gate n36)
+        j = _runtime_site(_judge_at_check_signature, m, s, esig, e[2], world)::Tuple{Symbol,Any,Any}
+        kind, rt, declared = j[1], j[2], j[3]
         push!(out, DeclaredVerdict(m, kind, s, rt, declared, e))
     end
     if !within_some && !own && !isempty(es)
@@ -442,7 +445,7 @@ function _verdict_message(v::DeclaredVerdict)
     F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
     f = (F::DataType).instance
     decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
-    where_ = string(_written_of_form(m), " at ", m.file, ":", m.line, " (", m.module, ")")
+    where_ = string(_runtime_site(_written_of_form, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
         return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
