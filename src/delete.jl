@@ -86,9 +86,15 @@ end
 # answers (compiler §10.4, `_CHECKED`), for each member a pattern made; its pattern for first uses.
 function _forget_membership!(@nospecialize(X), @nospecialize(member), @nospecialize(inst))
     Xb = bare(X)
-    for key in _runtime_site(collect, keys(_CHECKED))      # Base's walk of an `IdDict{Any}` (W-167)
+    lock(_CHECKED_LOCK)
+    ks = try
+        _runtime_site(collect, keys(_CHECKED))      # Base's walk of an `IdDict{Any}` (W-167)
+    finally
+        unlock(_CHECKED_LOCK)
+    end
+    for key in ks
         T, Y = key
-        Y === Xb && T isa Type && T <: member && delete!(_CHECKED, key)
+        Y === Xb && T isa Type && T <: member && _checked_delete!(key)
     end
     for recs in _FIXED_LISTS
         _forget_under!(recs, member, Xb)

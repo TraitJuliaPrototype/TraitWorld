@@ -898,8 +898,37 @@ function _patterns_for(@nospecialize(T), @nospecialize(X))
     return out
 end
 
-"the kept answers per (member type, trait): `nothing` for a member that passed, else the error"
+"the kept answers per (member type, trait): `nothing` for a member that passed, else the error; `InProgress(task)` while a task checks it"
 const _CHECKED = IdDict{Any,Any}()
+# Checks run on several threads at once (compiler §10.4: a check is the task's state): the table is read and written
+# under a lock held only for that, never across a check
+const _CHECKED_LOCK = ReentrantLock()
+function _checked_get(@nospecialize(key))
+    lock(_CHECKED_LOCK)
+    try
+        return get(_CHECKED, key, missing)
+    finally
+        unlock(_CHECKED_LOCK)
+    end
+end
+function _checked_set!(@nospecialize(key), @nospecialize(v))
+    lock(_CHECKED_LOCK)
+    try
+        _CHECKED[key] = v
+    finally
+        unlock(_CHECKED_LOCK)
+    end
+    return nothing
+end
+function _checked_delete!(@nospecialize(key))
+    lock(_CHECKED_LOCK)
+    try
+        delete!(_CHECKED, key)
+    finally
+        unlock(_CHECKED_LOCK)
+    end
+    return nothing
+end
 
 """
     check_first_use(T, X)
@@ -911,23 +940,38 @@ function check_first_use(@nospecialize(T), @nospecialize(X))
     # `Callable` has no contract to check at a member: its signature is checked at the box (traits §9)
     bare(X) === Core.Callable && return nothing
     key = (T, bare(X))
-    r = get(_CHECKED, key, missing)
+    me = current_task()
+    lock(_CHECKED_LOCK)
+    r = try
+        r0 = get(_CHECKED, key, missing)
+        r0 === missing && (_CHECKED[key] = InProgress(me))    # this task checks it
+        r0
+    finally
+        unlock(_CHECKED_LOCK)
+    end
+    # another task's check of the same member: its answer, once it ends (the hook runs where no runtime lock is held,
+    # compiler §10.4, so waiting may switch tasks)
+    while r isa InProgress && (r::InProgress).task !== me
+        yield()
+        r = _checked_get(key)
+        r === missing && return check_first_use(T, X)          # that check raised, and kept nothing: check it here
+    end
     if r === missing
         # a member by its definition used before its `@implement` (traits §5.2): raised at each use,
         # and not kept, since the declaration may follow
         u = _undeclared_by_definition(T)
-        u === nothing || throw(u)
-        _CHECKED[key] = _IN_PROGRESS
+        u === nothing || (_checked_delete!(key); throw(u))
         r = try
             _check_pattern_member(T, X)
         catch err
-            delete!(_CHECKED, key)
+            _checked_delete!(key)
             rethrow()
         end
-        _CHECKED[key] = r
+        _checked_set!(key, r)
         # a checked member of a pattern joins its trait's candidates for the split (compiler §7.2)
         r === nothing && isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
-    elseif r === _IN_PROGRESS
+    elseif r isa InProgress
+        # this task's own check reaches its member again
         throw(ImplementError(X, T, "the check of $T as a member of $(bare(X)) reaches $T again"))
     end
     r === nothing || throw(r)
@@ -955,8 +999,9 @@ function _undeclared_by_definition(@nospecialize(T))
     return nothing
 end
 
-struct InProgress end
-const _IN_PROGRESS = InProgress()
+struct InProgress
+    task::Task
+end
 
 # the runtime's member hook (compiler §10.4): called at a member's first use at dispatch
 _member_hook(@nospecialize(T), @nospecialize(X)) = (check_first_use(T, X); nothing)
@@ -1008,13 +1053,13 @@ end
 # inference, as an image's membership's are; the answer joins the library's own.
 function _restore_checked!(@nospecialize(T), @nospecialize(X))
     key = (T, bare(X))
-    get(_CHECKED, key, missing) === missing || return nothing
+    _checked_get(key) === missing || return nothing
     r = _member_instance_at(T, X)::Union{Nothing,_MemberAt}
     r === nothing && return nothing
     Tinst, how = r.inst, r.how
     _forget_records!(X, T)
     _record_checks!(X, T, _records_at(X, T, Tinst, how)...)
-    _CHECKED[key] = nothing
+    _checked_set!(key, nothing)
     isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
     return nothing
 end
