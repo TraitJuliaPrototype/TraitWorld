@@ -526,10 +526,15 @@ pick16(n::Int) = Raw16(FS16[1][mod1(n, 5)], FS16[2][mod1(n + 1, 5)], FS16[3][mod
 trips16(n::Int) = enter16([pick16(n + k) for k in 1:5])
 
 @testset "closed check: past the product's bound, the forwarder boxes each argument apart" begin
-    r = _closed_members(trips16, (Int,))
-    @test r.errors == 0
+    # (the check's code leaves the caches at its end, traits §14.1: a check kept between calls is read, then dropped)
+    world = Base.get_world_counter()
+    mi = _CC.specialize_method(Base._methods_by_ftype(Base.signature_type(trips16, (Int,)), 1, world)[1])
+    keep = _CC.ClosedCheck(TraitWorld._build_base())
+    res = _CC.closed_check(Any[mi], world, TraitWorld._build_base(); keep)
+    @test count(e -> !e[1], res[1]) == 0
     fwd = only(m for m in methods(mktrip16) if TraitWorld._is_forwarder(m))
-    specs = Any[s.specTypes for s in Base.specializations(fwd) if isdefined(s, :cache)]
+    specs = Any[_CC.get_ci_mi(ci).specTypes for ci in keep.codes if _CC.get_ci_mi(ci).def === fwd]
+    _CC.closed_drop!(keep, world)
     sig = Tuple{typeof(mktrip16), Callable{Tuple{Float64}, Float64}, Callable{Tuple{Int}, Float64}, Callable{Tuple{Int, Float64}, Float64}}
     @test sig in specs
     @test !any(s -> s.parameters[2] <: Function, specs)       # no forwarder per member of the first argument
