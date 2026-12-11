@@ -591,6 +591,9 @@ struct _WalkResult
     rests::Vector{String}
     layout::Set{Int}                         # variables a test of layout reads in code followed elsewhere
     notes::Vector{String}
+    # (variable, the abstract type tested, the test) in Julia's code: a test a type another package declares under the
+    # tested type turns (rule 19's residual, traits §14.4)
+    tested::Vector{Tuple{Int,Any,String}}
 end
 
 # a stand-in replaced by a variable under its bound: the signature at which nothing is known of the variable
@@ -668,7 +671,8 @@ an open value are faults. In code followed into Base or a plain package the test
 """
 function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
     world = Base.get_world_counter()
-    res = _WalkResult(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(), String[])
+    res = _WalkResult(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(), String[],
+                      Tuple{Int,Any,String}[])
     queue = Any[sig]
     seen = Set{Any}()
     first_m = true
@@ -737,7 +741,10 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200)
                 end
                 if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && (bt = _builtin_test(f, ats)) !== nothing &&
                    bt[2] !== :independent
-                    push!(res.rests, string("a type test, ", _builtin_test(f, ats)[3], ", in ", m.module, ".", loc))
+                    what = string("a type test, ", bt[3], ", in ", m.module, ".", loc)
+                    push!(res.rests, what)
+                    # at an abstract type: another package's type declared under it turns the test
+                    bt[1] != 0 && bt[2] isa Type && !Base.isdispatchelem(bt[2]) && bt[2] !== Any && push!(res.tested, (bt[1], bt[2], what))
                     continue
                 end
             end

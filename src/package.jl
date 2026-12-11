@@ -538,7 +538,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     walk || return MethodCheck[out...]
     for (j, i) in enumerate(idx)
         c = out[i]
-        _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base)
+        _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base, residuals)
     end
     return MethodCheck[out...]
 end
@@ -584,12 +584,21 @@ end
 
 # rule 7's walk and narrowing for one checked method (the second half of `check_method`)
 function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, root::Module; overrides, depth, branch,
-                           nopen, strict_base)
+                           nopen, strict_base, residuals = nothing)
     sig = c.sig
     sig === nothing && return c
     faults, narrowed, rests, notes, verdicts = c.faults, c.narrowed, c.rests_on, c.notes, c.verdicts
     w = _walk_tests(sig, root)
     append!(rests, w.rests)
+    # the tests met in Julia's code at an abstract type, at the entry's own variable: rule 19's residuals (traits §14.4),
+    # `(entry, isa, tested type, the test, variable)`, so that a package declaring a type under it finds the entry
+    if residuals !== nothing && depth == 0
+        for (k, S, what) in w.tested
+            any(v -> v.k == k, vars) || continue
+            r = (m, isa, S, what, k)
+            any(x -> x[1] === m && x[2] === isa && x[3] == S && x[5] == k, residuals) || push!(residuals, r)
+        end
+    end
     for f in w.faults
         push!(faults, StandInFault(f[1], f[2], f[3], branch))
     end

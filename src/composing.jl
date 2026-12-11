@@ -1,8 +1,10 @@
 # Where packages meet (the design of fully typed packages, rules 3, 17 and 19; traits §14.4).
 # - Rule 19, the second net: a package's precompile checks, at its own types, the checked packages' code its methods and
 #   memberships change: an entry that rests on Julia's undeclared function at a variable of its own (rule 14's residual),
-#   where the package adds a method of that function at its types; and the methods at a checked package's trait, at the
-#   package's member. Reported to the type's owner; refused where the package is in `@enforce_fully_typed` (rule 1).
+#   where the package adds a method of that function at its types; an entry whose code, followed into Julia's, tests its
+#   variable against an abstract type, where the package declares a type under it; and the methods at a checked
+#   package's trait, at the package's member. Reported to the type's owner; refused where the package is in
+#   `@enforce_fully_typed` (rule 1).
 # - Rule 17: an ambiguity between two packages' methods, met when they are loaded together, is reported to the one who
 #   loads them, who resolves it by defining the method (rule 3). A membership's is the runtime's report (compiler §5.4).
 
@@ -15,10 +17,18 @@
 const _RESIDUALS = IdDict{Any,Vector{Any}}()
 # the package roots whose modules ran the package check: their residuals are registered
 const _CHECKED_ROOTS = Base.IdSet{Module}()
+# A type test met in Julia's code at an entry's variable (rule 7's listed test, traits §14.4): `(entry, isa, S, what, k)`,
+# the tested abstract type `S` and the entry's variable `k`. Tested type => the residuals at it
+const _TESTED = IdDict{Any,Vector{Any}}()
 
 function _register_residuals!(root::Module, res::Vector{Any})
     push!(_CHECKED_ROOTS, root)
     for r in res
+        if length(r) == 5 && r[2] === isa
+            v = get!(() -> Any[], _TESTED, r[3])
+            any(x -> x[1] === r[1] && x[5] == r[5], v) || push!(v, r)
+            continue
+        end
         f = r[2]
         f isa Function || continue           # a constructor's residual: no other package adds a method of it
         v = get!(() -> Any[], _RESIDUALS, f)
@@ -157,6 +167,36 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
     return
 end
 
+# The entries a type `T` the package at `root` declares reaches: each entry of another checked package whose code, followed
+# into Julia's, tests its variable against an abstract type `T` is under. Checked at `T`, which takes the branch the
+# stand-in did not
+function _tested_items!(items, @nospecialize(T), root::Module)
+    for (S, recs) in _TESTED
+        T <: S || continue
+        for (entry, _, _, what, k) in recs
+            _package_root(entry.module) === root && continue
+            cs = try check_signature(entry; overrides = Dict{Int,Any}(k => T)) catch; continue end
+            cs.sig === nothing && continue
+            any(it -> it[2] === entry && it[3].sig == cs.sig, items) && continue
+            push!(items, (string("the type `", T, " <: ", S, "`"), entry, cs,
+                          string("which rests on ", replace(what, r"Opaque\{\d+\}" => "…"), ": a type test in Julia's code at a ",
+                                 "variable of its own (a residual), here at your type, which takes the branch the check did not"), nothing))
+        end
+    end
+    return
+end
+
+# the concrete types a module declares: rule 19's trigger at a tested type
+function _declared_types(M::Module)
+    out = Any[]
+    for nm in names(M; all = true)
+        Base.invokelatest(isdefinedglobal, M, nm) || continue
+        T = try Base.invokelatest(getglobal, M, nm) catch; continue end
+        (T isa DataType && isconcretetype(T) && parentmodule(T) === M) && push!(out, T)
+    end
+    return out
+end
+
 # The entries a membership `S` of the trait instance `inst` reaches: the methods at a checked package's trait, at `S`
 # (the compile requests of traits §16)
 function _membership_items!(items, @nospecialize(inst), @nospecialize(S), world::UInt)
@@ -183,6 +223,8 @@ Rule 19, the second net: the checked packages' code that `M`'s methods and membe
   `v::Vector{T}`): the entry, checked at the signature `M`'s types give that variable.
 - Each membership `M` declared in this session (while its package precompiles) in a checked package's trait: the
   methods at the trait, checked at the member.
+- Each concrete type `M` declares under an abstract type that a checked package's entry tests its variable against, in
+  Julia's code (`x isa Number` in Base's code at the entry's variable): the entry, checked at that type.
 Each is the closed check of a package at that signature, with the entry's own module as the owner of its code; a
 finding is an entry with a "no method" its owner answers for, or a call a closed build refuses. Run at the end of each
 module of a package that precompiles; `JULIA_TW_SECOND_NET=0` turns it off.
@@ -200,6 +242,11 @@ function check_added_behaviour(M::Module; memberships::Vector{Any} = Any[])
     end
     for (_, inst, S) in memberships
         _membership_items!(items, inst, S, world)
+    end
+    if !isempty(_TESTED)
+        for T in _declared_types(M)
+            _tested_items!(items, T, root)
+        end
     end
     out = AddedBehaviour[]
     isempty(items) && return out
@@ -264,7 +311,7 @@ function _second_net_at_end(M::Module)
         end
     end
     resize!(_NET_MEMBERSHIPS, j)
-    (isempty(_RESIDUALS) && isempty(mine)) && return nothing
+    (isempty(_RESIDUALS) && isempty(_TESTED) && isempty(mine)) && return nothing
     found = _outside_the_image() do
         t = time()
         r = check_added_behaviour(M; memberships = mine)
