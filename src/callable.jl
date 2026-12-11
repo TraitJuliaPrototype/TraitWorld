@@ -122,6 +122,22 @@ end
 # (`::Type{S}`, a destination `Vector{S}`), or a box at a stated signature (`f::Dynamic{Callable{Tuple{T}, S}}`), whose
 # parameter is invariant.
 
+# whether a signature names `Callable` at any depth (a loop, no closure: it runs at every definition)
+const _CALLABLE_NAME = (Base.unwrap_unionall(Core.Callable)::DataType).name
+function _mentions_callable(@nospecialize(t), depth::Int = 0)
+    depth > 12 && return false
+    t isa UnionAll && return _mentions_callable(t.var.ub, depth + 1) || _mentions_callable(t.body, depth + 1)
+    t isa Union && return _mentions_callable(t.a, depth + 1) || _mentions_callable(t.b, depth + 1)
+    t isa TypeVar && return _mentions_callable(t.ub, depth + 1)
+    t isa DataType || return false
+    t.name === _CALLABLE_NAME && return true
+    ps = t.parameters
+    for i in 1:length(ps)
+        _mentions_callable(ps[i], depth + 1) && return true
+    end
+    return false
+end
+
 # the method's variables that a call leaves unbound, each with its static parameter's number
 function _callable_unbound(m::Method)
     vars = TypeVar[]
