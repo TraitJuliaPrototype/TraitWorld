@@ -47,13 +47,14 @@ end
 module UnboundS
 using TraitWorld
 @enforce_fully_typed @trait_module
-export mapbox, onlyA
 function mapbox(f::Dynamic{Callable{Tuple{T}, S}}, v::Vector{T})::Vector{S} where {T, S}
     out = Vector{S}(undef, length(v))
     for i in eachindex(v); out[i] = f(v[i]); end
     return out
 end
-onlyA(f::Callable{Tuple{T}, S}, x::T)::Int where {T, S} = 1      # `S` never used as a value
+function onlyA(f::Callable{Tuple{T}, S}, x::T)::Int where {T, S}   # `S` never used as a value
+    return 1
+end
 end
 # the forms that bind `S` by another argument; in `@warn_not_fully_typed`, since rule 10's check of their implicit
 # declaration reports them wider at the kept forms (traits T-185)
@@ -61,7 +62,6 @@ const BOUND_LOGS = Test.collect_test_logs() do
     Core.eval(Main, :(module UnboundW
         using TraitWorld
         @warn_not_fully_typed @trait_module
-        export mapS, mapdest!
         function mapS(f::Callable{Tuple{T}, S}, ::Type{S}, v::Vector{T})::Vector{S} where {T, S}
             out = Vector{S}(undef, length(v))
             for i in eachindex(v); out[i] = f(v[i]); end
