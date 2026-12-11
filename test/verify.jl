@@ -202,6 +202,8 @@ inc9(x::Int) = x + 1
 triple9(x::Int) = 3x
 struct Holder9; f::Function; end
 @noinline keep9(h::Holder9) = h
+mutable struct Holder9m; f::Function; end       # a mutable field: inference reads it at its declared type, `Function`
+@noinline keep9(h::Holder9m) = h
 struct Wrap9{F}; f::F; end
 (w::Wrap9)(x::Int) = round(Int, w.f(Float64(x)))
 @implement Callable Wrap9{F} where {F}
@@ -215,6 +217,7 @@ end
 # own type and is no member; it is one where it reaches a place typed by the signature, an element here)
 two9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(F9b[inc9][1], n) + keep9(Holder9(triple9)).f(1)
 passed9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(keep9(Holder9(triple9)).f::F9b, n)
+passed9m(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(keep9(Holder9m(triple9)).f::F9b, n)
 wrapped9(n::Int) = handon9(Dynamic{F9a}(double9)) + sig9b(inc9, n)
 viaany9(n::Int) = anyhand9(Any[quad9]) + sig9a(double9, Float64(n))
 
@@ -225,9 +228,14 @@ viaany9(n::Int) = anyhand9(Any[quad9]) + sig9a(double9, Float64(n))
     @test r.errors == 0
     @test get(r.members, F9a, nothing) == Any[typeof(double9)]
     @test get(r.members, F9b, nothing) == Any[typeof(inc9)]
+    # a function inference knows through an immutable holder is passed as itself: compiled at its own type, no member
     r = _closed_members(passed9, (Int,))
     @test r.errors == 0
     @test get(r.members, F9a, nothing) == Any[typeof(double9)]
+    @test get(r.members, F9b, Any[]) == Any[]
+    # read from a place typed `Function` (a mutable field) and narrowed to the signature: a member at it (the calls at
+    # the value typed `Function` are compiler C-180's)
+    r = _closed_members(passed9m, (Int,))
     @test get(r.members, F9b, nothing) == Any[typeof(triple9)]
     # a callable family whose constructor is fed the first signature's members, handed on at the second: the
     # rounds converge, `Wrap9{M}` a member at the second only
