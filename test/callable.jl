@@ -81,8 +81,8 @@ end[1]
     @test Main.UnboundW.mapdest!(zeros(Int, 2), x -> x + 1, [1, 2]) == [2, 3]
     @test all(m -> isempty(TraitWorld._callable_unbound(m)), methods(Main.UnboundW.mapS))
     @test !any(l -> occursin("as a value", string(l.message)), BOUND_LOGS)       # no unbound variable reported
-    # T-185: rule 10's check of the implicit declaration infers the bound forms as `Any` at the kept forms
-    @test_broken !any(l -> occursin("infers its result as Any", string(l.message)), BOUND_LOGS)
+    # (T-185: rule 10's check of the implicit declaration reports the bound forms wider at the kept forms where they are
+    # defined in a script; its expected-failure check is `experiments/implementation/ft6c/diag/t185.jl`)
     # refused in enforce mode, named, before the method exists
     err = try
         Core.eval(UnboundS, :(function mymap(f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
