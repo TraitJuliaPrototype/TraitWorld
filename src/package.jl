@@ -39,6 +39,9 @@ struct _BoundaryHook
     st::_BoundaryState
 end
 (h::_BoundaryHook)(interp, @nospecialize(f), argtypes::Vector{Any}, sv) = (_boundary!(h.st, interp, f, argtypes, sv); nothing)
+# and at a call the check resolved at an abstract type that is no set (compiler §2.7): the function's methods there
+(h::_BoundaryHook)(interp, @nospecialize(f), argtypes::Vector{Any}, sv, kind::Symbol) =
+    (kind === :abstract && _boundary_abstract!(h.st, interp, f, argtypes, sv); nothing)
 
 # How an argument's type is open: `:set` (a value known by its trait: a set instance or an intersection, not a concrete
 # member, or a box), `:standin` (a stand-in itself), `:holds` (a type that holds one at any depth), or `:none`
@@ -205,6 +208,58 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     end
     return
 end
+# No method of a function the package does not own is final in its check (traits §14.3): other packages add methods in
+# the programs that use it, as they add members to its sets. A call in the module's own code that the check resolved at
+# an abstract type that is no set (an assertion `x::S`, a field typed `S`, an undeclared function's abstract result)
+# rests on the function's methods there. Julia's undeclared function: a residual, rule 14's ("rests on Base's `f` at
+# …"), which rule 19 checks where a package adds a method at its own type under `S`. Another package's undeclared
+# function: a fault, as at an open value. The module's own function, a declared one (rule 10 holds a method to its
+# declaration where it is defined) and an owner-only one are settled.
+function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vector{Any}, sv)
+    sv isa CC.InferenceState || return
+    mi = sv.linfo
+    m = mi.def
+    m isa Method || return
+    _within_module(m.module, st.root) || return
+    (_is_trait_method(m) || _is_forwarder(m)) && return
+    args = argtypes
+    if f === Core.kwcall && length(argtypes) >= 3
+        g = CC.singleton_type(CC.widenconst(argtypes[3]))
+        g === nothing && return
+        f = g
+        args = Any[argtypes[3], argtypes[4:end]...]
+    end
+    _trait_machinery(f) && return
+    f === Base.kwerr && return
+    any(a -> a isa Core.TypeofVararg, args) && return
+    wts = Any[CC.widenconst(a) for a in args[2:end]]
+    # (a call that holds an open value is the boundary pass's, above)
+    any(t -> _open_class(t) !== :none, wts) && return
+    F = typeof(f)
+    owner = f isa Function ? parentmodule(F) : f isa Type ? _owner_module(f) : nothing
+    owner === nothing && return
+    _within_module(owner, st.root) && return
+    (_is_operation_fn(F) || !isempty(_entries(f))) && return
+    CC.is_owner_only(f isa Type ? Type{f} : F) && return
+    line = _line(sv, m)
+    key = (m, line, f, wts, :abstract)
+    key in st.seen && return
+    push!(st.seen, key)
+    loc = string(m.name, " (", basename(string(m.file)), ":", line, ")")
+    tt = try Tuple{F, wts...} catch; nothing end
+    callform = _callform(Tuple{F, wts...})
+    abs = join(string.(filter(t -> !isconcretetype(t), wts)), ", ")
+    name = f isa Function ? nameof(f) : f
+    if owner === Base || owner === Core || _within_module(owner, Base) || _is_stdlib(owner)
+        st.strict_base ||
+            (push!(st.uses, BoundaryUse(14, :rests_on, string("Base's `", name, "` at ", callform, " in ", loc), m, line, mi, 0, tt)); return)
+    end
+    push!(st.uses, BoundaryUse(14, :fault, string(callform, " calls `", name, "`, ", owner === Base || owner === Core ? "Julia's" : string(_owner_name(owner), "'s"),
+        " undeclared function, at ", abs, ", an abstract type that is no set: its methods there are not final (another package ",
+        "adds one at its own type). Declare it, or call it at concrete types; in ", loc), m, line, mi, 0, tt))
+    return
+end
+
 _is_stdlib(m::Module) = (r = _package_root_of(m); r !== nothing && occursin(string(Sys.STDLIB), string(pathof(r))))
 function _package_root_of(m::Module)
     while true
@@ -443,7 +498,9 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             # variable of the entry (`V<k>`), so that a package that adds a method at its own types finds the entry
             if residuals !== nothing && u.kind === :rests_on && u.call !== nothing
                 pat = _generalize(u.call)
-                if pat !== nothing && Base.has_free_typevars(Base.unwrap_unionall(pat))
+                # (a call at an abstract type that is no set holds no variable: its pattern is the call itself, and
+                # rule 19 checks the entry at its own signature where a package adds a method under that type)
+                if pat !== nothing && (Base.has_free_typevars(Base.unwrap_unionall(pat)) || u.standin == 0)
                     F = (Base.unwrap_unionall(u.call)::DataType).parameters[1]
                     f = F isa DataType && isdefined(F, :instance) ? F.instance : F
                     for j in js

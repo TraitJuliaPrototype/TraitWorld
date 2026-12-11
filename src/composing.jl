@@ -135,7 +135,9 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
         res[1] === Union{} && continue
         env = res[2]::Core.SimpleVector
         overrides = Dict{Int,Any}()
-        own = false
+        # (a residual at an abstract type that is no set has no variable: the method's own types answer the call there,
+        # and the entry is checked at its own signature, with the method in force)
+        own = isempty(ks)
         for (i, k) in enumerate(ks)
             i <= length(env) || break
             v = env[i]
@@ -148,8 +150,9 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
         cs.sig === nothing && continue
         any(it -> it[2] === entry && it[3].sig == cs.sig, items) && continue
         push!(items, (string("the method ", _callform(pm.sig), " (", basename(string(pm.file)), ":", pm.line, ")"), entry, cs,
-                      string("which rests on ", replace(what, r"Opaque\{\d+\}" => "…"), ": a call of Julia's undeclared `", nameof(f), "` at a variable of its own ",
-                             "(rule 14's residual), here at your type, where your method answers it"), pm))
+                      string("which rests on ", replace(what, r"Opaque\{\d+\}" => "…"), ": a call of Julia's undeclared `", nameof(f), "` at ",
+                             isempty(ks) ? "an abstract type that is no set" : "a variable of its own",
+                             " (rule 14's residual), here at your type, where your method answers it"), pm))
     end
     return
 end
