@@ -103,3 +103,39 @@ end
     # a box of a trait that is no Equatable: `==` has the general declaration's result, `BoolLike`
     @test Base.infer_return_type(DB.eqany, (Vector{DB.Priced}, Vector{DB.Priced})) <: Base.BoolLike
 end
+
+## Rule 10 at the check signature (traits §6.8, §14.1): a declared result that names a variable is judged for that
+## variable, at the same stand-ins in the method and the declaration; a type test's branch at its narrowed stand-in; a
+## fault at an erasing method's kept forms reported once, at the method as written
+module DV
+using TraitWorld
+function vconv end; function vwrap end; function vpick end; function vapply end
+@declare vconv(::Type{T}, x)::T where {T}
+@declare vwrap(::Type{T}, x)::Vector{T} where {T}
+@declare vpick(::Type{T}, x)::T where {T}
+@declare vapply(f::Callable{Tuple{T}, S}, ::Type{S}, x::T)::S where {T, S}
+end
+module DW
+using TraitWorld
+import ..DV
+struct Mine end
+DV.vconv(::Type{T}, ::Mine) where {T} = 1                         # outside T but at T = Int
+DV.vwrap(::Type{T}, ::Mine) where {T} = Any[1]                    # outside Vector{T} but at T = Any
+struct Yours end
+DV.vconv(::Type{T}, y::Yours) where {T} = convert(T, y)           # within
+DV.vpick(::Type{T}, ::Mine) where {T} = T <: Integer ? 1 : error("no")   # outside T where T is an Integer but Int
+end
+@testset "rule 10 at the check signature" begin
+    r = check_declared(DW)
+    bad = Dict(string(v.method.name) => v for v in r.faults)
+    @test r.within == 1 && length(r.faults) == 3
+    @test bad["vconv"].kind === :disjoint && bad["vwrap"].kind === :disjoint && bad["vpick"].kind === :disjoint
+    msg = TraitWorld._verdict_message(bad["vconv"])
+    @test occursin("returns Int64, outside T", msg)
+    @test occursin("where T is a subtype of Integer", TraitWorld._verdict_message(bad["vpick"]))
+    Core.eval(DV, :(vapply(f::Callable{Tuple{T}, S}, ::Type{S}, x::T) where {T, S} = 1))   # outside S, at each kept form
+    r = check_declared(DV)
+    @test length(r.faults) == 1 && r.faults[1].kind === :disjoint
+    m = TraitWorld._verdict_message(r.faults[1])
+    @test occursin("vapply(f::Callable{Tuple{T}, S}", m) && occursin("outside S", m)
+end

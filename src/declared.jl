@@ -314,15 +314,75 @@ function _declared_verdicts(m::Method, es::Core.SimpleVector)
             continue
         end
         # (a keyword method's body is inferred through its kwcall method: the positional method's result is its result)
-        rt = _infer_new_method(m, s, world)
-        kind = rt <: declared ? :within :
-               typeintersect(rt, declared) === Union{} ? :disjoint : :wider
+        kind, rt, declared = _judge_at_check_signature(m, s, esig, e[2], world)
         push!(out, DeclaredVerdict(m, kind, s, rt, declared, e))
     end
     if !within_some && !own && !isempty(es)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
     end
     return out
+end
+
+_verdict_kind(@nospecialize(rt), @nospecialize(declared)) =
+    rt <: declared ? :within : typeintersect(rt, declared) === Union{} ? :disjoint : :wider
+const _VERDICT_RANK = (within = 0, wider = 1, disjoint = 2)
+
+# Rule 10's judgement (traits §6.8): the method's result, inferred at the check signature of its meeting `s` with the
+# declared signature `esig` (traits §14.1: each `where` variable at a fresh opaque stand-in, the same one in the method
+# and in the declaration, a trait at its box), against the declared result at the same stand-ins; then again at each
+# type test's narrowed stand-in in the module's own code. So a result that names a variable is judged for that
+# variable. The worst verdict, its result and the declared result, each stand-in printed as its variable. Where the
+# meeting has no check signature, it is judged there with its variables free.
+function _judge_at_check_signature(m::Method, @nospecialize(s), @nospecialize(esig), @nospecialize(ert), world::UInt)
+    cs = try check_signature(m; sig = s) catch; nothing end
+    if cs === nothing || cs.sig === nothing
+        declared = CC.declared_result_at(esig, ert, s)
+        rt = _infer_new_method(m, s, world)
+        return _verdict_kind(rt, declared), rt, declared
+    end
+    vars = cs.vars
+    named(@nospecialize(T)) = _standins_named(T, vars)
+    judge(@nospecialize(sc)) = (d = CC.declared_result_at(esig, ert, sc); r = _infer_new_method(m, sc, world);
+                                (_verdict_kind(r, d), r, d))
+    k0, r0, d0 = judge(cs.sig)
+    worst = (k0, named(r0), named(d0))
+    # the branches of the type tests met in the module's own code, each at its narrowed stand-in (one level)
+    if !isempty(vars)
+        w = try _walk_tests(cs.sig, _package_root(m.module); bound = 50) catch; nothing end
+        done = Set{Tuple{Int,Any}}()
+        for (k, S, what) in (w === nothing ? Tuple{Int,Any,String}[] : w.tests)
+            (k, S) in done && continue
+            push!(done, (k, S))
+            v = findfirst(x -> x.k == k || standin_id(x.standin) == k, vars)
+            v === nothing && continue
+            for val in _narrowed_standins(S, vars[v])
+                val isa Type || continue
+                cs2 = try check_signature(m; sig = s, overrides = Dict{Int,Any}(vars[v].k => val)) catch; nothing end
+                (cs2 === nothing || cs2.sig === nothing) && continue
+                k2, r2, d2 = judge(cs2.sig)
+                if _VERDICT_RANK[k2] > _VERDICT_RANK[worst[1]]
+                    uo = get(_UNDER_OF, val, nothing)
+                    at = string(" (where ", vars[v].name, " is ", uo === nothing ? _standins_named(val, vars) :
+                                string("a subtype of ", uo[1]), ")")
+                    worst = (k2, string(_standins_named(r2, cs2.vars), at), _standins_named(d2, cs2.vars))
+                end
+            end
+        end
+    end
+    return worst
+end
+
+# a type with each stand-in of `vars` printed as its variable: what the author wrote
+function _standins_named(@nospecialize(T), vars::Vector)
+    any(v -> v.standin !== nothing && v.standin isa Type && mentions_standin(T), vars) || return T
+    str = string(T)
+    for v in vars
+        v.standin isa Type || continue
+        for form in unique!([string(v.standin), repr(v.standin)])
+            str = replace(str, form => v.name)
+        end
+    end
+    return str
 end
 
 # Rule 10's "who": a method of another module's declared function names one of its definer's own types at a position
@@ -345,7 +405,7 @@ function _method_names_open_position(m::Method, @nospecialize(msig), @nospeciali
     return false
 end
 
-const _DECLARED_REPORTED = Set{Tuple{Method,Symbol}}()
+const _DECLARED_REPORTED = Set{Tuple{Module,Symbol,Int32,Symbol,Symbol}}()
 
 # What a verdict does, by the definer's mode (traits §6.8): within passes. Under `@enforce_fully_typed` every other
 # verdict refuses the method; under `@warn_not_fully_typed` it is reported. In a plain module a disjoint result is
@@ -366,8 +426,10 @@ function _act_on(v::DeclaredVerdict, m::Method; at_declaration::Bool = false)
     end
     msg = _verdict_message(v)
     mode == 2 && throw(DeclarationError(msg))
-    (m, v.kind) in _DECLARED_REPORTED && return nothing
-    push!(_DECLARED_REPORTED, (m, v.kind))
+    # once per definition: the kept forms an erasing method is made at report at the method as written
+    key = (m.module, m.file, m.line, m.name, v.kind)
+    key in _DECLARED_REPORTED && return nothing
+    push!(_DECLARED_REPORTED, key)
     _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
     return nothing
 end
@@ -380,7 +442,7 @@ function _verdict_message(v::DeclaredVerdict)
     F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
     f = (F::DataType).instance
     decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
-    where_ = string(_written_method(m), " at ", m.file, ":", m.line, " (", m.module, ")")
+    where_ = string(_written_of_form(m), " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
         return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
@@ -530,7 +592,11 @@ function check_declared(M::Module)
             vs = _declared_verdicts(m, es)
             bad = false
             for v in vs
-                v.kind === :within || (push!(faults, v); bad = true)
+                v.kind === :within && continue
+                bad = true
+                # once per definition: an erasing method's kept forms are one method as written
+                any(u -> u.kind === v.kind && u.method.file === m.file && u.method.line == m.line &&
+                         u.method.name === m.name && u.method.module === m.module, faults) || push!(faults, v)
             end
             bad || (within += 1)
         end
@@ -635,4 +701,43 @@ function _implement_declared_set!(mod::Module, @nospecialize(X), @nospecialize(m
     isempty(problems) || throw(ImplementError(X, member, problems))
     _declare_checked!(member, X, mod, nothing, :self)
     return nothing
+end
+
+# The method as written, where `m` is a kept form an erasing method is made at (traits §7.4): each argument at a kept
+# form printed at its trait, and the form named ("where compiled for `f`", "where `f` is boxed or compiled")
+function _written_of_form(m::Method)
+    sig = Base.unwrap_unionall(m.sig)
+    sig isa DataType || return _written_method(m)
+    traits = Dict{Int,Any}(); forms = String[]
+    for k in 2:length(sig.parameters)
+        p = sig.parameters[k]
+        u = p isa Union ? Base.uniontypes(p) : Any[p]
+        X = nothing
+        for q in u
+            q isa TypeVar && (q = q.ub)
+            q = Base.unwrap_unionall(q)
+            (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || (X = nothing; break)
+            a = q.parameters[1]
+            X = a isa TypeVar ? a.ub : a
+        end
+        X === nothing && continue
+        traits[k] = X
+        push!(forms, string(length(u)))
+    end
+    isempty(traits) && return _written_method(m)
+    parts = _runtime_site(Base.arg_decl_parts, m)
+    decls = (parts[2]::Vector{Tuple{String,String}})[2:end]
+    gen(n) = startswith(n, "var\"#") || startswith(n, "#")
+    args = [(gen(d[1]) ? "" : d[1], haskey(traits, k + 1) ? string(traits[k + 1]) : d[2]) for (k, d) in enumerate(decls)]
+    argname(k) = (k - 1 <= length(args) && !isempty(args[k - 1][1])) ? string("`", args[k - 1][1], "`") : string("argument ", k - 1)
+    vars = String[]
+    for v in parts[1]::Vector{Any}
+        v isa TypeVar || continue
+        any(X -> occursin(string(v.name), string(X)), values(traits)) || any(d -> occursin(string(v.name), d[2]), args) || continue
+        push!(vars, string(v.name))
+    end
+    wh = isempty(vars) ? "" : " where " * (length(vars) == 1 ? vars[1] : "{" * join(vars, ", ") * "}")
+    fs = [string(forms[i] == "1" ? "where compiled for " : "where ", argname(k), forms[i] == "1" ? "" : " is boxed or compiled")
+          for (i, k) in enumerate(sort!(collect(keys(traits))))]
+    return string(m.name, "(", _written_args(args), ")", wh, " (", join(fs, ", "), ")")
 end

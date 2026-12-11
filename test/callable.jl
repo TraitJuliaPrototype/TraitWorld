@@ -56,12 +56,12 @@ function onlyA(f::Callable{Tuple{T}, S}, x::T)::Int where {T, S}   # `S` never u
     return 1
 end
 end
-# the forms that bind `S` by another argument; in `@warn_not_fully_typed`, since rule 10's check of their implicit
-# declaration reports them wider at the kept forms (traits T-185)
+# the forms that bind `S` by another argument, in `@enforce_fully_typed`: rule 10 judges their implicit declaration at
+# the check signature, so `Vector{S}` is within `Vector{S}` at every kept form (traits §6.8)
 const BOUND_LOGS = Test.collect_test_logs() do
     Core.eval(Main, :(module UnboundW
         using TraitWorld
-        @warn_not_fully_typed @trait_module
+        @enforce_fully_typed @trait_module
         function mapS(f::Callable{Tuple{T}, S}, ::Type{S}, v::Vector{T})::Vector{S} where {T, S}
             out = Vector{S}(undef, length(v))
             for i in eachindex(v); out[i] = f(v[i]); end
@@ -81,8 +81,8 @@ end[1]
     @test Main.UnboundW.mapdest!(zeros(Int, 2), x -> x + 1, [1, 2]) == [2, 3]
     @test all(m -> isempty(TraitWorld._callable_unbound(m)), methods(Main.UnboundW.mapS))
     @test !any(l -> occursin("as a value", string(l.message)), BOUND_LOGS)       # no unbound variable reported
-    # (T-185: rule 10's check of the implicit declaration reports the bound forms wider at the kept forms where they are
-    # defined in a script; its expected-failure check is `experiments/implementation/ft6c/diag/t185.jl`)
+    @test !any(l -> occursin("wider than", string(l.message)), BOUND_LOGS)       # rule 10: within at the stand-ins
+    @test isempty(check_declared(Main.UnboundW).faults)
     # refused in enforce mode, named, before the method exists
     err = try
         Core.eval(UnboundS, :(function mymap(f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
