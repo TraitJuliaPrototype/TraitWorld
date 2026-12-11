@@ -328,16 +328,19 @@ end
 
 _verdict_kind(@nospecialize(rt), @nospecialize(declared)) =
     rt <: declared ? :within : typeintersect(rt, declared) === Union{} ? :disjoint : :wider
-const _VERDICT_RANK = (within = 0, wider = 1, disjoint = 2)
 
 # Rule 10's judgement (traits §6.8): the method's result, inferred at the check signature of its meeting `s` with the
 # declared signature `esig` (traits §14.1: each `where` variable at a fresh opaque stand-in, the same one in the method
 # and in the declaration, a trait at its box), against the declared result at the same stand-ins; then again at each
 # type test's narrowed stand-in in the module's own code. So a result that names a variable is judged for that
 # variable. The worst verdict, its result and the declared result, each stand-in printed as its variable. Where the
-# meeting has no check signature, it is judged there with its variables free.
+# declared result names no variable, or the meeting has no check signature, it is judged there with its variables free. A narrowed branch only makes the verdict
+# disjoint.
 function _judge_at_check_signature(m::Method, @nospecialize(s), @nospecialize(esig), @nospecialize(ert), world::UInt)
-    cs = try check_signature(m; sig = s) catch; nothing end
+    # a declared result that names no variable: inference with the variables free reads a result that holds every
+    # instance's, so the meeting itself is judged, in both directions, and inference finds its callees inferred
+    names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
+    cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
     if cs === nothing || cs.sig === nothing
         declared = CC.declared_result_at(esig, ert, s)
         rt = _infer_new_method(m, s, world)
@@ -349,9 +352,11 @@ function _judge_at_check_signature(m::Method, @nospecialize(s), @nospecialize(es
                                 (_verdict_kind(r, d), r, d))
     k0, r0, d0 = judge(cs.sig)
     worst = (k0, named(r0), named(d0))
-    # the branches of the type tests met in the module's own code, each at its narrowed stand-in (one level)
-    if !isempty(vars)
-        w = try _walk_tests(cs.sig, _package_root(m.module); bound = 50) catch; nothing end
+    # the branches of the type tests met in the module's own code, each at its narrowed stand-in (one level): a branch
+    # whose result is disjoint from the declared result there is a fault at the types under the narrowed bound; a merely
+    # wider one is inference's reading at an abstract bound, which the fully typed caller's check covers
+    if !isempty(vars) && worst[1] !== :disjoint
+        w = try _walk_tests(cs.sig, _package_root(m.module); bound = 1) catch; nothing end   # the method's own body (T-187)
         done = Set{Tuple{Int,Any}}()
         for (k, S, what) in (w === nothing ? Tuple{Int,Any,String}[] : w.tests)
             (k, S) in done && continue
@@ -363,13 +368,15 @@ function _judge_at_check_signature(m::Method, @nospecialize(s), @nospecialize(es
                 cs2 = try check_signature(m; sig = s, overrides = Dict{Int,Any}(vars[v].k => val)) catch; nothing end
                 (cs2 === nothing || cs2.sig === nothing) && continue
                 k2, r2, d2 = judge(cs2.sig)
-                if _VERDICT_RANK[k2] > _VERDICT_RANK[worst[1]]
+                if k2 === :disjoint
                     uo = get(_UNDER_OF, val, nothing)
                     at = string(" (where ", vars[v].name, " is ", uo === nothing ? _standins_named(val, vars) :
                                 string("a subtype of ", uo[1]), ")")
                     worst = (k2, string(_standins_named(r2, cs2.vars), at), _standins_named(d2, cs2.vars))
+                    break
                 end
             end
+            worst[1] === :disjoint && break
         end
     end
     return worst
