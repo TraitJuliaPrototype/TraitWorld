@@ -510,6 +510,7 @@ function _definition_checks(m::Method, after::Bool)
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
     _check_declared_method(m)            # a method of a declared function, against its declarations (traits §6.8)
+    _check_callable_unbound(m)           # a `where` variable only a `Callable`'s inputs name, used as a value (traits §9)
     _strict_on_definition(m, false)      # strict mode: a pirate that would win at a fact (traits §12.3)
     try
         _check_membership_calls(m)

@@ -111,3 +111,119 @@ function _implement_callable!(mod::Module, @nospecialize(member))
     _declare_checked!(member, Core.Callable, mod, nothing, :self)
     return nothing
 end
+
+# --- a `where` variable that only a `Callable`'s inputs name (traits §9) -------------------------------------------------
+
+# Every function is a member of every `Callable{A, S}`, so a call binds no variable that only `A` or `S` names at an
+# argument's top (its type, a union's arm, the bound of a variable there): `mymap(f::Callable{Tuple{T}, S}, v::Vector{T})`
+# leaves `S` undefined, and the method raises `UndefVarError` where it uses `S` as a value (`Vector{S}(undef, n)`, a
+# result `::Vector{S}`). Julia's `detect_unbound_args` does not report it: the argument's type names `S`. The method is
+# reported where it is defined, and refused in `@enforce_fully_typed`. Another argument binds the variable
+# (`::Type{S}`, a destination `Vector{S}`), or a box at a stated signature (`f::Dynamic{Callable{Tuple{T}, S}}`), whose
+# parameter is invariant.
+
+# the method's variables that a call leaves unbound, each with its static parameter's number
+function _callable_unbound(m::Method)
+    vars = TypeVar[]
+    s = m.sig
+    while s isa UnionAll
+        push!(vars, s.var)
+        s = s.body
+    end
+    (isempty(vars) || !(s isa DataType)) && return Tuple{TypeVar,Int}[]
+    bound = Base.IdSet{TypeVar}(); loose = Base.IdSet{TypeVar}()
+    for p in s.parameters                # (the first too: a callable object's own type is an argument)
+        _callable_occurs!(bound, loose, p, true, 0)
+    end
+    isempty(loose) && return Tuple{TypeVar,Int}[]
+    return Tuple{TypeVar,Int}[(v, i) for (i, v) in enumerate(vars) if v in loose && !(v in bound)]
+end
+# `top`: at the argument's top, where a `Callable` instance is met by membership, not by its parameters
+function _callable_occurs!(bound, loose, @nospecialize(t), top::Bool, depth::Int)
+    depth > 12 && return
+    if t isa TypeVar
+        push!(bound, t)
+        _callable_occurs!(bound, loose, t.ub, top, depth + 1)
+    elseif t isa Union
+        _callable_occurs!(bound, loose, t.a, top, depth + 1)
+        _callable_occurs!(bound, loose, t.b, top, depth + 1)
+    elseif t isa UnionAll
+        _callable_occurs!(bound, loose, t.body, top, depth + 1)
+    elseif t isa Core.TypeofVararg
+        isdefined(t, :T) && _callable_occurs!(bound, loose, t.T, top, depth + 1)
+    elseif t isa DataType
+        if top && t.name === (Base.unwrap_unionall(Core.Callable)::DataType).name
+            for p in t.parameters
+                _callable_loose!(loose, p, depth + 1)
+            end
+        else
+            cov = top && t <: Tuple
+            for p in t.parameters
+                _callable_occurs!(bound, loose, p, cov, depth + 1)
+            end
+        end
+    end
+    return
+end
+function _callable_loose!(loose, @nospecialize(t), depth::Int)
+    depth > 12 && return
+    if t isa TypeVar
+        push!(loose, t)
+    elseif t isa Union
+        _callable_loose!(loose, t.a, depth + 1); _callable_loose!(loose, t.b, depth + 1)
+    elseif t isa UnionAll
+        _callable_loose!(loose, t.body, depth + 1)
+    elseif t isa Core.TypeofVararg
+        isdefined(t, :T) && _callable_loose!(loose, t.T, depth + 1)
+    elseif t isa DataType
+        for p in t.parameters
+            _callable_loose!(loose, p, depth + 1)
+        end
+    end
+    return
+end
+# whether the method's code uses its static parameter `i` as a value
+function _uses_sparam(m::Method, i::Int)
+    src = try Base.uncompressed_ast(m) catch; nothing end
+    src isa Core.CodeInfo || return false
+    for st in src.code
+        _has_sparam(st, i, 0) && return true
+    end
+    return false
+end
+function _has_sparam(@nospecialize(x), i::Int, depth::Int)
+    depth > 32 && return false
+    x isa Expr || return false
+    x.head === :static_parameter && return x.args[1] == i
+    for a in x.args
+        _has_sparam(a, i, depth + 1) && return true
+    end
+    return false
+end
+
+const _CALLABLE_UNBOUND_REPORTED = Base.IdSet{Method}()
+
+# In the definition hook, before the method enters the table (traits §9): reported where the method's author sees it
+# (a plain module: while its package precompiles, or at the prompt), warned in `@warn_not_fully_typed`, refused in
+# `@enforce_fully_typed`
+function _check_callable_unbound(m::Method)
+    (isdefined(m, :generator) && m.generator !== nothing) && return nothing
+    us = _callable_unbound(m)
+    isempty(us) && return nothing
+    used = [v for (v, i) in us if _uses_sparam(m, i)]
+    isempty(used) && return nothing
+    mode = _method_mode(m)
+    mode == 0 && !_author_sees(m) && return nothing
+    names = join(("`$(v.name)`" for v in used), ", ")
+    msg = string(_written_method(m), " at ", m.file, ":", m.line, " (", m.module, ") uses ", names,
+                 " as a value, and no argument binds ", length(used) == 1 ? "it" : "them",
+                 ": every function is a member of every `Callable{A, S}`, so a call leaves ", names,
+                 " undefined (`UndefVarError` where the method runs). Bind it by another argument (`::Type{",
+                 used[1].name, "}`, a destination `Vector{", used[1].name, "}`), or take the box at a stated signature (`",
+                 "Dynamic{Callable{…}}`), or compute the type from the values (traits §9)")
+    mode == 2 && throw(TraitUseError(msg))
+    m in _CALLABLE_UNBOUND_REPORTED && return nothing
+    push!(_CALLABLE_UNBOUND_REPORTED, m)
+    _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
+    return nothing
+end

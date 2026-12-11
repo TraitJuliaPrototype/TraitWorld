@@ -40,3 +40,62 @@ first_of(f::Callable{Tuple{Float64}, Float64}, v::Vector{Float64}) = f(v[1])
     msg = try bad(1.0); "" catch e; sprint(showerror, e) end
     @test occursin("Callable{A, Float64}", msg) && occursin("the bound's `S`", msg) && occursin("String", msg)
 end
+
+# A `where` variable that only a `Callable`'s inputs name is bound by no call (traits §9): a method that uses it as a value
+# is reported where it is defined and refused in `@enforce_fully_typed`; an argument that binds it, or a box at a stated
+# signature, passes. Julia's `detect_unbound_args` does not report the case.
+module UnboundS
+using TraitWorld
+@enforce_fully_typed @trait_module
+export mapS, mapbox, mapdest!, onlyA
+function mapS(f::Callable{Tuple{T}, S}, ::Type{S}, v::Vector{T})::Vector{S} where {T, S}
+    out = Vector{S}(undef, length(v))
+    for i in eachindex(v); out[i] = f(v[i]); end
+    return out
+end
+function mapbox(f::Dynamic{Callable{Tuple{T}, S}}, v::Vector{T})::Vector{S} where {T, S}
+    out = Vector{S}(undef, length(v))
+    for i in eachindex(v); out[i] = f(v[i]); end
+    return out
+end
+function mapdest!(out::Vector{S}, f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
+    for i in eachindex(v); out[i] = f(v[i]); end
+    return out
+end
+onlyA(f::Callable{Tuple{T}, S}, x::T)::Int where {T, S} = 1      # `S` never used as a value
+end
+
+@testset "a Callable's S that no argument binds (traits §9)" begin
+    @test UnboundS.mapS(x -> x + 1, Int, [1, 2]) == [2, 3]
+    @test UnboundS.mapbox(Dynamic{Callable{Tuple{Int}, Int}}(x -> x + 1), [1, 2]) == [2, 3]
+    @test UnboundS.mapdest!(zeros(Int, 2), x -> x + 1, [1, 2]) == [2, 3]
+    @test UnboundS.onlyA(abs, 1) == 1
+    @test TraitWorld._callable_unbound(only(methods(UnboundS.mapS))) == Tuple{TypeVar,Int}[]
+    # refused in enforce mode, named, before the method exists
+    err = try
+        Core.eval(UnboundS, :(function mymap(f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
+            out = Vector{S}(undef, length(v))
+            for i in eachindex(v); out[i] = f(v[i]); end
+            return out
+        end))
+        nothing
+    catch e
+        e
+    end
+    @test err isa TraitUseError
+    msg = err === nothing ? "" : sprint(showerror, err)
+    @test occursin("uses `S` as a value", msg) && occursin("Type{S}", msg) && occursin("traits §9", msg)
+    @test !isdefined(UnboundS, :mymap) || isempty(methods(UnboundS.mymap))
+    # a plain module at the prompt: reported, defined; Julia's own check does not see it, and the call raises
+    logs, _ = Test.collect_test_logs() do
+        Core.eval(Main, :(module PlainUnbound
+            using TraitWorld
+            mymap(f::Callable{Tuple{T}, S}, v::Vector{T}) where {T, S} = Vector{S}(undef, length(v))
+        end))
+    end
+    @test any(l -> occursin("uses `S` as a value", string(l.message)), logs)
+    m = Main.PlainUnbound
+    @test isdefined(m, :mymap)
+    @test isempty(Test.detect_unbound_args(m; recursive = false))
+    @test_throws UndefVarError Base.invokelatest(m.mymap, x -> x + 1, [1, 2])
+end
