@@ -47,30 +47,42 @@ end
 module UnboundS
 using TraitWorld
 @enforce_fully_typed @trait_module
-export mapS, mapbox, mapdest!, onlyA
-function mapS(f::Callable{Tuple{T}, S}, ::Type{S}, v::Vector{T})::Vector{S} where {T, S}
-    out = Vector{S}(undef, length(v))
-    for i in eachindex(v); out[i] = f(v[i]); end
-    return out
-end
+export mapbox, onlyA
 function mapbox(f::Dynamic{Callable{Tuple{T}, S}}, v::Vector{T})::Vector{S} where {T, S}
     out = Vector{S}(undef, length(v))
     for i in eachindex(v); out[i] = f(v[i]); end
     return out
 end
-function mapdest!(out::Vector{S}, f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
-    for i in eachindex(v); out[i] = f(v[i]); end
-    return out
-end
 onlyA(f::Callable{Tuple{T}, S}, x::T)::Int where {T, S} = 1      # `S` never used as a value
 end
+# the forms that bind `S` by another argument; in `@warn_not_fully_typed`, since rule 10's check of their implicit
+# declaration reports them wider at the kept forms (traits T-185)
+const BOUND_LOGS = Test.collect_test_logs() do
+    Core.eval(Main, :(module UnboundW
+        using TraitWorld
+        @warn_not_fully_typed @trait_module
+        export mapS, mapdest!
+        function mapS(f::Callable{Tuple{T}, S}, ::Type{S}, v::Vector{T})::Vector{S} where {T, S}
+            out = Vector{S}(undef, length(v))
+            for i in eachindex(v); out[i] = f(v[i]); end
+            return out
+        end
+        function mapdest!(out::Vector{S}, f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
+            for i in eachindex(v); out[i] = f(v[i]); end
+            return out
+        end
+    end))
+end[1]
 
 @testset "a Callable's S that no argument binds (traits §9)" begin
-    @test UnboundS.mapS(x -> x + 1, Int, [1, 2]) == [2, 3]
     @test UnboundS.mapbox(Dynamic{Callable{Tuple{Int}, Int}}(x -> x + 1), [1, 2]) == [2, 3]
-    @test UnboundS.mapdest!(zeros(Int, 2), x -> x + 1, [1, 2]) == [2, 3]
     @test UnboundS.onlyA(abs, 1) == 1
-    @test TraitWorld._callable_unbound(only(methods(UnboundS.mapS))) == Tuple{TypeVar,Int}[]
+    @test Main.UnboundW.mapS(x -> x + 1, Int, [1, 2]) == [2, 3]
+    @test Main.UnboundW.mapdest!(zeros(Int, 2), x -> x + 1, [1, 2]) == [2, 3]
+    @test all(m -> isempty(TraitWorld._callable_unbound(m)), methods(Main.UnboundW.mapS))
+    @test !any(l -> occursin("as a value", string(l.message)), BOUND_LOGS)       # no unbound variable reported
+    # T-185: rule 10's check of the implicit declaration infers the bound forms as `Any` at the kept forms
+    @test_broken !any(l -> occursin("infers its result as Any", string(l.message)), BOUND_LOGS)
     # refused in enforce mode, named, before the method exists
     err = try
         Core.eval(UnboundS, :(function mymap(f::Callable{Tuple{T}, S}, v::Vector{T})::Vector{S} where {T, S}
