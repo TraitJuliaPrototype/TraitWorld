@@ -580,8 +580,9 @@ function _narrowed_one(@nospecialize(I))
         return Xc === nothing ? "the trait's parameters" : Core.Dynamic{Xc}
     end
     (I isa DataType && isabstracttype(I) && !_has_free(I)) && return something(opaque_under(I, _fresh_number()), "no stand-in under $I")
-    # an abstract family (`AbstractVector`): a stand-in under it at a fresh stand-in for each parameter, under its bound
-    if I isa UnionAll && (B = Base.unwrap_unionall(I); B isa DataType && isabstracttype(B))
+    # a family (`AbstractVector`, `Pair`): at a fresh stand-in for each parameter, under its bound; then a concrete type
+    # as is, an abstract one at a stand-in under it
+    if I isa UnionAll && Base.unwrap_unionall(I) isa DataType
         J = I
         while J isa UnionAll
             ub = J.var.ub
@@ -590,7 +591,9 @@ function _narrowed_one(@nospecialize(I))
             val === nothing && return string(I)
             J = try J{val} catch; return string(I) end
         end
-        (J isa DataType && !_has_free(J)) && return something(opaque_under(J, _fresh_number()), "no stand-in under $I")
+        (J isa DataType && !_has_free(J)) || return string(I)
+        Base.isdispatchelem(J) && return J
+        isabstracttype(J) && return something(opaque_under(J, _fresh_number()), "no stand-in under $I")
     end
     return string(I)
 end
