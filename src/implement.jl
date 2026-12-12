@@ -504,10 +504,14 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
-        _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
-        _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
-        _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
-        return _check_bounded(m)
+        # the checks below compile the library's own machinery: kept out of the image of the package that defines
+        # the method, as the end's checks are (traits §14.1, T-194)
+        return _outside_the_image() do
+            _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
+            _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
+            _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
+            _check_bounded(m)
+        end
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
     _check_declared_method(m)            # a method of a declared function, against its declarations (traits §6.8)
