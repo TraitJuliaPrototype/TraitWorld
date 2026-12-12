@@ -610,6 +610,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 for e in es
                     e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
                     (e isa Core.MethodInstance && e.def isa Method && _julias_own((e.def::Method).module)) || continue
+                    haskey(byMI, e) || continue      # a frame the check inferred (a settled call leaves an edge, no frame)
                     # (the runtime's membership queries are the language)
                     u = Base.unwrap_unionall(e.specTypes)
                     (u isa DataType && !isempty(u.parameters) && u.parameters[1] === typeof(Core.implements)) && continue
