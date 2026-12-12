@@ -405,7 +405,11 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                         walk::Bool = true, boundary::Bool = true, lists::Tuple = (1,),
                         results::Union{Nothing,Vector{Any}} = nothing, tags::Union{Nothing,Vector{Any}} = nothing,
                         ats::Union{Nothing,Vector{Any}} = nothing, reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing,
-                        where_::String = "", readings = nothing, layout::Union{Nothing,Set{Any}} = nothing)
+                        where_::String = "", readings = nothing, layout::Union{Nothing,Set{Any}} = nothing,
+                        each::Union{Nothing,Vector{Any}} = nothing)
+    # `each`: per method, `(overrides, branch, where)`: the narrowed branches of one level, checked in one closed check
+    # (GT-39; the review of FT-S1, §4, batching 1)
+    br(i) = each === nothing ? branch : each[i][2]::String
     world = Base.get_world_counter()
     out = Vector{Any}(undef, length(ms))
     sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
@@ -482,7 +486,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 js = entries_of(CC.get_ci_mi(e.site.codeinst))
                 isempty(js) && (js = collect(1:length(sigs)))
                 for l in lists, s in found[l], j in js
-                    fault!(j, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method (", basename(string(s.file)), ":", s.line, ")"), branch))
+                    fault!(j, StandInFault(_named_standin(s.call), :nomethod, string(s.call, " has no method (", basename(string(s.file)), ":", s.line, ")"), br(idx[j])))
                 end
                 continue
             end
@@ -502,7 +506,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             js = entries_of(CC.get_ci_mi(e.codeinst))
             isempty(js) && (js = collect(1:length(sigs)))
             for j in js
-                fault!(j, StandInFault(_named_standin(txt), :refusal, txt, branch))
+                fault!(j, StandInFault(_named_standin(txt), :refusal, txt, br(idx[j])))
             end
         end
         # the module's own calls at an open value that only raise there and may return at the variable's bound
@@ -512,7 +516,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             pl = union(Set{Int}(), (places[j] for j in js)...)
             for (k, what) in _raises_in(cis, rootmod, pl, world)
                 for j in js
-                    fault!(j, StandInFault(k, :throws, what, branch))
+                    fault!(j, StandInFault(k, :throws, what, br(idx[j])))
                 end
             end
         end
@@ -542,7 +546,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                     x in c.rests_on || push!(c.rests_on, x)
                 else
                     fault!(j, StandInFault(u.standin, u.rule == 16 ? :existential : u.rule == 13 ? :boundary : u.rule == 14 ? :boundary : :needs_method,
-                                            string("rule ", u.rule, ": ", u.what), branch))
+                                            string("rule ", u.rule, ": ", u.what), br(idx[j])))
                 end
             end
         end
@@ -571,9 +575,10 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         for (j, i) in enumerate(idx)
             rd.unopt = keep.unopt
             c = out[i]
-            _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base, residuals,
+            _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides = each === nothing ? overrides : each[i][1],
+                              depth, branch = br(i), nopen, strict_base, residuals,
                               readings = rd, results, tag = tags === nothing ? nothing : tags[i],
-                              at = ats === nothing ? nothing : ats[i], reach, where_, layout)
+                              at = ats === nothing ? nothing : ats[i], reach, where_ = each === nothing ? where_ : each[i][3]::String, layout)
         end
         rd.unopt = saved
         readings === nothing && (_WALK_STATS[1] += rd.hits; _WALK_STATS[2] += rd.misses)
@@ -586,7 +591,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             c = out[i]
             # (every fault of the reading: in a plain module no fault refuses, so the verdict carries it; the review of
             # FT-S1, P4)
-            push!(results, (tags[i], sigs[j], c.result, count(f -> f.branch == branch, c.faults), where_, allvars[j]))
+            push!(results, (tags[i], sigs[j], c.result, count(f -> f.branch == br(i), c.faults),
+                            each === nothing ? where_ : each[i][3]::String, allvars[j]))
         end
     end
     return MethodCheck[out...]
@@ -700,6 +706,7 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
         end
     else
         done = Set{Tuple{Int,Any}}()
+        jobs = Any[]
         for (k, S, what) in w.tests
             (k, S) in done && continue
             push!(done, (k, S))
@@ -728,9 +735,25 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
                 uo = get(_UNDER_OF, val, nothing)
                 w2 = string(isempty(where_) ? "" : string(where_, ", "), vars[v].name, " is ",
                             uo === nothing ? _tstr(val) : string("a subtype of ", uo[1]))
-                c2 = _check_methods([m]; root, depth = depth + 1, overrides = ov, branch = string(what, " → ", _tstr(val)), nopen,
-                                    strict_base, results, tags = tag === nothing ? nothing : Any[tag],
-                                    ats = at === nothing ? nothing : Any[at], reach, where_ = w2, readings)[1]
+                # (one branch per variable and value: two tests that narrow alike are one reading)
+                any(jb -> jb[3] == k && isequal(jb[2], val), jobs) || push!(jobs, (what, val, k, ov, string(what, " → ", _tstr(val)), w2))
+            end
+        end
+        # the narrowed branches of this level, checked in one closed check (batching 1)
+        if !isempty(jobs)
+            css2 = Any[]
+            for jb in jobs
+                cs = at === nothing ? _served_check_signature(m, check_signature(m; overrides = jb[4])) :
+                     check_signature(m; overrides = jb[4], sig = at)
+                push!(css2, cs)
+            end
+            n2 = length(jobs)
+            c2s = _check_methods(fill(m, n2); root, depth = depth + 1, nopen, strict_base, results,
+                                 css = CheckSignature[css2...], tags = tag === nothing ? nothing : Any[tag for _ in 1:n2],
+                                 ats = at === nothing ? nothing : Any[at for _ in 1:n2], reach, readings,
+                                 each = Any[(jb[4], jb[5], jb[6]) for jb in jobs])
+            for (jb, c2) in zip(jobs, c2s)
+                what, val, k = jb[1], jb[2], jb[3]
                 n = 0
                 for f in c2.faults
                     f.what in known && continue
