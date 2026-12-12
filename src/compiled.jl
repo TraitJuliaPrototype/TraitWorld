@@ -55,10 +55,6 @@ end
 # at the box's type only.
 Base.convert(::Type{Dynamic{X}}, d::Dynamic{X}) where {X} = d
 Base.convert(::Type{Dynamic{X}}, @nospecialize(x)) where {X} = Dynamic{X}(x)
-# a kept form of a value that converts into this very box (`ConvertsTo{Dynamic{X}}`, traits §10.6): the box's own rule, as
-# above; Base's kept forms' forwarding of `convert` (which opens the kept form) and the method above both take the call
-Base.convert(::Type{Dynamic{X}}, x::Union{Dynamic{<:Base.ConvertsTo{Dynamic{X}}}, Compiled{<:Base.ConvertsTo{Dynamic{X}}}}) where {X} =
-    Dynamic{X}(x)
 
 # `like` on a wrapper: a wrapper of the value like its object (traits §6.5)
 _like(w::Compiled, x) = Compiled(like(getfield(w, :object), x))
