@@ -199,12 +199,18 @@ function _declare_signature!(mod::Module, @nospecialize(f), @nospecialize(sig), 
     entry = Core.svec(sig, rt, kw, mod, file, line)
     _check_nesting(f, sig, rt, kw)
     ccall(:jl_declare_signature, Cvoid, (Any, Any), f, entry)
-    # the methods defined before the declaration: each checked against it, as one defined after it is
+    # the methods defined before the declaration: each checked against it, as one defined after it is (its result at its
+    # module's end, where the module is open)
     for m in methods(f)
         m = m::Method
         m.sig == sig && continue
-        r = _declared_verdicts(m, Core.svec(entry))
-        for v in r
+        vs, reqs = _declared_cheap(m, Core.svec(entry))
+        if !isempty(reqs) && _module_open(m.module)
+            _rule10_pend!(m)
+        elseif !isempty(reqs)
+            append!(vs, _runtime_site(_judge_results, Tuple{Method,Core.SimpleVector,Any}[(m, e, s) for (e, s) in reqs])::Vector{DeclaredVerdict})
+        end
+        for v in vs
             _act_on(v, m; at_declaration = true)
         end
     end
@@ -286,18 +292,30 @@ end
 
 "The verdicts of the method `m` against the entries `es` it overlaps (rule 10): one for each, or `:outside`."
 function _declared_verdicts(m::Method, es::Core.SimpleVector)
+    out, reqs = _declared_cheap(m, es)
+    isempty(reqs) && return out
+    # (the stand-ins, the walk and inference handle types of any kind: a run-time site by intent, the definition hook's
+    # own code stays in the deep class, gate n36)
+    append!(out, _runtime_site(_judge_results, Tuple{Method,Core.SimpleVector,Any}[(m, e, s) for (e, s) in reqs])::Vector{DeclaredVerdict})
+    return out
+end
+
+# Rule 10's cheap rules (traits §6.8), which run at a definition: the method lies within a declared signature, and only
+# the owner defines it where the declaration fixes its arguments; a keyword method's signature. Returns those verdicts
+# and the meetings whose result is judged (`(entry, meeting)`), at the module's end or after the definition.
+function _declared_cheap(m::Method, es::Core.SimpleVector)
     out = DeclaredVerdict[]
+    reqs = Tuple{Core.SimpleVector,Any}[]
     msig = _positional_sig(m)
-    msig === nothing && return out
+    msig === nothing && return out, reqs
     u = Base.unwrap_unionall(msig)::DataType
     F = u.parameters[1]
-    (F isa DataType && isdefined(F, :instance)) || return out
+    (F isa DataType && isdefined(F, :instance)) || return out, reqs
     f = F.instance
     own = _owners_method(m, f)
     # a keyword call's method (`kwcall`): its signature only; its result is its positional method's, checked there
     iskw = msig !== m.sig
     within_some = false
-    world = Base.get_world_counter()
     for e in es
         e = e::Core.SimpleVector
         esig = e[1]
@@ -308,78 +326,126 @@ function _declared_verdicts(m::Method, es::Core.SimpleVector)
             push!(out, DeclaredVerdict(m, :owner, s, nothing, e[2], e))
             continue
         end
-        declared = CC.declared_result_at(esig, e[2], s)
         if iskw
-            msig <: esig && push!(out, DeclaredVerdict(m, :within, s, nothing, declared, e))
+            msig <: esig && push!(out, DeclaredVerdict(m, :within, s, nothing, CC.declared_result_at(esig, e[2], s), e))
             continue
         end
-        # (a keyword method's body is inferred through its kwcall method: the positional method's result is its result)
-        # (the stand-ins, the walk and inference handle types of any kind: a run-time site by intent, the definition
-        # hook's own code stays in the deep class, gate n36)
-        j = _runtime_site(_judge_at_check_signature, m, s, esig, e[2], world)::Tuple{Symbol,Any,Any}
-        kind, rt, declared = j[1], j[2], j[3]
-        push!(out, DeclaredVerdict(m, kind, s, rt, declared, e))
+        push!(reqs, (e, s))
     end
     if !within_some && !own && !isempty(es)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
     end
-    return out
+    return out, reqs
 end
 
 _verdict_kind(@nospecialize(rt), @nospecialize(declared)) =
     rt <: declared ? :within : typeintersect(rt, declared) === Union{} ? :disjoint : :wider
+_verdict_rank(k::Symbol) = k === :within ? 0 : k === :wider ? 1 : k === :vacuous ? 2 : 3
+# the faults of a reading that make it raise: a call no method takes, a call or builtin that only raises at the open
+# value, a closed build's refusal, a test by dispatch that narrows no variable
+const _RAISE_KINDS = (:nomethod, :throws, :refusal, :dispatch, :needs_method)
 
-# Rule 10's judgement (traits §6.8): the method's result, inferred at the check signature of its meeting `s` with the
-# declared signature `esig` (traits §14.1: each `where` variable at a fresh opaque stand-in, the same one in the method
-# and in the declaration, a trait at its box), against the declared result at the same stand-ins; then again at each
-# type test's narrowed stand-in in the module's own code. So a result that names a variable is judged for that
-# variable. The worst verdict, its result and the declared result, each stand-in printed as its variable. Where the
-# declared result names no variable, or the meeting has no check signature, it is judged there with its variables free. A narrowed branch only makes the verdict
-# disjoint.
-function _judge_at_check_signature(m::Method, @nospecialize(s), @nospecialize(esig), @nospecialize(ert), world::UInt)
-    # a declared result that names no variable: inference with the variables free reads a result that holds every
-    # instance's, so the meeting itself is judged, in both directions, and inference finds its callees inferred
-    names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
-    cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
-    if cs === nothing || cs.sig === nothing
-        declared = CC.declared_result_at(esig, ert, s)
-        rt = _infer_new_method(m, s, world)
-        return _verdict_kind(rt, declared), rt, declared
-    end
-    vars = cs.vars
-    named(@nospecialize(T)) = _standins_named(T, vars)
-    judge(@nospecialize(sc)) = (d = CC.declared_result_at(esig, ert, sc); r = _infer_new_method(m, sc, world);
-                                (_verdict_kind(r, d), r, d))
-    k0, r0, d0 = judge(cs.sig)
-    worst = (k0, named(r0), named(d0))
-    # the branches of the type tests met in the module's own code, each at its narrowed stand-in (one level): a branch
-    # whose result is disjoint from the declared result there is a fault at the types under the narrowed bound; a merely
-    # wider one is inference's reading at an abstract bound, which the fully typed caller's check covers
-    if !isempty(vars) && worst[1] !== :disjoint
-        w = try _walk_tests(cs.sig, _package_root(m.module); bound = 1) catch; nothing end   # the method's own body (T-187)
-        done = Set{Tuple{Int,Any}}()
-        for (k, S, what) in (w === nothing ? Tuple{Int,Any,String}[] : w.tests)
-            (k, S) in done && continue
-            push!(done, (k, S))
-            v = findfirst(x -> x.k == k || standin_id(x.standin) == k, vars)
-            v === nothing && continue
-            for val in _narrowed_standins(S, vars[v])
-                val isa Type || continue
-                cs2 = try check_signature(m; sig = s, overrides = Dict{Int,Any}(vars[v].k => val)) catch; nothing end
-                (cs2 === nothing || cs2.sig === nothing) && continue
-                k2, r2, d2 = judge(cs2.sig)
-                if k2 === :disjoint
-                    uo = get(_UNDER_OF, val, nothing)
-                    at = string(" (where ", vars[v].name, " is ", uo === nothing ? _standins_named(val, vars) :
-                                string("a subtype of ", uo[1]), ")")
-                    worst = (k2, string(_standins_named(r2, cs2.vars), at), _standins_named(d2, cs2.vars))
-                    break
-                end
-            end
-            worst[1] === :disjoint && break
+"""
+Rule 10's judgement of results (traits §6.8), for meetings `(method, entry, meeting)`: the method's result where it meets
+the declared signature, against the declared result there.
+- Where the declared result names no `where` variable: inference at the meeting with its variables free, which reads a
+  result that holds every instance's, in the world it runs in.
+- Where it names one: the package check's walk of the method at the meeting's check signature (traits §14.1): each
+  variable at a fresh opaque stand-in, the same in the method and the declaration; each type test met in the package's
+  own code, a callee's too, and each test by dispatch narrowed, every narrowed branch read in the same way. Each reading's
+  result is judged against the declared result at its stand-ins. A reading whose result is `Union{}` is within only
+  where it raises on purpose (no fault of the check makes it raise); otherwise it is not within (`:vacuous`). The worst
+  reading is the verdict: disjoint, vacuous, wider, within.
+`prior`: the rows of a check already made (the package check's own, `(tag of each method, rows)`), read for a method
+checked there at the same check signature. `reach`: a function's type => the methods whose judgement rested on it.
+"""
+function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world::UInt = Base.get_world_counter(),
+                        prior::Union{Nothing,Tuple{IdDict{Method,Any},Vector{Any}}} = nothing,
+                        reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
+    out = Vector{Any}(undef, length(reqs))
+    walkreq = Tuple{Int,CheckSignature}[]
+    for (i, (m, e, s)) in enumerate(reqs)
+        esig, ert = e[1], e[2]
+        names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
+        cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
+        if cs === nothing || cs.sig === nothing
+            out[i] = _judge_free(m, e, s, world, reach)
+        else
+            push!(walkreq, (i, cs))
         end
     end
-    return worst
+    isempty(walkreq) && return DeclaredVerdict[out...]
+    rows = Any[]
+    todo = Tuple{Int,CheckSignature}[]
+    for (i, cs) in walkreq
+        m = reqs[i][1]
+        # (an entry is checked at the check signature of its own signature: the same reading where the meeting is it)
+        if prior !== nothing && haskey(prior[1], m) && (try reqs[i][3] == m.sig catch; false end)
+            t = prior[1][m]
+            base = findfirst(r -> r[1] == t && isempty(r[5]), prior[2])
+            if base !== nothing
+                for r in prior[2]
+                    r[1] == t && push!(rows, (i, r[2], r[3], r[4], r[5], r[6]))
+                end
+                continue
+            end
+        end
+        push!(todo, (i, cs))
+    end
+    # one package check of the rest, per package
+    byroot = IdDict{Module,Vector{Tuple{Int,CheckSignature}}}()
+    for (i, cs) in todo
+        push!(get!(() -> Tuple{Int,CheckSignature}[], byroot, _package_root(reqs[i][1].module)), (i, cs))
+    end
+    for (root, rs) in byroot
+        rr = Any[]
+        R = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
+        _check_methods(Method[reqs[i][1] for (i, _) in rs]; root, css = CheckSignature[cs for (_, cs) in rs],
+                       ats = Any[reqs[i][3] for (i, _) in rs], tags = Any[i for (i, _) in rs], results = rr, reach = R,
+                       boundary = false)
+        append!(rows, rr)
+        R === nothing || _merge_reach!(reach, R)
+    end
+    for (i, cs) in walkreq
+        m, e, s = reqs[i]
+        esig, ert = e[1], e[2]
+        worst = nothing
+        for r in rows
+            r[1] == i || continue
+            sig, rt, nf, wh, vars = r[2], r[3], r[4], r[5], r[6]
+            d = CC.declared_result_at(esig, ert, sig)
+            k = rt === Union{} ? (nf > 0 ? :vacuous : :within) : _verdict_kind(rt, d)
+            if worst === nothing || _verdict_rank(k) > _verdict_rank(worst[1])
+                worst = (k, rt, d, wh, vars)
+            end
+        end
+        if worst === nothing
+            # the check signature selects no one method (or the check failed): judged with the variables free
+            out[i] = _judge_free(m, e, s, world, reach)
+            continue
+        end
+        k, rt, d, wh, vars = worst
+        named_rt = _standins_named(rt, vars)
+        named_rt = isempty(wh) ? named_rt : string(named_rt, " (where ", wh, ")")
+        out[i] = DeclaredVerdict(m, k, s, named_rt, _standins_named(d, vars), e)
+    end
+    return DeclaredVerdict[out...]
+end
+
+# the free judgement (traits §6.8): inference at the meeting with its variables free, in the world it runs in
+function _judge_free(m::Method, e::Core.SimpleVector, @nospecialize(s), world::UInt, reach)
+    declared = CC.declared_result_at(e[1], e[2], s)
+    rt = _infer_new_method(m, s, world; reach = reach === nothing ? nothing : (m, reach))
+    return DeclaredVerdict(m, _verdict_kind(rt, declared), s, rt, declared, e)
+end
+function _merge_reach!(into::IdDict{Any,Vector{Method}}, from::IdDict{Any,Vector{Method}})
+    for (F, ms) in from
+        v = get!(() -> Method[], into, F)
+        for m in ms
+            any(x -> x === m, v) || push!(v, m)
+        end
+    end
+    return into
 end
 
 # a type with each stand-in of `vars` printed as its variable: what the author wrote
@@ -463,6 +529,11 @@ function _verdict_message(v::DeclaredVerdict)
     elseif v.kind === :disjoint
         return string(where_, " returns ", v.rt, ", outside ", v.declared, ", the declared result of ", decl,
                       ". Return within ", v.declared, (v.declared === Nothing ? ": end the method with `nothing`" : ""), " (traits §6.8)")
+    elseif v.kind === :vacuous
+        return string(where_, " only raises where its variables are opaque (its result is ", v.rt, "), by a call its package ",
+                      "check finds no method for or that only raises there; where they are known it may return outside ", v.declared,
+                      ", the declared result of ", decl, ": not within. Fix the call, or write the method's result (`::", v.declared,
+                      "`) (traits §6.8)")
     else
         return string(where_, " infers its result as ", v.rt, ", wider than ", v.declared, ", the declared result of ", decl,
                       ". Write the method's result (`::", v.declared, "`), or fix the inference (traits §6.8)")
@@ -481,8 +552,112 @@ function _check_declared_method(m::Method)
     # package loaded beside the library pays nothing for Base's declarations
     _method_mode(m) == 0 && !_author_sees(m) && return nothing
     es = getfield(F.name, :declared)::Core.SimpleVector
-    for v in _declared_verdicts(m, es)
+    # at a definition only the cheap rules run (traits §6.8)
+    vs, reqs = _declared_cheap(m, es)
+    for v in vs
         _act_on(v, m)
+    end
+    # its result: at its module's end while the module is open; else after the definition (`_rule10_after_definition`)
+    isempty(reqs) || !_module_open(m.module) || _rule10_pend!(m)
+    return nothing
+end
+
+# --- rule 10 at a module's end (traits §6.8) --------------------------------------------------------------------------
+
+# the methods of declared functions defined while their module is open, judged at its end
+const _RULE10_PENDING = IdDict{Module,Vector{Method}}()
+# a function's type => the methods (of ended modules) whose judgement rested on it: a method added to it after their
+# module's end judges them again
+const _RULE10_REACH = IdDict{Any,Vector{Method}}()
+# whether the module's `module … end` is still being evaluated (the runtime's `jl_module_being_defined`)
+_module_open(M::Module) = ccall(:jl_module_being_defined, Cint, (Any,), M) != 0
+_rule10_pend!(m::Method) = (v = get!(() -> Method[], _RULE10_PENDING, m.module); any(x -> x === m, v) || push!(v, m); nothing)
+# a method still in the table (not replaced by a redefinition, nor deleted)
+function _method_in_table(m::Method, world::UInt = Base.get_world_counter())
+    ms = try Base._methods_by_ftype(m.sig, -1, world) catch; return false end
+    return ms isa Vector && any(x -> (x::Core.MethodMatch).method === m, ms)
+end
+# the result meetings of methods against their functions' current declarations
+function _result_requests(ms::Vector{Method})
+    reqs = Tuple{Method,Core.SimpleVector,Any}[]
+    for m in ms
+        msig = _positional_sig(m)
+        msig === nothing && continue
+        F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+        (F isa DataType && isdefined(F.name, :declared)) || continue
+        _, rs = _declared_cheap(m, getfield(F.name, :declared)::Core.SimpleVector)
+        for (e, s) in rs
+            push!(reqs, (m, e, s))
+        end
+    end
+    return reqs
+end
+# the pending methods of a module that ends, still in the table
+function _take_pending!(M::Module)
+    ms = pop!(_RULE10_PENDING, M, Method[])
+    world = Base.get_world_counter()
+    return Method[m for m in ms if _method_in_table(m, world)]
+end
+
+"""
+Rule 10 at a module's end (traits §6.8), for a module in no fully typed mode (in a fully typed module the package check
+judges them, `check_fully_typed(M; rule10)`): the results of the methods of declared functions defined while it was
+open, in the world of its end; each verdict acted on by the method's mode.
+"""
+function _rule10_at_end(M::Module)
+    ms = _take_pending!(M)
+    isempty(ms) && return nothing
+    reqs = _result_requests(ms)
+    isempty(reqs) && return nothing
+    for v in _judge_results(reqs; reach = _RULE10_REACH)
+        _act_on(v, v.method)
+    end
+    return nothing
+end
+
+# whether a definition asks rule 10 after it: a method of a declared function, or of a function a judged method's result
+# rested on
+function _rule10_after_needed(m::Method)
+    msig = _positional_sig(m)
+    msig === nothing && return false
+    u = Base.unwrap_unionall(msig)
+    (u isa DataType && !isempty(u.parameters)) || return false
+    F = u.parameters[1]
+    F isa DataType || return false
+    return isdefined(F.name, :declared) || haskey(_RULE10_REACH, F)
+end
+
+"""
+Rule 10 after a definition (traits §6.8), where the method's module has ended or never ends (`Main`): its result judged
+now, in the table with the method; and every method whose result rested on the function it adds a method to, judged
+again. Under `@enforce_fully_typed` a verdict that is not within refuses the method, which goes.
+"""
+function _rule10_after_definition(m::Method)
+    _module_open(m.module) && return nothing
+    msig = _positional_sig(m)
+    msig === nothing && return nothing
+    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+    F isa DataType || return nothing
+    world = Base.get_world_counter()
+    refuse(msg) = (ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m); throw(DeclarationError(msg)))
+    if isdefined(F.name, :declared) && (_method_mode(m) != 0 || _author_sees(m))
+        reqs = _result_requests(Method[m])
+        if !isempty(reqs)
+            for v in _judge_results(reqs; world, reach = _RULE10_REACH)
+                v.kind === :within && continue
+                _method_mode(m) == 2 && refuse(_verdict_message(v))
+                _act_on(v, m)
+            end
+        end
+    end
+    again = Method[x for x in get(_RULE10_REACH, F, Method[]) if x !== m && _method_in_table(x, world)]
+    isempty(again) && return nothing
+    for v in _judge_results(_result_requests(again); world, reach = _RULE10_REACH)
+        v.kind === :within && continue
+        if _method_mode(v.method) == 2
+            refuse(string(_verdict_message(v), "; since the method ", m, " at ", m.file, ":", m.line))
+        end
+        _act_on(v, v.method)
     end
     return nothing
 end
@@ -593,13 +768,28 @@ package is precompiled, and what the definition hook refuses or reports in a ful
 function check_declared(M::Module)
     within = 0
     faults = DeclaredVerdict[]
+    # every method's cheap verdicts, then all results in one judgement (one package check where results name variables)
+    ms = Method[]
+    vbym = IdDict{Method,Vector{DeclaredVerdict}}()
+    reqs = Tuple{Method,Core.SimpleVector,Any}[]
     for f in _declared_functions()
         es = _entries(f)
         for m in methods(f)
             m = m::Method
             (m.module === M || _within_module(m.module, M)) || continue
+            vs, rs = _declared_cheap(m, es)
+            push!(ms, m); vbym[m] = vs
+            for (e, s) in rs
+                push!(reqs, (m, e, s))
+            end
+        end
+    end
+    for v in _runtime_site(_judge_results, reqs)::Vector{DeclaredVerdict}
+        push!(vbym[v.method], v)
+    end
+    for m in ms
             # the declarations' own methods: those whose signature is an entry (the implicit form) are their declaration
-            vs = _declared_verdicts(m, es)
+            vs = vbym[m]
             bad = false
             for v in vs
                 v.kind === :within && continue
@@ -609,7 +799,6 @@ function check_declared(M::Module)
                          u.method.name === m.name && u.method.module === m.module, faults) || push!(faults, v)
             end
             bad || (within += 1)
-        end
     end
     return DeclaredReport(M, within, faults)
 end

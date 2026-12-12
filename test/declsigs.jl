@@ -122,14 +122,18 @@ struct Mine end
 DV.vconv(::Type{T}, ::Mine) where {T} = 1                         # outside T but at T = Int
 DV.vwrap(::Type{T}, ::Mine) where {T} = Any[1]                    # outside Vector{T} but at T = Any
 struct Yours end
-DV.vconv(::Type{T}, y::Yours) where {T} = convert(T, y)           # within
+DV.vconv(::Type{T}, y::Yours) where {T} = convert(T, y)           # only raises at the stand-in, by a "no method": not within
 DV.vpick(::Type{T}, ::Mine) where {T} = T <: Integer ? 1 : error("no")   # outside T where T is an Integer but Int
 end
 @testset "rule 10 at the check signature" begin
     r = check_declared(DW)
-    bad = Dict(string(v.method.name) => v for v in r.faults)
-    @test r.within == 1 && length(r.faults) == 3
-    @test bad["vconv"].kind === :disjoint && bad["vwrap"].kind === :disjoint && bad["vpick"].kind === :disjoint
+    bad = Dict(string(v.method.name, "/", v.method.sig.body.parameters[3]) => v for v in r.faults)
+    @test r.within == 0 && length(r.faults) == 4
+    @test bad["vconv/Main.DW.Mine"].kind === :disjoint && bad["vwrap/Main.DW.Mine"].kind === :disjoint &&
+          bad["vpick/Main.DW.Mine"].kind === :disjoint
+    # `Union{}` at the stand-in is within only where it raises on purpose (traits §6.8)
+    @test bad["vconv/Main.DW.Yours"].kind === :vacuous
+    bad = Dict(string(v.method.name) => v for v in r.faults if v.kind === :disjoint)
     msg = TraitWorld._verdict_message(bad["vconv"])
     @test occursin("returns Int64, outside T", msg)
     @test occursin("where T is a subtype of Integer", TraitWorld._verdict_message(bad["vpick"]))

@@ -398,16 +398,33 @@ The rules of a fully typed module, as a report: it refuses nothing. For any modu
 - **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
 """
 function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false,
-                           residuals::Union{Nothing,Vector{Any}} = nothing)
+                           residuals::Union{Nothing,Vector{Any}} = nothing, rule10::Union{Nothing,Vector{Method}} = nothing,
+                           reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
     faults = SurfaceFault[]
     exempt = String[]
     mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
     pms = _package_methods(M)
     # the entries, all in one closed check of a package (traits §14.3): the module's own and, unless `own`, its
-    # submodules'
+    # submodules'; each reading's result kept for rule 10 (traits §6.8)
     entries = methods ? package_entries(M; own) : Method[]
-    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base, residuals)
+    rows = Any[]
+    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base, residuals,
+                                                               results = rows, tags = Any[m for m in entries], reach)
+    # rule 10 at the module's end (traits §6.8): the methods of declared functions defined in it, each judged against the
+    # declarations by the same walk; an entry's readings serve where it was checked at the meeting's check signature
+    if rule10 !== nothing && !isempty(rule10)
+        reqs = _result_requests(rule10)
+        prior = (IdDict{Method,Any}(m => m for m in entries), rows)
+        for v in _judge_results(reqs; prior, reach = _RULE10_REACH)
+            v.kind === :within && continue
+            m = v.method
+            msg = _verdict_message(v)
+            # once per definition: an erasing method's kept forms are one method as written
+            any(f -> f.rule == 10 && f.file === m.file && f.line == m.line && f.why == msg, faults) && continue
+            push!(faults, SurfaceFault(10, _callform(m.sig), msg, "", m.file, Int(m.line)))
+        end
+    end
     bycheck = IdDict{Method,MethodCheck}(c.method => c for c in checks)
     for (m, kind) in pms
         own && m.module !== M && continue

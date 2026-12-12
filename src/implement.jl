@@ -504,6 +504,7 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
+        _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
         _module_mode(m.module) == 0 || _runtime_site(_package_check_edit, m)   # a method of a checked fully typed module, defined after its end (traits §14.3)
         _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
         return _check_bounded(m)
@@ -614,16 +615,47 @@ end
 # The result of the method `m`, not yet in the table, at the call `s`: `m` itself inferred, without
 # caching (the method may be refused). A call `m` makes to its own function sees the methods in force,
 # so a self-recursive method's recursion is inferred at the method it replaces. Any on a failure.
-function _infer_new_method(m::Method, @nospecialize(s), world::UInt)
+function _infer_new_method(m::Method, @nospecialize(s), world::UInt; reach = nothing)
     try
         _, sparams = ccall(:jl_type_intersection_with_env, Any, (Any, Any), s, m.sig)::Core.SimpleVector
         mi = Base.specialize_method(m, s, sparams)
         frame = Base.invoke_in_typeinf_world(CC.typeinf_frame, _runtime_site(CC.NativeInterpreter, world), mi, false)   # the compiler's own world, as `_classify`; its constructor is code outside the class (W-167)
         frame === nothing && return Any
+        # rule 10's reach (traits §6.8): the functions the result rested on, through the code its callees have cached
+        reach === nothing || _note_edges!(reach[2], reach[1], frame.edges)
         return CC.widenconst(CC.ignorelimited(frame.result.result))
     catch
         return Any
     end
+end
+# the functions a frame's edges reach, through the edges of the code they hold (at most 2000 instances), noted for `m`
+function _note_edges!(reach::IdDict{Any,Vector{Method}}, m::Method, edges)
+    work = Any[e for e in edges]
+    seen = IdSet{Any}()
+    while !isempty(work) && length(seen) < 2000
+        e = pop!(work)
+        e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+        e isa Core.MethodInstance || continue
+        e in seen && continue
+        push!(seen, e)
+        d = e.def
+        if d isa Method
+            u = Base.unwrap_unionall(d.sig)
+            if u isa DataType && !isempty(u.parameters)
+                v = get!(() -> Method[], reach, u.parameters[1])
+                any(x -> x === m, v) || push!(v, m)
+            end
+        end
+        if isdefined(e, :cache)
+            ci = e.cache
+            while true
+                isdefined(ci, :edges) && append!(work, ci.edges)
+                isdefined(ci, :next) || break
+                ci = ci.next
+            end
+        end
+    end
+    return reach
 end
 
 # The image hook (compiler §10.1): an image's method that the membership checks refuse stays inactive,
@@ -676,9 +708,14 @@ function _module_end_hook(m::Module)
         throw(ImplementError(X.name.wrapper, S.name.wrapper,
             "$kind $(S.name.name) <: $(X.name.name) needs `@implement $(X.name.name) $(S.name.name)` before the end of module $m"))
     end
-    # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3)
+    # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
+    # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
-    (_module_mode(m) != 0 || haskey(ENV, "JULIA_TW_PACKAGE_CHECK")) && _runtime_site(_package_check_at_end, m)
+    if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
+        _runtime_site(_package_check_at_end, m)
+    else
+        haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
+    end
     # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
     _net_on() && _runtime_site(_second_net_at_end, m)
     return nothing
