@@ -1012,7 +1012,25 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         return
     end
     isempty(got) && return                     # no method: the closed check reports it
-    if length(got) != 1 || (!disp && !(got[1]::Core.MethodMatch).fully_covers)
+    if !disp
+        # an abstract argument (a value known by its trait, an abstract field): every method that may take the call runs
+        # somewhere, each walked at its own meeting with the call (at most 32); the dispatch test asks the rest
+        length(got) > 32 && (own && push!(iw.faults, (k, :unfollowed, string(_callform(tt), " may take more than 32 methods, in ", loc))); return)
+        m0s = Method[]
+        for g in got
+            g = g::Core.MethodMatch
+            push!(m0s, g.method)
+            !_within_module(g.method.module, root) && _in_fully_typed_mode(g.method) && continue
+            push!(iw.pushes, (g.spec_types, g.method))
+        end
+        dt, df = _dispatch_tests(tt, m0s, world, loc, root)
+        append!(iw.tests, dt)
+        for (kk, what) in df
+            push!(iw.faults, (kk, :dispatch, what))
+        end
+        return
+    end
+    if length(got) != 1
         own && push!(iw.faults, (k, :unfollowed, string(_callform(tt), " may take several methods the check cannot tell apart, in ", loc)))
         return
     end
@@ -1020,7 +1038,7 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
     # uniform dispatch (traits §14.1): where a further method at the variables' bounds is the package's own, the call is a
     # type test by dispatch (the review of FT-S1: keyed on the methods' owner, so a closure, a callable struct and a
     # keyword call's sorter are asked too)
-    dt, df = _dispatch_tests(tt, match, world, loc, root)
+    dt, df = _dispatch_tests(tt, Method[match.method], world, loc, root)
     append!(iw.tests, dt)
     for (kk, what) in df
         push!(iw.faults, (kk, :dispatch, what))
@@ -1117,7 +1135,7 @@ struct _Exact
     T::Any
 end
 
-function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, loc, root::Module)
+function _dispatch_tests(@nospecialize(tt), m0s::Vector{Method}, world::UInt, loc, root::Module)
     tests = Tuple{Int,Any,String}[]
     faults = Tuple{Int,String}[]
     G = _generalize(tt)
@@ -1125,19 +1143,19 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
     # (with the methods ambiguous at an instance: the review of FT-S1, S5)
     ms = try Base._methods_by_ftype(G, nothing, -1, world, true, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)), Ptr{Int32}(C_NULL)) catch; nothing end
     ms isa Vector || return tests, faults
-    m0m = m0.method
+    m0m = m0s[1]
     vars = TypeVar[]
     g = G
     while g isa UnionAll
         push!(vars, g.var); g = g.body
     end
-    covers = (try G <: m0m.sig catch; false end)
+    covers = length(m0s) == 1 && (try G <: m0m.sig catch; false end)
     fk = _reach_lookup_key((Base.unwrap_unionall(tt)::DataType).parameters[1])
     fowned = fk isa Core.TypeName ? _within_module(fk.module, root) : fk isa DataType ? _within_module(fk.name.module, root) : false
     for mm in ms
         mm = mm::Core.MethodMatch
         m = mm.method
-        m === m0m && continue
+        any(x -> x === m, m0s) && continue
         # the package's own methods (the review of FT-S1: keyed on the methods' owner), and any method of the package's own
         # function (a pirate's, after the end: §12.2); a method elsewhere is rule 14's residual (Base's undeclared
         # functions) or another package's, which the boundary pass judges
