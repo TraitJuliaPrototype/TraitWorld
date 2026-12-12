@@ -901,8 +901,8 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
                 continue
             end
             narrowed += 1
-            push!(tests, (k, S, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where ", v.name,
-                                       " is ", exact ? "" : "a subtype of ", S, ", in ", loc)))
+            push!(tests, (k, S, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where the open type is ",
+                                       (exact || isconcretetype(S)) ? "" : "a subtype of ", S, ", in ", loc)))
         end
         if narrowed == 0 && !pinned
             ks = standins_in(tt)
