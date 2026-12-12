@@ -420,8 +420,12 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
             end
         end
         if worst === nothing
-            # the check signature selects no one method (or the check failed): judged with the variables free
-            out[i] = _judge_free(m, e, s, world, reach)
+            # the check signature selects another method, or none (a kept form beside the method as written): the method
+            # itself inferred at its check signature, not narrowed; `Union{}` within where it raises at the bound too
+            d = CC.declared_result_at(esig, ert, cs.sig)
+            rt = _infer_new_method(m, cs.sig, world; reach = reach === nothing ? nothing : (m, reach))
+            k = rt === Union{} ? (_may_return_at_bound(cs.sig, world) ? :vacuous : :within) : _verdict_kind(rt, d)
+            out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, cs.vars), _standins_named(d, cs.vars), e)
             continue
         end
         k, rt, d, wh, vars = worst
@@ -571,7 +575,18 @@ const _RULE10_PENDING = IdDict{Module,Vector{Method}}()
 const _RULE10_REACH = IdDict{Any,Vector{Method}}()
 # whether the module's `module … end` is still being evaluated (the runtime's `jl_module_being_defined`)
 _module_open(M::Module) = ccall(:jl_module_being_defined, Cint, (Any,), M) != 0
-_rule10_pend!(m::Method) = (v = get!(() -> Method[], _RULE10_PENDING, m.module); any(x -> x === m, v) || push!(v, m); nothing)
+function _rule10_pend!(m::Method)
+    v = get(_RULE10_PENDING, m.module, nothing)
+    if v === nothing
+        v = Method[]
+        _RULE10_PENDING[m.module] = v
+    end
+    for x in v
+        x === m && return nothing
+    end
+    push!(v, m)
+    return nothing
+end
 # a method still in the table (not replaced by a redefinition, nor deleted)
 function _method_in_table(m::Method, world::UInt = Base.get_world_counter())
     ms = try Base._methods_by_ftype(m.sig, -1, world) catch; return false end

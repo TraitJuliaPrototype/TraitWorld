@@ -448,6 +448,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         end
     end
     fault!(j, f::StandInFault) = (c = out[idx[j]]; f in c.faults || push!(c.faults, f))
+    resulted = Set{Int}()      # the checks whose reading has a result (the check signature selected the method)
     try
         errors, parents = isempty(mis) ? (Any[], nothing) :
             _with_build_settings(() -> CC.closed_check(mis, world, base; keep))[1:2]
@@ -544,6 +545,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         # each entry's result at its check signature
         for mi in mis
             for ci in get(byMI, mi, Any[])
+                push!(resulted, entry_of[mi])
                 out[idx[entry_of[mi]]] = _with_result(out[idx[entry_of[mi]]], (ci::Core.CodeInstance).rettype)
                 break
             end
@@ -572,6 +574,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     # make it raise, where the reading's variables are narrowed, the reading's variables)`
     if results !== nothing && tags !== nothing
         for (j, i) in enumerate(idx)
+            j in resulted || continue
             c = out[i]
             push!(results, (tags[i], sigs[j], c.result, count(f -> f.branch == branch && f.kind in _RAISE_KINDS, c.faults),
                             where_, allvars[j]))
