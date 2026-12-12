@@ -141,7 +141,7 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
 
     @testset "plain values: BaseTraits' memberships, or other only" begin
         f = TraitWorld.operations(1.5)
-        # (a number is a member of Base's `Equatable` too, a set whose contract is the declared signatures that name it)
+        # (a float is a member of Base's `Equatable` too, a set whose contract is the declared signatures that name it)
         @test [g.trait for g in f.traits] == Any[BoundedText, Base.Equatable]
         @test texts(f.traits[1].operations) == ["textbound(x::BoundedText)::Int"]
         @test f.traits[1].via == "as Number"

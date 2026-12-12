@@ -307,7 +307,9 @@ btext(x::Integer) = string(x)
 @implement BoundedText I where {I <: Union{Int8, Int16}}
 @testset "Union-bounded family" begin
     @test Int8(1) isa BoundedText && Int16(1) isa BoundedText && !(Int32(1) isa BoundedText)
-    @test length(Int8.name.memberships) == 1 && length(Int16.name.memberships) == 1
+    # (one entry of `BoundedText` per type; Base's own memberships, `Equatable`'s, are entries of other sets)
+    nbt(T) = count(en -> getfield(en, :set) === BoundedText.name, T.name.memberships)
+    @test nbt(Int8) == 1 && nbt(Int16) == 1
 end
 
 ## intersections All{X, Y} (traits §3.6), where the build has them (W-107)

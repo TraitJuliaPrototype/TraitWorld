@@ -63,6 +63,7 @@ struct FullyTypedReport
     package::Bool             # the check of a package (`fully_typed(…; package = true)`), not of a program
     nomethods_reported::Vector{NoMethodSite}   # in code in `@warn_not_fully_typed`
     nomethods_elsewhere::Vector{NoMethodSite}  # in code of no mode that is not the program's: counted per owner
+    asserted::Vector{String}  # the members by use whose result the build asserts within an operation's declaration (compiler §7.6)
 end
 
 """
@@ -132,13 +133,13 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     w = _walk(sig, world)
     got = _build_sites(sig, world, w.sites; package)
     got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates,
-                                               String[], w.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[])
-    sites, used, refusals, nm = got
+                                               String[], w.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])
+    sites, used, refusals, nm, asserted = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the walk's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread,
-                            nm[1], package, nm[2], nm[3])
+                            nm[1], package, nm[2], nm[3], asserted)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
@@ -166,6 +167,9 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
+    # the program's own code (rule 15): the module of `f`'s method and its submodules, a root module being none
+    pm = (ms[1]::Core.MethodMatch).method.module
+    program = Base.is_root_module(pm) ? Core : pm
     base = _build_base()
     # the check kept between calls for this entry and this build's Base (open issue 258): its code is ended by the
     # definitions after it, and the code that read the program's members is inferred again at each call. Kept by the
@@ -177,14 +181,20 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
     used = Set{Int}()
     refusals = String[]
+    asserted = String[]
     seen = Set{Tuple{Symbol,Int,String}}()
     V = CC.TrimVerifier
     for (warn, e) in errors
+        # a member by use whose result the build asserts (compiler §7.6): named, never refused
+        if e isa V.DeclaredWider
+            e.site.desc in asserted || push!(asserted, e.site.desc)
+            continue
+        end
         if e isa V.NoMethod
             # a call that can only raise `MethodError`, by who answers for it (rule 15)
             warn || push!(refusals, string(e.site.desc, " from statement ",
                                            sprint(io -> V.verify_print_stmt(io, e.site.codeinfo, e.site.sptypes, e.site.stmtidx))))
-            _nomethod_sites!(nomethods, seen, e, parents)
+            _nomethod_sites!(nomethods, seen, e, parents, program)
             continue
         end
         warn && continue                       # a call that only raises: the build accepts it
@@ -198,6 +208,20 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         (file, line, call) in seen && continue
         push!(seen, (file, line, call))
         code = CC.get_ci_mi(e.codeinst)
+        # an instance the program made at a type that is no declared type: the program's line answers (rule 18)
+        r18 = program === Core ? nothing : _rule18_site(e.codeinst, e.stmtidx, parents, program)
+        if r18 !== nothing
+            (f18, l18, c18, why) = r18
+            (f18, l18, c18) in seen && continue
+            push!(seen, (f18, l18, c18))
+            cause = String[why, string(e.desc, ": ", replace(call, r"\s+" => " "), " at ", file, ":", line)]
+            push!(sites, RuntimeSite(:instance, code, f18, l18, c18, cause))
+            # the walk's sites on the way are this one's
+            for f in frames, k in eachindex(known)
+                (known[k].file === Symbol(f.file) && known[k].line == Int(f.line)) && push!(used, k)
+            end
+            continue
+        end
         # the walk's site for it: the same call, or the nearest call above it that the walk reported
         # (the build compiles a callee the session leaves to run time, and refuses a call below it).
         # The report then names the call in the user's code, with its root cause
@@ -240,15 +264,29 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites, used, refusals, nomethods
+    return sites, used, refusals, nomethods, asserted
 end
 
 # A "no method" (rule 15) as the report's sites: one at the statement's frame where that frame answers for it or no
 # owned frame above it does (named as the call at the types it knows, where it is), and one at each owned frame above
 # it whose call can only raise because of it (named as that call, at that line). Each goes to the list of its severity
-function _nomethod_sites!(lists, seen, e, parents)
+function _nomethod_sites!(lists, seen, e, parents, program::Module = Core)
     V = CC.TrimVerifier
     site = e.site
+    # an instance the program made at a type that is no declared type: refused at the program's line (rule 18)
+    if program !== Core && e.owner_severity > V.NOMETHOD_COUNTED
+        r18 = _rule18_site(site.codeinst, site.stmtidx, parents, program)
+        if r18 !== nothing
+            (f18, l18, c18, why) = r18
+            key = (f18, l18, c18)
+            key in seen && return lists
+            push!(seen, key)
+            failing = _callform(Tuple{e.types...})
+            push!(lists[1], NoMethodSite(CC.get_ci_mi(site.codeinst), f18, l18, c18,
+                  String[why, string(site.desc, ": ", failing, " has no method")], program, nothing, Module[]))
+            return lists
+        end
+    end
     code = CC.get_ci_mi(site.codeinst)
     frames = V.verify_create_stackframes(site.codeinst, site.stmtidx, parents)
     failing = _callform(Tuple{e.types...})
@@ -686,7 +724,67 @@ const _KIND_HINT = Dict(
     :latest   => "a call in the latest world (`invokelatest`) is never fully typed",
     :build    => "a closed build cannot compile this call",
     :nomethod => "no method takes the call here: define the method, give the values the types it takes, or bound them by a trait whose contract has it",
+    :instance => "pass the package's function values of a declared type (rule 6): a concrete type, a trait, or a union of a few",
 )
+
+# Rule 18 (the design of fully typed packages; traits §14.3): a program that puts a type that is no declared type (rule 6)
+# for a variable of a fully typed package's method answers for the calls at it, named at the program's line. Given a
+# refusal's statement, walks up its callers to the first frame of the program's own code; where the frame just below it
+# is a method of a module in a fully typed mode, outside the program, whose instance binds a variable or an untyped
+# argument to such a type, returns the program's frame's file and line, the call and the cause; else nothing.
+function _rule18_site(ci, idx::Int, parents, program::Module)
+    V = CC.TrimVerifier
+    below = nothing
+    walked = IdSet{Any}()
+    while !(ci in walked)
+        push!(walked, ci)
+        m = CC.get_ci_mi(ci).def
+        if m isa Method && _within_module(m.module, program)
+            below === nothing && return nothing            # the statement is the program's own
+            bmi = CC.get_ci_mi(below)
+            bm = bmi.def
+            (bm isa Method && !_within_module(bm.module, program) && CC.method_fully_typed(bm) != 0) || return nothing
+            what = _undeclared_binding(bmi)
+            what === nothing && return nothing
+            fs = V.verify_create_stackframes(ci, idx, _NO_PARENTS)
+            isempty(fs) && return nothing
+            f = fs[1]
+            return (Symbol(f.file), Int(f.line), _callform(bmi.specTypes),
+                    string("the program puts ", what, " of ", _written_method(bm), " (", bm.module, "), no declared type ",
+                           "(rule 6): the program answers for the calls at it (rule 18)"))
+        end
+        up = get(parents, ci, nothing)
+        up === nothing && return nothing
+        below = ci
+        ci, idx = up
+    end
+    return nothing
+end
+# the first variable or untyped argument an instance binds to a type that is no declared type: "`Any` for `T`"
+function _undeclared_binding(mi::Core.MethodInstance)
+    m = mi.def::Method
+    sig = m.sig
+    vars = TypeVar[]
+    while sig isa UnionAll
+        push!(vars, sig.var); sig = sig.body
+    end
+    for (k, v) in enumerate(vars)
+        k <= length(mi.sparam_vals) || break
+        x = mi.sparam_vals[k]
+        x isa Type || continue
+        is_declared_type(x) || return string("`", x, "` for `", v.name, "`")
+    end
+    ps = (sig::DataType).parameters
+    st = Base.unwrap_unionall(mi.specTypes)
+    st isa DataType || return nothing
+    for k in 2:min(length(ps), length(st.parameters))
+        ps[k] === Any || continue
+        x = st.parameters[k]
+        (x isa Type && !(x isa Core.TypeofVararg)) || continue
+        is_declared_type(x) || return string("`", x, "` for its argument ", k - 1)
+    end
+    return nothing
+end
 
 function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if isfullytyped(r)
@@ -711,6 +809,16 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
         print(io, "\n  ", m, m == 1 ? " call has" : " calls have", " no method at the types known in code of no mode that is not ",
               "the program's, and raise", m == 1 ? "s" : "", " `MethodError` as in a session (counted; `nomethods_elsewhere` lists them): ")
         print(io, join(("$(o) $(c)" for (o, c) in nomethod_counts(r)), ", "))
+    end
+    if !isempty(r.asserted)
+        m = length(r.asserted)
+        print(io, "\n  ", m, m == 1 ? " result of a member by use is" : " results of members by use are", " asserted within an ",
+              "operation's declared result, which the build cannot show (where one returns outside it, the binary raises ",
+              "`TypeError` and a session returns the value; compiler §7.6):")
+        for a in first(r.asserted, 6)
+            print(io, "\n  ", a)
+        end
+        m > 6 && print(io, "\n  … ", m - 6, " more")
     end
     if !isempty(r.session_sites)
         n = length(r.session_sites)
