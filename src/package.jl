@@ -552,12 +552,31 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         end
         # the calls the check settled at a checked package's declaration (traits §14.3): the callee's residuals carry up to
         # the caller's check as its own, not trusted away (rule 14's calls that rest on Base, rule 19's points)
+        obliged = Dict{Any,Any}()       # each settled call's types at which the callee is checked, and the verdict
         for x in keep.settled
-            cmi, _, cm = x[1], x[2], x[3]
+            cmi, catype, cm = x[1], x[2], x[3]
             cm isa Method || continue
             rs = _package_residuals(cm.module)
             isempty(rs) && continue
             js = cmi isa Core.MethodInstance ? entries_of(cmi) : Int[]
+            # the obligation discharged at the caller's call (traits §14.3): at types that settle it, the callee's entry
+            # is checked at them, as the second net checks it at a package's own types (rule 19); a fault there is the
+            # caller's, at its call. (Elsewhere, the residual is listed for the second net of the packages after.)
+            if any(r -> r[1] === cm, rs) && Base.isdispatchtuple(catype) && !isempty(js)
+                v = get!(obliged, catype) do
+                    rep = try fully_typed_by_type(catype; package = true) catch; nothing end
+                    rep === nothing || isfullytyped(rep) ? nothing :
+                        string(isempty(rep.nomethods) ? (isempty(rep.sites) ? "not fully typed" : string(rep.sites[1].call)) :
+                               string(rep.nomethods[1].call, " has no method"))
+                end
+                if v !== nothing
+                    for j in js
+                        fault!(j, StandInFault(0, :boundary, string("rule 19: the call ", _callform(catype), " is settled at ",
+                            cm.module, ".", cm.name, "'s declaration, whose check rests on a function another package can change; ",
+                            "at the call's types it is not fully typed: ", v), br(idx[j])))
+                    end
+                end
+            end
             for r in rs
                 r[1] === cm || continue
                 for j in js

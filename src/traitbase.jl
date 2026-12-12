@@ -2,6 +2,22 @@
 # `surface` of a trait module (traits §13): a name the module uses that is bound in Base, Core or a standard library and is
 # not in the surface is a fault at the module's end, at its line.
 
+# Base's functions that have declared signatures (traits §10.4; rule 22): read from each function's TypeName, where
+# `base/declared.jl` puts its entries, when the library is compiled. A declaration Base breaks stays out until Base is
+# fixed or the declaration widened (traits §10.5); gate `n86_base_declared` holds Base's methods within each one.
+const _SURFACE_HELD_OUT = Symbol[]
+function _surface_declared_names()
+    out = Symbol[]
+    for n in names(Base)            # exported and public
+        n in _SURFACE_HELD_OUT && continue
+        isdefined(Base, n) || continue
+        f = getglobal(Base, n)
+        f isa Function || continue
+        T = typeof(f)
+        T isa DataType && isdefined(T.name, :declared) && push!(out, n)
+    end
+    return sort!(out)
+end
 """
     TraitBase
 
@@ -17,23 +33,7 @@ module TraitBase
 
 using ..BaseTraits
 
-# Base's functions that have declared signatures (traits §10.4; rule 22): read from each function's TypeName, where
-# `base/declared.jl` puts its entries, when the library is compiled. A declaration Base breaks stays out until Base is
-# fixed or the declaration widened (traits §10.5); gate `n86_base_declared` holds Base's methods within each one.
-const HELD_OUT = Symbol[]
-function _declared_names()
-    out = Symbol[]
-    for n in names(Base)            # exported and public
-        n in HELD_OUT && continue
-        isdefined(Base, n) || continue
-        f = getglobal(Base, n)
-        f isa Function || continue
-        T = typeof(f)
-        T isa DataType && isdefined(T.name, :declared) && push!(out, n)
-    end
-    return sort!(out)
-end
-const DECLARED = _declared_names()
+const DECLARED = parentmodule(@__MODULE__)._surface_declared_names()
 
 # Base's traits, and BaseTraits' (traits §10.1), but those of LinearAlgebra (its submodule)
 const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :HasTLength, :HasLength, :lengthtype, :Iterable, :Indexable,
@@ -144,7 +144,18 @@ end
 # the language itself, which every type has: builtins, intrinsics, the keyword call, the kept forms and the library's box API
 _is_language(@nospecialize(v)) = v isa Core.Builtin || v isa Core.IntrinsicFunction || v === Core.kwcall ||
     v === Core.Dynamic || v === Core.Compiled || v === Core.Typeof || v === Core._declared_result ||
-    v === Core._declared_wider || v === Core.implements
+    v === Core._declared_wider || v === Core.implements || v === Core._typeof_captured_variable || v === TypeVar ||
+    v === UnionAll || v === Base.kwerr
+# the methods the lowering or the library's macros make, not the module's code: a keyword call's sorter (its body is the
+# lowering's: `diff_names`, `kwerr`), a trait's equation (`Base._equation_value`)
+function _is_machinery(m::Method)
+    F = Base.unwrap_unionall(m.sig)
+    (F isa DataType && !isempty(F.parameters)) || return false
+    ft = F.parameters[1]
+    ft === typeof(Core.kwcall) && return true
+    isdefined(Base, :_equation_value) && ft === typeof(Base._equation_value) && return true
+    return false
+end
 
 # the syntax whose lowering calls a function of Base (traits §13): Base's function by name, as the lowering names it
 const _SYNTAX_FORMS = Dict{Symbol,String}(
@@ -215,6 +226,7 @@ function surface_uses(M::Module, S::Module = TraitBase)
                                              push!(out, SurfaceUse(name, kind, form, m, file, line))); nothing)
     owned(gr::GlobalRef) = (b = try Base.binding_module(gr.mod, gr.name) catch; gr.mod end; _julias_own(b) ? b : nothing)
     for m in _module_methods(M)
+        _is_machinery(m) && continue
         # a method of Julia's function, outside the surface
         F = Base.unwrap_unionall(m.sig)
         if F isa DataType && !isempty(F.parameters)
@@ -262,6 +274,10 @@ function surface_uses(M::Module, S::Module = TraitBase)
                     callee || return                      # a type used as a type is no call
                     add!(m, string(gr.name), :constructor, "", file, line)
                 elseif v isa Function
+                    # (the conversion the lowering makes at a typed place, a declared result among them, is the
+                    # declaration's syntax: rule 5 asks every public function's result declared. `convert` written by
+                    # name is a use like any other)
+                    _julias_own(gr.mod) && gr.name === :convert && return
                     if _julias_own(gr.mod)
                         add!(m, string(gr.mod, ".", gr.name), :syntax, get(_SYNTAX_FORMS, gr.name, "a syntax or a macro's expansion"), file, line)
                     else
