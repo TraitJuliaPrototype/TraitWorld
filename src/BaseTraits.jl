@@ -13,8 +13,9 @@ import Dates
 
 @trait_module
 
-export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, MutableIndexable, Resizable, Keyed,
-       Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
+export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+       Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
+       ConvertsTo
 
 # --- the traits ----------------------------------------------------------------------------------
 
@@ -24,6 +25,9 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
 # declared them would add methods of Base's functions at the kept forms at its load, which end plain code (GT-37).
 # BaseTraits exports them; `HasLength` is its alias.
 using Base: IntegerLike, HasTLength, lengthtype
+# `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept
+# forms' forwarding methods and Base's numbers' memberships. BaseTraits exports it.
+using Base: ConvertsTo
 
 """
     HasLength = HasTLength{L} where {L <: IntegerLike}
@@ -34,36 +38,64 @@ member, `L` is concrete. Not `Base.HasLength`, the value of `Base.IteratorSize`.
 """
 const HasLength = HasTLength{L} where {L <: IntegerLike}
 
-@trait Iterable{T} begin
+"""
+    iterstate(T::Type) -> Type
+
+The type of the state `iterate(c)` returns for a member `c` of type `T` of [`Iterable`](@ref): declared by the member's
+owner, as `lengthtype` is (traits §10.6), and compared with what `iterate(c)` infers by the membership's check. `Any`
+unless the owner declares it: a family by an abstract type whose members' states differ (`AbstractArray`) states `Any`.
+"""
+iterstate(::Type) = Any
+
+@trait Iterable{T, S} begin
     T = eltype(Self)
-    Base.iterate(c::Iterable)::Union{Nothing, Tuple{T, Any}}
-    Base.iterate(c::Iterable, state)::Union{Nothing, Tuple{T, Any}}
+    S = iterstate(Self)
+    Base.iterate(c::Iterable)::Union{Nothing, Tuple{T, S}}
+    Base.iterate(c::Iterable, state::S)::Union{Nothing, Tuple{T, S}}
 end
 @doc """
+    Iterable{T, S}
     Iterable{T}
 
-Base's iteration protocol, with the item type `T = eltype(Self)`. Iteration is repeatable and leaves
-the collection unchanged: a single-pass iterator (`eachline`, `Iterators.Stateful`) is no member.
+Base's iteration protocol, with the item type `T = eltype(Self)` and the state's type `S = iterstate(Self)`. One pass is
+promised: a stream (`eachline`, a `Channel`, `Iterators.Stateful`) is a member. Code that iterates twice bounds by
+[`Reiterable`](@ref). `Iterable{T}` leaves the state open, as `HasLength` leaves the length type open.
 """ Iterable
 
-@trait Indexable{T} <: HasTLength{Int} begin
+@trait Reiterable{T, S} <: Iterable{T, S} begin
     T = eltype(Self)
+    S = iterstate(Self)
+end
+@doc """
+    Reiterable{T, S} <: Iterable{T, S}
+    Reiterable{T}
+
+An `Iterable` whose iteration repeats and leaves the collection unchanged (traits §10.1, §10.6): two passes give the same
+items in the same order. Base's collections are members; a stream is not.
+""" Reiterable
+
+@trait Indexable{T, S} <: (HasTLength{Int}, Reiterable{T, S}) begin
+    T = eltype(Self)
+    S = iterstate(Self)
     Base.getindex(c::Indexable, i::Int)::T
     Base.firstindex(c::Indexable)::Int
 end
 @doc """
-    Indexable{T} <: HasTLength{Int}
+    Indexable{T, S} <: (HasTLength{Int}, Reiterable{T, S})
+    Indexable{T}
 
 Reading by position: `c[i]` is a `T` for `i` in `firstindex(c):firstindex(c)+length(c)-1`. The first
-position is the member's: an offset vector is a member.
+position is the member's: an offset vector is a member. Iteration repeats (`Reiterable`).
 """ Indexable
 
-@trait MutableIndexable{T} <: Indexable{T} begin
+@trait MutableIndexable{T, S} <: Indexable{T, S} begin
     T = eltype(Self)
+    S = iterstate(Self)
     Base.setindex!(c::MutableIndexable, x::T, i::Int)::Any
 end
 @doc """
-    MutableIndexable{T} <: Indexable{T}
+    MutableIndexable{T, S} <: Indexable{T, S}
+    MutableIndexable{T}
 
 Writing by position: `c[i] = x` for an `x` of the item type keeps the number of items, and `c[i]` then
 reads `x` back.
@@ -93,8 +125,8 @@ end
     Keyed{K, V} <: HasTLength{Int}
 
 Reading by key: `d[k]` is a `V` where `haskey(d, k)`; `get(d, k, default)` is the value or the default,
-which may be of any type (`get(d, k, nothing)`). Its pairs are iterated through `Iterable`: a
-`Dict{String, Int}` is `Iterable{Pair{String, Int}}`.
+which may be of any type (`get(d, k, nothing)`). Its pairs are iterated through `Reiterable`: a
+`Dict{String, Int}` is `Reiterable{Pair{String, Int}}`.
 """ Keyed
 
 @trait Solvable{T} begin
@@ -165,15 +197,26 @@ declared type, as a declared field's read.
 
 # --- Base's types, by Base's abstract types and Base's own methods (lowering §10) ---------------
 
-@implement Iterable{T} AbstractArray{T} where {T}
-@implement Iterable{Pair{K, V}} AbstractDict{K, V} where {K, V}
-@implement Iterable{T} AbstractSet{T} where {T}
-@implement Iterable{Char} AbstractString
-@implement Indexable{T} AbstractVector{T} where {T}
-@implement MutableIndexable{T} Vector{T} where {T}
-@implement MutableIndexable{Bool} BitVector
+# The state's type, declared by the trait's owner for Base's types where one type holds every member's state: a string's
+# is its code unit's index (Base's `iterate(::AbstractString, ::Int)`); a stream's is `nothing`. A family by an abstract
+# type whose members' states differ (an array's `Int` or `(eachindex(A), state)`) keeps `Any` (traits §10.6).
+iterstate(::Type{<:AbstractString}) = Int
+iterstate(::Type{<:Channel}) = Nothing
+iterstate(::Type{<:Base.EachLine}) = Nothing
+iterstate(::Type{<:Iterators.Stateful}) = Nothing
+# Base's collections repeat (`Reiterable`); its streams are `Iterable` only (traits §10.1)
+@implement Reiterable{T, Any} AbstractArray{T} where {T}
+@implement Reiterable{Pair{K, V}, Any} AbstractDict{K, V} where {K, V}
+@implement Reiterable{T, Any} AbstractSet{T} where {T}
+@implement Reiterable{Char, Int} AbstractString
+@implement Iterable{T, Nothing} Channel{T} where {T}
+@implement Iterable{String, Nothing} Base.EachLine{IOT} where {IOT}
+@implement Iterable{E, Nothing} Iterators.Stateful{I, Union{Nothing, Tuple{E, S}}} where {I, E, S}
+@implement Indexable{T, Any} AbstractVector{T} where {T}
+@implement MutableIndexable{T, Any} Vector{T} where {T}
+@implement MutableIndexable{Bool, Any} BitVector
 # a view is writable where its parent is: a family whose variable a trait bounds
-@implement MutableIndexable{T} SubArray{T, 1, P} where {T, P <: MutableIndexable{T}}
+@implement MutableIndexable{T, Any} SubArray{T, 1, P} where {T, P <: MutableIndexable{T}}
 @implement Resizable{T} Vector{T} where {T}
 @implement Resizable{Bool} BitVector
 @implement Keyed{K, V} AbstractDict{K, V} where {K, V}
@@ -232,6 +275,11 @@ textbound(x::Union{Dates.Period, Dates.CompoundPeriod}) = ncodeunits(TraitWorld.
 @implement BoundedText Dates.TimeType
 @implement BoundedText Dates.Period
 @implement BoundedText Dates.CompoundPeriod
+
+# --- the laws' test (traits §10.6) ---------------------------------------------------------------------------------
+
+export check_laws, LawFailure
+include("laws.jl")
 
 # --- algorithms (traits §10.3) ------------------------------------------------------------------
 

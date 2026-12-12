@@ -79,7 +79,7 @@ end
 # declared signatures (an operation's entries, or a declared function's). Returns the first combination outside
 # every one, or nothing.
 function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
-    F = typeof(f)
+    F = _callee_type(f)
     sigs = Any[]
     if isop
         es = Any[]
@@ -97,10 +97,11 @@ function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
             end
             push!(sigs, S)
         end
-    else
-        for e in _entries(f)
-            push!(sigs, (e::Core.SimpleVector)[1])
-        end
+    end
+    # (a function that is both an operation and a declared function, `convert`: `ConvertsTo{T}`'s operation and the
+    # identity's declaration, traits §10.6; a call lies within one of either)
+    for e in _entries_at(F)
+        push!(sigs, (e::Core.SimpleVector)[1])
     end
     isempty(sigs) && return nothing
     combos = _combinations(wts)
@@ -144,13 +145,13 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
         ks = standins_in(t)
         isempty(ks) || (sk = minimum(ks); break)
     end
-    F = typeof(f)
+    F = _callee_type(f)          # (a type called as a constructor: `Type{f}`, whose declared signatures are its own)
     tt = try Tuple{F, wts...} catch; nothing end
     add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
     callform = _callform(Tuple{F, wts...})
     # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16)
     isop = _is_operation_fn(F)
-    if isop || !isempty(_entries(f))
+    if isop || _has_declared(F)
         bad = _outside_declarations(f, wts, isop)
         bad === nothing && return
         add!(16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
@@ -239,7 +240,7 @@ function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argty
     owner = f isa Function ? parentmodule(F) : f isa Type ? _owner_module(f) : nothing
     owner === nothing && return
     _within_module(owner, st.root) && return
-    (_is_operation_fn(F) || !isempty(_entries(f))) && return
+    (_is_operation_fn(F) || _has_declared(_callee_type(f))) && return
     CC.is_owner_only(f isa Type ? Type{f} : F) && return
     line = _line(sv, m)
     key = (m, line, f, wts, :abstract)
@@ -367,7 +368,7 @@ end
 # whether `m` is a method of a function the module `M` owns and declares (`@declare`)
 function _declared_by(m::Method, M::Module)
     F = _function_type_of(m)
-    return F isa DataType && isdefined(F.name, :declared) && _within_module(F.name.module, M)
+    return F isa DataType && _has_declared(F) && _within_module(CC.declared_typename(F).module, M)
 end
 
 # the code instance of each method instance the check made, and the roots each reaches, through the edges
@@ -614,6 +615,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                     # (the runtime's membership queries are the language)
                     u = Base.unwrap_unionall(e.specTypes)
                     (u isa DataType && !isempty(u.parameters) && u.parameters[1] === typeof(Core.implements)) && continue
+                    # (field access at a type whose `getproperty` is Julia's default is syntax, traits §10.5)
+                    _is_default_property(e.def::Method) && continue
                     k = (cmi.def, e.specTypes)
                     any(x -> x[1] === k[1] && x[2] == k[2], v) || push!(v, k)
                 end
@@ -947,8 +950,9 @@ function _checked_declared(r)
     tns = Any[]
     for c in r.methods
         F = _function_type_of(c.method)
-        (F isa DataType && isdefined(F.name, :declared)) || continue
-        any(x -> x === F.name, tns) || push!(tns, F.name)
+        (F isa DataType && _has_declared(F)) || continue
+        tn = CC.declared_typename(F)
+        any(x -> x === tn, tns) || push!(tns, tn)
     end
     return tns
 end

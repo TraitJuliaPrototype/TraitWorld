@@ -21,6 +21,7 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
     inst = _instance(c, env, stated)
     served_own = _check_contract!(problems, c, env, S, inst, how)
     _check_concrete!(problems, c, env, S, how)
+    _check_iteratorsize!(problems, c, S, how)
     # the supertraits' contracts, at the parameters the subtrait gives them (traits §4.5)
     if inst isa DataType
         for (sc, senv) in _contracts_of(inst)
@@ -29,10 +30,25 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
             served_own |= _check_contract!(problems, sc, senv, S, sinst, how)
             _agree!(problems, sc, sinst, S, how)
             _check_concrete!(problems, sc, senv, S, how)
+            _check_iteratorsize!(problems, sc, S, how)
         end
     end
     receiver = how.by !== nothing ? :field : served_own ? :self : :none
     return (inst, receiver, problems)
+end
+
+# Base's trait function read beside a membership (traits §10.6), as C++ reads a category's tag beside its concept: a member
+# of `HasTLength` promises a finite length in constant time, so one whose `IteratorSize` is `SizeUnknown` or `IsInfinite`
+# is refused
+function _check_iteratorsize!(problems, c::Contract, @nospecialize(S), how::How = How(nothing))
+    Base.unwrap_unionall(c.trait).name === Base.unwrap_unionall(Base.HasTLength).name || return
+    R = _receiver_type(S, how)
+    (R isa DataType && !Base.has_free_typevars(R)) || return
+    sz = try _runtime_site(Base.IteratorSize, R) catch; return end   # a type known when the check runs: a run-time site (W-167)
+    (sz isa Base.SizeUnknown || sz isa Base.IsInfinite) || return
+    push!(problems, string("`Base.IteratorSize(", R, ")` is `", typeof(sz), "()`, and a member of `HasTLength` has a finite ",
+                           "length in constant time: define `Base.IteratorSize` for the type, or leave out the membership"))
+    return
 end
 
 # A trait's concrete parts (traits §14): each named parameter, and Self, concrete at a member; a
@@ -87,7 +103,9 @@ function _params_at(c::Contract, @nospecialize(S), @nospecialize(stated), how::H
         end
     end
     sdt = Base.unwrap_unionall(stated)
-    if stated isa DataType && sdt.name === Base.unwrap_unionall(c.trait).name
+    # (a stated instance that leaves a parameter open, `Iterable{Int}` for `Iterable{Int, S} where S`: the parameters it
+    # states, the rest from the fields and equations)
+    if sdt isa DataType && sdt.name === Base.unwrap_unionall(c.trait).name
         for i in 1:length(c.params)              # by index (W-170)
             p = c.params[i]
             v = sdt.parameters[i]

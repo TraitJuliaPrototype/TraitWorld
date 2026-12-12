@@ -974,9 +974,9 @@ end
 function _typed_by_declaration(@nospecialize(FT))
     FT isa DataType || return false
     _is_operation_fn(FT) && return true
+    _has_declared(FT) && return true
     isdefined(FT, :instance) || return false
-    f = FT.instance
-    return !isempty(_entries(f)) || _trait_machinery(f)
+    return _trait_machinery(FT.instance)
 end
 
 # A call at an open value, by its callee's type: split at a union's members; each a dispatch tuple followed with the
@@ -1010,14 +1010,15 @@ function _declaration_settles(@nospecialize(tt), root::Module)
     u = Base.unwrap_unionall(tt)
     (u isa DataType && !isempty(u.parameters)) || return false
     FT = u.parameters[1]
-    (FT isa DataType && isdefined(FT.name, :declared)) || return false
-    CC.declared_entries_trusted(FT.name) || return false
+    tn = CC.declared_typename(FT)
+    (tn !== nothing && _has_declared(FT)) || return false
+    CC.declared_entries_trusted(tn) || return false
     # (not where an argument carries the module's own code, a function, a closure or a callable of the module: the callee
     # runs it, so its body is the module's check, the review of FT-S3, V1)
     for i in 2:length(u.parameters)
         CC.carries_module_code(u.parameters[i], root) && return false
     end
-    return any(e -> tt <: (e::Core.SimpleVector)[1], getfield(FT.name, :declared)::Core.SimpleVector)
+    return any(e -> tt <: (e::Core.SimpleVector)[1], _entries_at(FT))
 end
 
 function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt), own::Bool, loc, root::Module,

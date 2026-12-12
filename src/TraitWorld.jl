@@ -68,8 +68,9 @@ include("composing.jl")
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
 using .BaseTraits
-export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, MutableIndexable, Resizable, Keyed,
-       Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
+export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+       Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
+       ConvertsTo, check_laws, LawFailure
 
 # TraitBase (traits §10.5): the fully typed surface of Base and the standard libraries, and the option `surface` (traits §13)
 include("traitbase.jl")

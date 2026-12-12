@@ -56,6 +56,21 @@ width(x::BoundedText) = textbound(x)
     @test [1] isa All{MutableIndexable{Int}, Resizable{Int}}
 end
 
+@testset "BaseTraits: one pass and repetition (traits §10.1, §10.6)" begin
+    # Base's collections repeat; its streams are `Iterable` only, each state typed by `iterstate`
+    @test [1, 2] isa Reiterable{Int} && Dict(1 => 2) isa Reiterable{Pair{Int, Int}} && "ab" isa Reiterable{Char, Int}
+    ch = Channel{Int}(1); put!(ch, 4); close(ch)
+    @test ch isa Iterable{Int, Nothing} && !(ch isa Reiterable)
+    @test eachline(IOBuffer("x")) isa Iterable{String, Nothing} && !(eachline(IOBuffer("x")) isa Reiterable)
+    @test Iterators.Stateful([1, 2]) isa Iterable{Int, Nothing}
+    @test [1] isa Indexable{Int} && Indexable{Int} <: Reiterable{Int}
+    @test iterstate(String) === Int && iterstate(Vector{Int}) === Any && iterstate(Channel{Int}) === Nothing
+    # a member's own state: declared by its owner, compared with what `iterate` infers
+    @test isempty(check_laws(Reiterable, Any[[1, 2], "ab", 1:3])) && isempty(check_laws(Iterable, Any[ch]))
+    # a member of `HasTLength` whose `IteratorSize` is unknown is refused (traits §10.6)
+    @test isempty(check_laws(HasTLength, Any[[1, 2], Set([1])]))
+end
+
 @testset "BaseTraits: element types" begin
     @test total([Circle(1.0), Circle(2.0)]) == 15.0           # a Vector{Circle}
     @test total(Shape[Circle(1.0), Square(2.0)]) == 7.0       # a Vector{Shape}
