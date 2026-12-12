@@ -402,6 +402,7 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
                            reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
     faults = SurfaceFault[]
     exempt = String[]
+    haskey(_SURFACE, M) && (_SURFACE_CALLS[M] = Any[])   # the calls of this check (proposal 3)
     mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
     pms = _package_methods(M)
