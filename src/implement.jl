@@ -504,10 +504,14 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
-        _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
-        _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
-        _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
-        return _check_bounded(m)
+        # the checks below compile the library's own machinery: kept out of the image of the package that defines
+        # the method, as the end's checks are (traits §14.1, T-194)
+        return _outside_the_image() do
+            _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
+            _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
+            _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
+            _check_bounded(m)
+        end
     end
     _check_pirate(m)                     # a scope that declares `no_pirates` (traits §12.2)
     _check_declared_method(m)            # a method of a declared function, against its declarations (traits §6.8)
@@ -719,13 +723,21 @@ function _module_end_hook(m::Module)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
     # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
-    if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
-        _runtime_site(_package_check_at_end, m)
-    else
-        haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
+    # (the checks' own code, compiled where they first run, is the library's and is not recorded for the package's image:
+    # the whole of the end's checks inside `_outside_the_image`, their compilation included; traits §14.1, T-194)
+    _outside_the_image() do
+        # a module restricted to a surface (traits §13): the names it uses outside it, at their lines
+        haskey(_SURFACE, m) && _runtime_site(_surface_at_end, m)
+        if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
+            _runtime_site(_package_check_at_end, m)
+        else
+            haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
+        end
+        # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
+        _net_on() && _runtime_site(_second_net_at_end, m)
+        # and any code at a stand-in the end's checks left in Julia's caches goes with them (traits §14.1; T-194)
+        _runtime_site(_drop_standin_code!)
     end
-    # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
-    _net_on() && _runtime_site(_second_net_at_end, m)
     return nothing
 end
 

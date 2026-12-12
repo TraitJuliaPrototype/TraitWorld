@@ -402,6 +402,7 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
                            reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
     faults = SurfaceFault[]
     exempt = String[]
+    haskey(_SURFACE, M) && (_SURFACE_CALLS[M] = Any[])   # the calls of this check (proposal 3)
     mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
     pms = _package_methods(M)
@@ -475,6 +476,7 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
                                    "remove `no_pirates = false` from `@trait_module`", Symbol(""), 0))
     end
     _WALK_INTERP[] = nothing      # the walk's code at the stand-ins goes with the check
+    methods && _drop_standin_code!()   # and any code at a stand-in a reading left in Julia's caches (traits §14.1; T-194)
     return FullyTypedModuleReport(M, mode, faults, checks, exempt)
 end
 

@@ -9,11 +9,20 @@ exports nor declares `public` take methods from it only (`owner_only`, traits §
 which members extend (`@owner_only op` closes one). All four are on unless
 written otherwise (`@trait_module bounded = false`). No option decides how a trait argument is compiled: the
 value's type does (traits §7.5, §13). The options are Julia's module options (compiler §2.1).
+
+`surface = M` (off unless written): the module sees of Base, Core and the standard libraries only what the surface `M`
+exports (`TraitBase`, traits §10.5); a name it uses outside it is a fault at the module's end (`SurfaceError` in
+`@enforce_fully_typed`, a warning otherwise).
 """
 macro trait_module(opts...)
     given = Dict{Symbol,Bool}()
     fully_typed = nothing
+    surface = nothing
     for o in opts
+        if Meta.isexpr(o, :(=)) && o.args[1] === :surface
+            surface = o.args[2]                # the fully typed surface the module sees (traits §13, §10.5)
+            continue
+        end
         if Meta.isexpr(o, :(=)) && o.args[1] === :fully_typed && o.args[2] isa QuoteNode
             fully_typed = o.args[2].value      # from @enforce_fully_typed or @warn_not_fully_typed (traits §14)
             continue
@@ -27,7 +36,7 @@ macro trait_module(opts...)
         end
         (Meta.isexpr(o, :(=)) && o.args[1] isa Symbol && o.args[2] isa Bool &&
          o.args[1] in (:facts, :bounded, :no_pirates, :owner_only)) ||
-            error("@trait_module: an option is facts, bounded, no_pirates or owner_only = true or false; got $o")
+            error("@trait_module: an option is facts, bounded, no_pirates or owner_only = true or false, or surface = M; got $o")
         given[o.args[1]] = o.args[2]
     end
     # a fully typed module runs under `no_pirates` (the design of fully typed packages, rule 12): a pirate is refused,
@@ -40,8 +49,9 @@ macro trait_module(opts...)
     end
     settings = Any[Expr(:(=), k, get(given, k, true)) for k in (:facts, :bounded, :no_pirates, :owner_only)]
     fully_typed === nothing || push!(settings, Expr(:(=), :fully_typed, fully_typed))
-    return esc(Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@compiler_options")),
-                    __source__, settings...))
+    opts_call = Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@compiler_options")), __source__, settings...)
+    surface === nothing && return esc(opts_call)
+    return esc(Expr(:toplevel, opts_call, :($(GlobalRef(@__MODULE__, :_set_surface!))(@__MODULE__, $surface))))
 end
 
 # a trait argument's type, as the compiler reads it (compiler §6.3): a set, or an intersection of sets
