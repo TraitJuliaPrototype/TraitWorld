@@ -822,6 +822,10 @@ function _walk_instance(@nospecialize(T), mfix, root::Module, rd::_WalkReadings,
         (ms isa Vector && length(ms) == 1) || return iw     # no method, or ambiguous: the closed check reports it
         m = (ms[1]::Core.MethodMatch).method
         mi = try CC.specialize_method(ms[1]::Core.MethodMatch) catch; nothing end
+    elseif mfix isa Core.MethodMatch
+        # a method at an abstract argument, walked at its own meeting with the call (its match: spec types and sparams)
+        m = mfix.method
+        mi = try CC.specialize_method(mfix) catch; nothing end
     else
         m = mfix::Method
         env = try ccall(:jl_type_intersection_with_env, Any, (Any, Any), T, m.sig)::Core.SimpleVector catch; nothing end
@@ -843,7 +847,7 @@ function _walk_instance(@nospecialize(T), mfix, root::Module, rd::_WalkReadings,
     spt = CC.sptypes_from_meth_instance(mi)
     gsrc = nothing
     if own
-        gsrc = _general_reading(rd, T, m, world)
+        gsrc = Base.has_free_typevars(T) ? nothing : _general_reading(rd, T, m, world)
         (gsrc !== nothing && length(gsrc.code) != length(src.code)) && (gsrc = nothing)
     end
     reach = _reachable(src, spt)
@@ -1021,7 +1025,7 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
             g = g::Core.MethodMatch
             push!(m0s, g.method)
             !_within_module(g.method.module, root) && _in_fully_typed_mode(g.method) && continue
-            push!(iw.pushes, (g.spec_types, g.method))
+            push!(iw.pushes, (g.spec_types, g))
         end
         dt, df = _dispatch_tests(tt, m0s, world, loc, root)
         append!(iw.tests, dt)
