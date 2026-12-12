@@ -980,6 +980,9 @@ function _walk_call!(iw::_InstanceWalk, @nospecialize(fT), wts::Vector{Any}, ks:
     k = minimum(ks)
     unfollowed(why) = (own && push!(iw.faults, (k, :unfollowed, string("a call at an open value the check cannot follow (", why, "), in ", loc))); nothing)
     any(w -> w isa Core.TypeofVararg, wts) && return unfollowed("a vararg")
+    # a value known by its trait is passed as its box (traits §7.1; the check signature's convention, §14.1): the call is
+    # taken at `Dynamic{X}`, where its kept form dispatches
+    wts = Any[(_trait_of(w) !== nothing && w isa DataType && !Base.has_free_typevars(w)) ? Core.Dynamic{w} : w for w in wts]
     combos = Any[FT, wts...]
     cs = _combinations(combos)
     cs === nothing && return unfollowed("more than 64 combinations of its arguments' unions")
