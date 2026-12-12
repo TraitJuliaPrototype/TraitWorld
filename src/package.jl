@@ -661,6 +661,10 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
                     continue
                 end
                 if val isa String
+                    # a test by dispatch the check cannot follow is a fault (traits §14.1): the method it selects is
+                    # checked nowhere
+                    startswith(what, "dispatch:") && push!(faults, StandInFault(k, :dispatch, string(what, ": the check cannot narrow to it (",
+                        val, "): bound the variable by a trait, or keep the method out of the call"), branch))
                     push!(narrowed, string(what, ": not followed (", val, ")"))
                     continue
                 end

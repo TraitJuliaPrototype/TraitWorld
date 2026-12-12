@@ -580,6 +580,18 @@ function _narrowed_one(@nospecialize(I))
         return Xc === nothing ? "the trait's parameters" : Core.Dynamic{Xc}
     end
     (I isa DataType && isabstracttype(I) && !_has_free(I)) && return something(opaque_under(I, _fresh_number()), "no stand-in under $I")
+    # an abstract family (`AbstractVector`): a stand-in under it at a fresh stand-in for each parameter, under its bound
+    if I isa UnionAll && (B = Base.unwrap_unionall(I); B isa DataType && isabstracttype(B))
+        J = I
+        while J isa UnionAll
+            ub = J.var.ub
+            val = ub === Any ? Opaque{_fresh_number()} :
+                  (ub isa DataType && isabstracttype(ub) && !_has_free(ub)) ? opaque_under(ub, _fresh_number()) : nothing
+            val === nothing && return string(I)
+            J = try J{val} catch; return string(I) end
+        end
+        (J isa DataType && !_has_free(J)) && return something(opaque_under(J, _fresh_number()), "no stand-in under $I")
+    end
     return string(I)
 end
 
@@ -873,7 +885,6 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
     while g isa UnionAll
         push!(vars, g.var); g = g.body
     end
-    body = g
     covers = (try G <: m0m.sig catch; false end)
     for mm in ms
         mm = mm::Core.MethodMatch
@@ -881,36 +892,134 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
         m === m0m && continue
         # less specific than a method that takes the call at every type the variables may take: never selected
         covers && ccall(:jl_type_morespecific, Cint, (Any, Any), m0m.sig, m.sig) != 0 && continue
-        env = try ccall(:jl_type_intersection_with_env, Any, (Any, Any), m.sig, G)::Core.SimpleVector catch; continue end
-        env[1] === Union{} && continue
-        binds = env[2]::Core.SimpleVector
-        narrowed = 0
+        # each variable alone (its stand-in generalized, the others kept): the type the method asks of it there
+        found = Tuple{Int,Any,Bool}[]     # (variable, type, exact)
         pinned = false
-        for (i, v) in enumerate(vars)
-            i <= length(binds) || break
+        for v in vars
             k = _var_standin(v)
             k == 0 && continue
-            b = binds[i]
-            b === v && continue
-            S = b isa TypeVar ? b.ub : b
-            S isa Type || continue
-            S == v.ub && continue
-            exact = !(b isa TypeVar) && _invariant_in(body, v)
+            Gk = _generalize_one(tt, k)
+            Gk isa UnionAll || continue
+            r = _dispatch_binding(m.sig, Gk, Gk.var)
+            r === nothing && continue
+            S, exact = r
             if exact && !(isconcretetype(S) || _istrait_type(S))
                 pinned = true
                 continue
             end
-            narrowed += 1
+            push!(found, (k, S, exact))
+        end
+        # else all variables at once (a method that asks two of them at a time): each it binds
+        if isempty(found) && !pinned
+            body = g
+            for v in vars
+                k = _var_standin(v)
+                k == 0 && continue
+                r = _dispatch_binding(m.sig, G, v)
+                r === nothing && continue
+                S, exact = r
+                if exact && !(isconcretetype(S) || _istrait_type(S))
+                    pinned = true
+                    continue
+                end
+                push!(found, (k, S, exact))
+            end
+        end
+        for (k, S, exact) in found
             push!(tests, (k, S, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where the open type is ",
                                        (exact || isconcretetype(S)) ? "" : "a subtype of ", S, ", in ", loc)))
         end
-        if narrowed == 0 && !pinned
+        if isempty(found) && !pinned
             ks = standins_in(tt)
             push!(faults, (isempty(ks) ? 0 : minimum(ks), string("dispatch: ", _callform(m.sig), " may take ", _callform(tt),
-                " where nothing is known of the variables, and narrows no variable (a test of two variables' equality); in ", loc)))
+                " where nothing is known of the variables, and narrows no variable alone; in ", loc)))
         end
     end
     return tests, faults
+end
+
+# The type a method's signature asks of the variable `v` of a generalized call `Gc`: `(type, exact)`, where `exact` says
+# the variable is bound to it in an invariant position; `nothing` where the method does not meet the call or asks nothing
+# of the variable. A binding that is a variable is read at its bound (through a chain of variables); the method's own
+# variables left free in it are wrapped.
+function _dispatch_binding(@nospecialize(msig), @nospecialize(Gc), v::TypeVar)
+    env = try ccall(:jl_type_intersection_with_env, Any, (Any, Any), msig, Gc)::Core.SimpleVector catch; return nothing end
+    env[1] === Union{} && return nothing
+    gv = TypeVar[]
+    g = Gc
+    while g isa UnionAll
+        push!(gv, g.var); g = g.body
+    end
+    i = findfirst(x -> x === v, gv)
+    (i === nothing || i > length(env[2])) && return nothing
+    b = env[2][i]
+    b === v && return nothing
+    S = b
+    n = 0
+    while S isa TypeVar && n < 8
+        S = S.ub; n += 1
+    end
+    S isa Type || return nothing
+    S = _close_free(S)
+    S == v.ub && return nothing
+    exact = !(b isa TypeVar) && _invariant_in(g, v)
+    return (S, exact)
+end
+# a type with each free variable it holds wrapped (`Vector{T}` with `T` free is `Vector{T} where T`)
+function _close_free(@nospecialize(S))
+    Base.has_free_typevars(S) || return S
+    fv = TypeVar[]
+    _free_vars_of!(fv, S, TypeVar[], 0)
+    for v in fv
+        S = UnionAll(v, S)
+    end
+    return S
+end
+function _free_vars_of!(acc::Vector{TypeVar}, @nospecialize(T), bound::Vector{TypeVar}, depth::Int)
+    depth > 12 && return acc
+    if T isa TypeVar
+        any(x -> x === T, bound) || any(x -> x === T, acc) || push!(acc, T)
+    elseif T isa UnionAll
+        _free_vars_of!(acc, T.var.ub, bound, depth + 1)
+        _free_vars_of!(acc, T.body, TypeVar[bound..., T.var], depth + 1)
+    elseif T isa Union
+        _free_vars_of!(acc, T.a, bound, depth + 1); _free_vars_of!(acc, T.b, bound, depth + 1)
+    elseif T isa DataType
+        for p in T.parameters
+            _free_vars_of!(acc, p, bound, depth + 1)
+        end
+    elseif T isa Core.TypeofVararg
+        isdefined(T, :T) && _free_vars_of!(acc, T.T, bound, depth + 1)
+    end
+    return acc
+end
+# a call's types with only the stand-in `k` replaced by a variable under its bound
+function _generalize_one(@nospecialize(X), k::Int)
+    vs = TypeVar[]
+    body = _gen_one(X, k, vs, 0)
+    body === nothing && return nothing
+    isempty(vs) && return nothing
+    return UnionAll(vs[1], body)
+end
+function _gen_one(@nospecialize(T), k::Int, vs::Vector{TypeVar}, depth::Int)
+    depth > 8 && return T
+    if T isa DataType
+        if standin_id(T) == k
+            isempty(vs) || return vs[1]
+            u = get(_UNDER_OF, T, nothing)
+            v = TypeVar(Symbol("V", k), u === nothing ? Any : u[1]); push!(vs, v)
+            return v
+        end
+        isempty(T.parameters) && return T
+        ps = Any[p isa Type ? _gen_one(p, k, vs, depth + 1) : p for p in T.parameters]
+        any(x -> x === nothing, ps) && return nothing
+        return try T.name.wrapper{ps...} catch; nothing end
+    elseif T isa Union
+        a = _gen_one(T.a, k, vs, depth + 1); b = _gen_one(T.b, k, vs, depth + 1)
+        (a === nothing || b === nothing) && return nothing
+        return Union{a, b}
+    end
+    return T
 end
 
 # a builtin's call as written, for a message
