@@ -1004,6 +1004,7 @@ end
 # whose methods are held to it (Base's, by Base's gate; a module's whose package check passed), so that the check takes
 # the declaration and reads no further. `_MODULAR[] = false` is a measurement's control: the check reads on, as before.
 const _MODULAR = Ref(true)
+const _MODULAR_CC = Ref(true)        # (a diagnosis: the compiler's stop alone off, the walk's kept)
 function _declaration_settles(@nospecialize(tt), root::Module)
     _MODULAR[] || return false
     u = Base.unwrap_unionall(tt)

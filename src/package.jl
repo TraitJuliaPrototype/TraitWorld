@@ -446,7 +446,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     st = _BoundaryState(rootmod, strict_base, BoundaryUse[], Set{Any}())
     base = _build_base()
     # (its frames' typed code as written is kept for the walk: one inference answers both, GT-39 (a))
-    keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[], root = rootmod)
+    keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[] && _MODULAR_CC[], root = rootmod)
     mis = Any[]
     entry_of = IdDict{Any,Int}()
     for (j, sig) in enumerate(sigs)
