@@ -504,7 +504,7 @@ function _definition_checks(m::Method, after::Bool)
         _strict_on_definition(m, true)   # strict mode's check after the definition (traits §12.3)
         STRICT[] || _report_endings!(es) # the pirate's report, by default (traits §12.2)
         _implicit_declaration!(m)        # a public method written with its result, in a fully typed module (traits §6.5)
-        _module_mode(m.module) == 0 || _runtime_site(_package_check_edit, m)   # a method of a checked fully typed module, defined after its end (traits §14.3)
+        _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
         _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
         _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
         return _check_bounded(m)
@@ -628,11 +628,19 @@ function _infer_new_method(m::Method, @nospecialize(s), world::UInt; reach = not
         return Any
     end
 end
-# the functions a frame's edges reach, through the edges of the code they hold (at most 2000 instances), noted for `m`
+# the functions a frame's edges reach, through the edges of the code they hold, noted for `m`: only those a later method
+# can change its verdict through (`_reach_key`: the package's own functions; the review of FT-S1, §4). A reach cut at its
+# bound (2000 instances) notes `m` under `:any`: every later method judges it again (default deny)
 function _note_edges!(reach::IdDict{Any,Vector{Method}}, m::Method, edges)
+    root = _package_root(m.module)
     work = Any[e for e in edges]
     seen = IdSet{Any}()
-    while !isempty(work) && length(seen) < 2000
+    note(key) = (v = get!(() -> Method[], reach, key); any(x -> x === m, v) || push!(v, m))
+    while !isempty(work)
+        if length(seen) >= 2000
+            note(:any)
+            break
+        end
         e = pop!(work)
         e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
         e isa Core.MethodInstance || continue
@@ -642,8 +650,8 @@ function _note_edges!(reach::IdDict{Any,Vector{Method}}, m::Method, edges)
         if d isa Method
             u = Base.unwrap_unionall(d.sig)
             if u isa DataType && !isempty(u.parameters)
-                v = get!(() -> Method[], reach, u.parameters[1])
-                any(x -> x === m, v) || push!(v, m)
+                key = _reach_key(u.parameters[1], root)
+                key === nothing || note(key)
             end
         end
         if isdefined(e, :cache)

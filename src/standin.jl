@@ -681,17 +681,62 @@ end
 mutable struct _WalkReadings
     unopt::Union{Nothing,IdDict{Core.MethodInstance,Core.CodeInfo}}
     ginterp::Any
+    native::Any
     hits::Int
     misses::Int
+    # one package check's memos (GT-39; the review of FT-S1, §4): each walked instance's result by `(T, method)`, so a
+    # narrowed branch walks only the frames that hold its narrowed stand-in; the readings where nothing is known by
+    # `(T, method)`; `_may_return_at_bound` by the call
+    root::Union{Nothing,Module}
+    walked::Dict{Any,Any}
+    gmemo::Dict{Any,Any}
+    rmemo::Dict{Any,Bool}
 end
-_WalkReadings(world::UInt) = _WalkReadings(nothing, _walk_interp(world), 0, 0)
+_WalkReadings(world::UInt) = _WalkReadings(nothing, _walk_interp(world), CC.NativeInterpreter(world), 0, 0, nothing,
+                                           Dict{Any,Any}(), Dict{Any,Any}(), Dict{Any,Bool}())
 function _read_at(rd::_WalkReadings, @nospecialize(T), mi, world::UInt)
     if rd.unopt !== nothing && mi isa Core.MethodInstance
         src = get(rd.unopt, mi, nothing)
         src === nothing || (rd.hits += 1; return src::Core.CodeInfo)
     end
     rd.misses += 1
-    return _unopt(T, world; interp = rd.ginterp)
+    return _unopt_mi(mi, world, rd.ginterp)
+end
+# a method instance's typed code as written, read apart (no dispatch: an invoked method too)
+function _unopt_mi(mi, world::UInt, interp)
+    mi isa Core.MethodInstance || return nothing
+    frame = try Base.invoke_in_typeinf_world(CC.typeinf_frame, interp, mi, false) catch; nothing end
+    frame === nothing && return nothing
+    src = frame.src
+    return src isa Core.CodeInfo ? src : nothing
+end
+# The reading of the method walked where nothing is known of the variables: the method `m` itself at the generalized
+# signature met with its own (the review of FT-S1, S3: a callee with a second method matches two methods there)
+function _general_reading(rd::_WalkReadings, @nospecialize(T), m::Method, world::UInt)
+    key = (T, m)
+    haskey(rd.gmemo, key) && return rd.gmemo[key]
+    src = nothing
+    G = _generalize(T)
+    if G !== nothing
+        Gm = try typeintersect(G, m.sig) catch; Union{} end
+        if Gm !== Union{}
+            ms = try Base._methods_by_ftype(Gm, nothing, -1, world, true, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)), Ptr{Int32}(C_NULL)) catch; nothing end
+            if ms isa Vector
+                k = findfirst(x -> (x::Core.MethodMatch).method === m, ms)
+                if k !== nothing
+                    mi = try CC.specialize_method(ms[k]::Core.MethodMatch) catch; nothing end
+                    src = _unopt_mi(mi, world, rd.ginterp)
+                end
+            end
+        end
+    end
+    rd.gmemo[key] = src
+    return src
+end
+function _may_return_memo(rd::_WalkReadings, @nospecialize(tt), world::UInt)
+    get!(rd.rmemo, tt) do
+        _may_return_at_bound(tt, world; interp = rd.ginterp)
+    end
 end
 
 # the mode of the module a method is in (compiler §2.7): a fully typed dependency's code is covered by its own check
@@ -708,140 +753,318 @@ an open value are faults. In code followed into Base or a plain package the test
 function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200, readings::Union{Nothing,_WalkReadings} = nothing)
     world = Base.get_world_counter()
     rd = readings === nothing ? _WalkReadings(world) : readings
+    rd.root === root || (rd.root = root; empty!(rd.walked))
     res = _WalkResult(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(), String[],
                       Tuple{Int,Any,String}[])
-    queue = Any[sig]
+    queue = Any[(sig, nothing)]
     seen = Set{Any}()
     first_m = true
-    while !isempty(queue) && length(seen) < bound
-        T = popfirst!(queue)
-        T in seen && continue
-        push!(seen, T)
-        ms = Base._methods_by_ftype(T, 1, world)
-        (ms isa Vector && length(ms) == 1) || continue
-        m = (ms[1]::Core.MethodMatch).method
-        own = _within_module(m.module, root) && m.module !== StandIns
-        loc = string(m.name, " (", basename(string(m.file)), ":", m.line, ")")
-        if isdefined(m, :generator) && mentions_standin(T)
-            what = string("a generated function at an open value: ", m.module, ".", m.name, " at ", _tstr(T))
-            own ? push!(res.faults, (minimum(standins_in(T)), :generated, what)) : push!(res.rests, what)
-            continue
+    while !isempty(queue)
+        if length(seen) >= bound
+            # a walk cut at its bound makes no claim for what it did not walk: a fault (the review of FT-S1, S2)
+            ks = standins_in(sig)
+            push!(res.faults, (isempty(ks) ? 0 : minimum(ks), :bound, string("the walk stopped at its bound (", bound,
+                " instances): the check cannot read what lies past it; bound the variable by a trait")))
+            break
         end
-        mi = try CC.specialize_method(ms[1]::Core.MethodMatch) catch; continue end
-        src = _read_at(rd, T, mi, world)
-        src === nothing && continue
-        spt = CC.sptypes_from_meth_instance(mi)
-        gsrc = nothing
-        if own
-            G = _generalize(T)
-            gsrc = G === nothing ? nothing : _unopt(G, world; interp = rd.ginterp)
-            (gsrc !== nothing && length(gsrc.code) != length(src.code)) && (gsrc = nothing)
+        item = popfirst!(queue)
+        item in seen && continue
+        push!(seen, item)
+        iw = get(rd.walked, item, nothing)
+        if iw === nothing
+            iw = _walk_instance(item[1], item[2], root, rd, world)
+            rd.walked[item] = iw
         end
-        reach = _reachable(src, spt)
-        for (i, st) in enumerate(src.code)
-            reach[i] || continue
-            if st isa Core.GotoIfNot && own
-                _branch_test!(res, src, spt, gsrc, i, st.cond, loc, world)
-                continue
-            end
-            Meta.isexpr(st, :(=)) && (st = st.args[2])
-            Meta.isexpr(st, :call) || continue
-            fT = try CC.argextype(st.args[1], src, spt) catch; continue end
-            f = fT isa Core.Const ? fT.val : (fT isa DataType && isdefined(fT, :instance)) ? fT.instance : nothing
-            f === nothing && continue
-            ats = Any[try CC.argextype(a, src, spt) catch; Any end for a in st.args[2:end]]
-            ks = Set{Int}()
-            for a in ats; standins_in(a, ks); end
-            isempty(ks) && !own && continue
-            rt = src.ssavaluetypes isa Vector ? src.ssavaluetypes[i] : Any
-            if f === typeassert && length(ats) == 2 && ats[2] isa Core.Const && ats[2].val isa Type && rt === Union{}
-                k = standin_id(CC.widenconst(ats[1]))
-                if k != 0
-                    what = string("x::", ats[2].val, " in ", loc)
-                    own ? push!(res.tests, (k, ats[2].val, what)) : push!(res.rests, "the assertion " * what)
-                    own && first_m && push!(res.notes, string("the assertion ", what, " leaves the rest of the method to `",
-                        ats[2].val, "`: its signature is wider than its body"))
-                end
-                continue
-            end
-            isempty(ks) && continue
-            if f in _BY_METHODS
-                what = string("a test by methods, ", f, ", at ", _tstr(CC.widenconst(ats[end])), " in ", loc)
-                own ? push!(res.faults, (minimum(ks), :bymethods, what)) : push!(res.rests, what)
-                continue
-            end
-            if !own
-                if f in _LAYOUT_PREDICATES
-                    push!(res.rests, string("a test of layout, ", f, " at ", _tstr(CC.widenconst(ats[1])), " in ", m.module, ".", loc))
-                    union!(res.layout, ks)
-                    continue
-                end
-                if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && (bt = _builtin_test(f, ats)) !== nothing &&
-                   bt[2] !== :independent
-                    what = string("a type test, ", bt[3], ", in ", m.module, ".", loc)
-                    push!(res.rests, what)
-                    # at an abstract type: another package's type declared under it turns the test
-                    bt[1] != 0 && bt[2] isa Type && !Base.isdispatchelem(bt[2]) && bt[2] !== Any && push!(res.tested, (bt[1], bt[2], what))
-                    continue
-                end
-            end
-            # in the module's own code, a builtin that only raises at the open value and may return at its bound (the
-            # stand-in has no field: `getfield(x, 1)`): what follows it is dead at the stand-in only (traits §14.1)
-            if own && f isa Core.Builtin && rt === Union{} && _builtin_may_return_at_bound(f, ats, world)
-                push!(res.faults, (minimum(ks), :throws, string(_builtin_form(f, ats), " only raises at the open value and may return at its bound, in ", loc)))
-                continue
-            end
-            f isa Core.Builtin && continue
-            wts = Any[CC.widenconst(a) for a in ats]
-            tt = try Tuple{typeof(f), wts...} catch; continue end
-            Base.isdispatchtuple(tt) || continue
-            got = try Base._methods_by_ftype(tt, 1, world) catch; nothing end
-            # in the module's own code, a call at an open value that a method takes and that only raises: the generic
-            # code it reaches raises for every type the variable may take (Base's `+(::T, ::T) where {T <: Number}`
-            # raises `no_op_err` on purpose). It needs a method the stand-in has not: a "no method" in disguise. A raise
-            # on purpose raises at the variable's bound too (rule 7): `error("…", x)`, Base's `sametype_error`
-            if own && rt === Union{} && got isa Vector && !isempty(got) && _may_return_at_bound(tt, world; interp = rd.ginterp) &&
-               !(length(got) == 1 && _within_module((got[1]::Core.MethodMatch).method.module, root))
-                push!(res.faults, (minimum(ks), :throws, string(_callform(tt), " only raises at the open value and may return at its bound, in ", loc)))
-                continue
-            end
-            (got isa Vector && length(got) == 1) || continue
-            # uniform dispatch (traits §14.1): a call that takes an open value at a function the check follows (the
-            # package's own, neither an operation nor declared) is uniform where the methods that may take it at the
-            # variables' bounds are the one that takes it at the stand-ins; each further method is a type test by
-            # dispatch, narrowed as an `isa` is, or a fault where it narrows no variable
-            if _dispatch_follows(f, root)
-                dt, df = _dispatch_tests(tt, got[1]::Core.MethodMatch, world, loc)
-                append!(res.tests, dt)
-                for (k, what) in df
-                    push!(res.faults, (k, :dispatch, what))
-                end
-            end
-            callee = (got[1]::Core.MethodMatch).method
-            # a fully typed dependency's code is covered by its own check
-            !_within_module(callee.module, root) && _in_fully_typed_mode(callee) && continue
-            push!(queue, tt)
-        end
+        iw = iw::_InstanceWalk
+        append!(res.tests, iw.tests); append!(res.faults, iw.faults); append!(res.rests, iw.rests)
+        union!(res.layout, iw.layout); append!(res.tested, iw.tested); append!(res.notes, iw.notes)
+        first_m && append!(res.notes, iw.asserts)
         first_m = false
+        append!(queue, iw.pushes)
     end
-    length(seen) >= bound && push!(res.notes, "the walk stopped at its bound ($bound instances)")
     return res
 end
 
-# --- uniform dispatch and builtins at open values (traits §14.1) -------------------------------------------------------
-
-# a function whose call at an open value the check settles by following it: the package's own (an owner-only function, a
-# constructor by its type, an undeclared function of the package), neither an operation nor a declared function, which
-# are typed by their declarations (rule 10 holds their methods), nor the library's machinery
-function _dispatch_follows(@nospecialize(f), root::Module)
-    F = typeof(f)
-    o = f isa Type ? _owner_module(f) : f isa Function ? parentmodule(F) : nothing
-    o isa Module || return false
-    _within_module(o, root) || return false
-    (_is_operation_fn(F) || !isempty(_entries(f))) && return false
-    _trait_machinery(f) && return false
-    return true
+# what the walk found at one instance (memoized per package check by `(T, method)`)
+struct _InstanceWalk
+    tests::Vector{Tuple{Int,Any,String}}
+    faults::Vector{Tuple{Int,Symbol,String}}
+    rests::Vector{String}
+    layout::Set{Int}
+    tested::Vector{Tuple{Int,Any,String}}
+    notes::Vector{String}
+    asserts::Vector{String}      # notes read only at the walk's first instance
+    pushes::Vector{Any}          # the instances it follows, `(T, method or nothing)`
 end
+_InstanceWalk() = _InstanceWalk(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(),
+                                Tuple{Int,Any,String}[], String[], String[], Any[])
+
+# the builtins that call a function: what they call is the walk's to follow
+const _CALLING_BUILTINS = Set{Any}([Core.invoke, Core._apply_iterate, Core._call_latest, Core._call_in_world,
+    Core._call_in_world_total, Core.invoke_in_world, Core.invokelatest, Core.finalizer, Core.modifyfield!,
+    Core.modifyglobal!, Core.memoryrefmodify!])
+
+"""
+One instance of the walk (traits §14.1): the method that takes `T` (or `mfix`, an invoked method), read from the check's
+own inference. The walk is default-deny at an open value (the review of FT-S1): in the module's own code, a call, a
+branch or a value it cannot follow or compare is a fault. It follows a call by its callee's type (a function, a closure,
+a callable struct, a keyword call's sorter, a constructor), `invoke` at its signature, a splat whose tuple's types are
+known, and a call at a union per member.
+"""
+function _walk_instance(@nospecialize(T), mfix, root::Module, rd::_WalkReadings, world::UInt)
+    iw = _InstanceWalk()
+    if mfix === nothing
+        ms = try Base._methods_by_ftype(T, 1, world) catch; nothing end
+        (ms isa Vector && length(ms) == 1) || return iw     # no method, or ambiguous: the closed check reports it
+        m = (ms[1]::Core.MethodMatch).method
+        mi = try CC.specialize_method(ms[1]::Core.MethodMatch) catch; nothing end
+    else
+        m = mfix::Method
+        env = try ccall(:jl_type_intersection_with_env, Any, (Any, Any), T, m.sig)::Core.SimpleVector catch; nothing end
+        mi = env === nothing ? nothing : try CC.specialize_method(m, T, env[2]) catch; nothing end
+    end
+    own = _within_module(m.module, root) && m.module !== StandIns
+    loc = string(m.name, " (", basename(string(m.file)), ":", m.line, ")")
+    k0 = (ks = standins_in(T); isempty(ks) ? 0 : minimum(ks))
+    if isdefined(m, :generator) && mentions_standin(T)
+        what = string("a generated function at an open value: ", m.module, ".", m.name, " at ", _tstr(T))
+        own ? push!(iw.faults, (k0, :generated, what)) : push!(iw.rests, what)
+        return iw
+    end
+    src = mi === nothing ? nothing : _read_at(rd, T, mi, world)
+    if src === nothing
+        own && mentions_standin(T) && push!(iw.faults, (k0, :unread, string("the check cannot read ", loc, " at ", _tstr(T))))
+        return iw
+    end
+    spt = CC.sptypes_from_meth_instance(mi)
+    gsrc = nothing
+    if own
+        gsrc = _general_reading(rd, T, m, world)
+        (gsrc !== nothing && length(gsrc.code) != length(src.code)) && (gsrc = nothing)
+    end
+    reach = _reachable(src, spt)
+    res = _WalkResult(iw.tests, iw.faults, iw.rests, iw.layout, iw.notes, iw.tested)
+    own && _folded_values!(res, src, spt, gsrc, reach, loc)
+    for (i, st) in enumerate(src.code)
+        reach[i] || continue
+        if st isa Core.GotoIfNot && own
+            _branch_test!(res, src, spt, gsrc, i, st.cond, loc, world)
+            continue
+        end
+        Meta.isexpr(st, :(=)) && (st = st.args[2])
+        if Meta.isexpr(st, :foreigncall) && own
+            ks = Set{Int}()
+            for a in st.args[6:end]
+                (a isa Core.SSAValue || a isa Core.Argument || a isa Core.SlotNumber) || continue
+                standins_in(try CC.widenconst(CC.argextype(a, src, spt)) catch; Any end, ks)
+            end
+            isempty(ks) || push!(iw.faults, (minimum(ks), :unfollowed, string("a foreign call at an open value, in ", loc)))
+            continue
+        end
+        Meta.isexpr(st, :call) || continue
+        fT = try CC.argextype(st.args[1], src, spt) catch; nothing end
+        ats = Any[try CC.argextype(a, src, spt) catch; Any end for a in st.args[2:end]]
+        ks = Set{Int}()
+        for a in ats; standins_in(a, ks); end
+        fT === nothing || standins_in(CC.widenconst(fT), ks)
+        isempty(ks) && !own && continue
+        if fT === nothing
+            own && !isempty(ks) && push!(iw.faults, (minimum(ks), :unfollowed, string("a call whose callee the check cannot type, at an open value, in ", loc)))
+            continue
+        end
+        f = fT isa Core.Const ? fT.val : (fT isa DataType && isdefined(fT, :instance)) ? fT.instance : nothing
+        rt = src.ssavaluetypes isa Vector ? src.ssavaluetypes[i] : Any
+        if f === typeassert && length(ats) == 2 && ats[2] isa Core.Const && ats[2].val isa Type && rt === Union{}
+            k = standin_id(CC.widenconst(ats[1]))
+            if k != 0
+                what = string("x::", ats[2].val, " in ", loc)
+                own ? push!(iw.tests, (k, ats[2].val, what)) : push!(iw.rests, "the assertion " * what)
+                own && push!(iw.asserts, string("the assertion ", what, " leaves the rest of the method to `",
+                    ats[2].val, "`: its signature is wider than its body"))
+            end
+            continue
+        end
+        isempty(ks) && continue
+        if f !== nothing && f in _BY_METHODS
+            what = string("a test by methods, ", f, ", at ", _tstr(CC.widenconst(ats[end])), " in ", loc)
+            own ? push!(iw.faults, (minimum(ks), :bymethods, what)) : push!(iw.rests, what)
+            continue
+        end
+        if !own && f !== nothing
+            if f in _LAYOUT_PREDICATES
+                push!(iw.rests, string("a test of layout, ", f, " at ", _tstr(CC.widenconst(ats[1])), " in ", m.module, ".", loc))
+                union!(iw.layout, ks)
+                continue
+            end
+            if f isa Core.Builtin && rt isa Core.Const && rt.val isa Bool && (bt = _builtin_test(f, ats)) !== nothing &&
+               bt[2] !== :independent
+                what = string("a type test, ", bt[3], ", in ", m.module, ".", loc)
+                push!(iw.rests, what)
+                bt[1] != 0 && bt[2] isa Type && !Base.isdispatchelem(bt[2]) && bt[2] !== Any && push!(iw.tested, (bt[1], bt[2], what))
+                continue
+            end
+        end
+        if f isa Core.Builtin
+            # in the module's own code, a builtin that only raises at the open value and may return at its bound (the
+            # stand-in has no field: `getfield(x, 1)`): what follows it is dead at the stand-in only (traits §14.1)
+            if own && rt === Union{} && _builtin_may_return_at_bound(f, ats, world; interp = rd.native)
+                push!(iw.faults, (minimum(ks), :throws, string(_builtin_form(f, ats), " only raises at the open value and may return at its bound, in ", loc)))
+                continue
+            end
+            f in _CALLING_BUILTINS || continue
+            if f === Core.invoke && length(ats) >= 2 && ats[2] isa Core.Const && ats[2].val isa Type
+                # `invoke(g, sig, args…)`: the method `sig` selects, walked at the arguments' types
+                gT = CC.widenconst(ats[1])
+                sigt = ats[2].val
+                tsig = try Tuple{gT, (Base.unwrap_unionall(sigt)::DataType).parameters...} catch; nothing end
+                im = tsig === nothing ? nothing : try Base._methods_by_ftype(tsig, 1, world) catch; nothing end
+                T2 = try Tuple{gT, Any[CC.widenconst(a) for a in ats[3:end]]...} catch; nothing end
+                if im isa Vector && length(im) == 1 && T2 !== nothing
+                    cm = (im[1]::Core.MethodMatch).method
+                    !_within_module(cm.module, root) && _in_fully_typed_mode(cm) && continue
+                    push!(iw.pushes, (T2, cm))
+                    continue
+                end
+            elseif f === Core._apply_iterate && length(ats) >= 2
+                # a splat whose tuples' types are known: the call of the splatted function at their elements
+                els = Any[]
+                known = true
+                for a in ats[3:end]
+                    t = CC.widenconst(a)
+                    if t isa DataType && t <: Tuple && !Base.isvatuple(t)
+                        append!(els, t.parameters)
+                    else
+                        known = false; break
+                    end
+                end
+                if known
+                    _walk_call!(iw, ats[2], els, ks, rt, own, loc, root, rd, world)
+                    continue
+                end
+            end
+            if own
+                push!(iw.faults, (minimum(ks), :unfollowed, string("`", f, "` at an open value calls what the check cannot follow, in ", loc,
+                                                                   ": call the function directly")))
+            else
+                push!(iw.rests, string("`", f, "` at an open value, in ", m.module, ".", loc))
+            end
+            continue
+        end
+        _walk_call!(iw, fT, Any[CC.widenconst(a) for a in ats], ks, rt, own, loc, root, rd, world)
+    end
+    return iw
+end
+
+# whether a callee is typed by its declarations (an operation, a declared function): rule 10 holds its methods
+function _typed_by_declaration(@nospecialize(FT))
+    FT isa DataType || return false
+    _is_operation_fn(FT) && return true
+    isdefined(FT, :instance) || return false
+    f = FT.instance
+    return !isempty(_entries(f)) || _trait_machinery(f)
+end
+
+# A call at an open value, by its callee's type: split at a union's members; each a dispatch tuple followed with the
+# dispatch test, or, at an abstract argument, followed where one method covers it; else a fault in the module's own code
+function _walk_call!(iw::_InstanceWalk, @nospecialize(fT), wts::Vector{Any}, ks::Set{Int}, @nospecialize(rt), own::Bool, loc,
+                     root::Module, rd::_WalkReadings, world::UInt)
+    FT = fT isa Core.Const ? Core.Typeof(fT.val) : CC.widenconst(fT)
+    k = minimum(ks)
+    unfollowed(why) = (own && push!(iw.faults, (k, :unfollowed, string("a call at an open value the check cannot follow (", why, "), in ", loc))); nothing)
+    any(w -> w isa Core.TypeofVararg, wts) && return unfollowed("a vararg")
+    combos = Any[FT, wts...]
+    cs = _combinations(combos)
+    cs === nothing && return unfollowed("more than 64 combinations of its arguments' unions")
+    for c in cs
+        tt = try Tuple{c...} catch; nothing end
+        tt === nothing && (unfollowed("its types form no call"); continue)
+        _walk_one_call!(iw, tt, rt, own, loc, root, rd, world, k)
+    end
+    return nothing
+end
+function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt), own::Bool, loc, root::Module,
+                         rd::_WalkReadings, world::UInt, k::Int)
+    disp = Base.isdispatchtuple(tt)
+    got = try Base._methods_by_ftype(tt, disp ? 1 : -1, world) catch; nothing end
+    got isa Vector || (own && push!(iw.faults, (k, :unfollowed, string("the methods at ", _callform(tt), " cannot be listed, in ", loc))); return)
+    # in the module's own code, a call at an open value that a method takes and that only raises: the generic code it
+    # reaches raises for every type the variable may take. It needs a method the stand-in has not: a "no method" in
+    # disguise. A raise on purpose raises at the variable's bound too (rule 7)
+    if own && disp && rt === Union{} && !isempty(got) && _may_return_memo(rd, tt, world) &&
+       !(length(got) == 1 && _within_module((got[1]::Core.MethodMatch).method.module, root))
+        push!(iw.faults, (k, :throws, string(_callform(tt), " only raises at the open value and may return at its bound, in ", loc)))
+        return
+    end
+    isempty(got) && return                     # no method: the closed check reports it
+    if length(got) != 1 || (!disp && !(got[1]::Core.MethodMatch).fully_covers)
+        own && push!(iw.faults, (k, :unfollowed, string(_callform(tt), " may take several methods the check cannot tell apart, in ", loc)))
+        return
+    end
+    match = got[1]::Core.MethodMatch
+    FT = (tt::DataType).parameters[1]
+    # uniform dispatch (traits §14.1): where a further method at the variables' bounds is the package's own, the call is a
+    # type test by dispatch (the review of FT-S1: keyed on the methods' owner, so a closure, a callable struct and a
+    # keyword call's sorter are asked too)
+    if !_typed_by_declaration(FT)
+        dt, df = _dispatch_tests(tt, match, world, loc, root)
+        append!(iw.tests, dt)
+        for (kk, what) in df
+            push!(iw.faults, (kk, :dispatch, what))
+        end
+    end
+    callee = match.method
+    !_within_module(callee.module, root) && _in_fully_typed_mode(callee) && return
+    push!(iw.pushes, disp ? (tt, nothing) : (tt, callee))
+    return
+end
+
+# A value computed from an open type that folds at the stand-in and not where nothing is known of the variable, passed
+# to a call (the review of FT-S1, S4: `_f(Val(isbitstype(T)), x)`): a type test where one is read in it, else a fault
+function _folded_values!(res::_WalkResult, src, spt, gsrc, reach, loc)
+    sv = src.ssavaluetypes
+    sv isa Vector || return
+    gsv = gsrc === nothing ? nothing : gsrc.ssavaluetypes
+    used = falses(length(src.code))
+    for (i, st) in enumerate(src.code)
+        reach[i] || continue
+        Meta.isexpr(st, :(=)) && (st = st.args[2])
+        Meta.isexpr(st, :call) || continue
+        for a in st.args[2:end]
+            a isa Core.SSAValue && a.id <= length(used) && (used[a.id] = true)
+        end
+    end
+    for i in 1:length(src.code)
+        (reach[i] && used[i]) || continue
+        t = sv[i]
+        t isa Core.Const || continue
+        v = t.val
+        (v isa Type && mentions_standin(v)) && continue
+        mentions_standin(typeof(v)) && continue
+        v isa Function && continue
+        ks = _slice_standins(src, spt, Core.SSAValue(i), 0)
+        isempty(ks) && continue
+        if gsv isa Vector && i <= length(gsv)
+            gt = gsv[i]
+            (gt isa Core.Const && isequal(gt.val, v)) && continue
+        elseif gsrc === nothing
+            push!(res.faults, (minimum(ks), :folded, string("a value computed from an open type (statement ", i, " in ", loc,
+                ") folds at the stand-in, and the check has no reading where nothing is known of the variable")))
+            continue
+        end
+        tst = _test_of(src, spt, Core.SSAValue(i), 0)
+        if tst !== nothing && tst[2] isa Type
+            push!(res.tests, (tst[1], tst[2], string(tst[3], ", a value passed on at ", loc)))
+        elseif tst !== nothing && tst[2] === :independent
+            continue
+        else
+            push!(res.faults, (minimum(ks), :folded, string("a value computed from an open type (statement ", i, " in ", loc,
+                ") folds at the stand-in and reaches a call: test the type (`isa`), or bound the variable by a trait")))
+        end
+    end
+    return
+end
+
+# --- uniform dispatch and builtins at open values (traits §14.1) -------------------------------------------------------
 
 # the stand-in a variable of a generalized signature stands for (`_gen` names it `V<k>`), or 0
 function _var_standin(v::TypeVar)
@@ -875,12 +1098,19 @@ end
 # exactly (`Vector{Any}`) takes the call only at an instance at a type that is no declared type (rule 6), the program's
 # (the composing argument's third lemma), and narrows nothing. A method that narrows no variable otherwise (two
 # variables equal, `f(x::T, y::T)`) is a fault: the check cannot narrow at it. Returns (tests, faults).
-function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, loc)
+# An exact narrowing: the variable is the type itself (an invariant binding, `Vector{Union{Int, Missing}}`), not a
+# stand-in under it
+struct _Exact
+    T::Any
+end
+
+function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, loc, root::Module)
     tests = Tuple{Int,Any,String}[]
     faults = Tuple{Int,String}[]
     G = _generalize(tt)
     G === nothing && return tests, faults
-    ms = try Base._methods_by_ftype(G, -1, world) catch; nothing end
+    # (with the methods ambiguous at an instance: the review of FT-S1, S5)
+    ms = try Base._methods_by_ftype(G, nothing, -1, world, true, Ref{UInt}(typemin(UInt)), Ref{UInt}(typemax(UInt)), Ptr{Int32}(C_NULL)) catch; nothing end
     ms isa Vector || return tests, faults
     m0m = m0.method
     vars = TypeVar[]
@@ -893,48 +1123,43 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
         mm = mm::Core.MethodMatch
         m = mm.method
         m === m0m && continue
+        # the package's own methods (the review of FT-S1: keyed on the methods' owner); a method elsewhere is rule 14's
+        # residual (Base's undeclared functions) or another package's, which the boundary pass judges
+        (_within_module(m.module, root) && m.module !== StandIns) || continue
         # less specific than a method that takes the call at every type the variables may take: never selected
         covers && ccall(:jl_type_morespecific, Cint, (Any, Any), m0m.sig, m.sig) != 0 && continue
-        # each variable alone (its stand-in generalized, the others kept): the type the method asks of it there
         found = Tuple{Int,Any,Bool}[]     # (variable, type, exact)
-        pinned = false
-        for v in vars
-            k = _var_standin(v)
-            k == 0 && continue
-            Gk = _generalize_one(tt, k)
-            Gk isa UnionAll || continue
-            r = _dispatch_binding(m.sig, Gk, Gk.var)
-            r === nothing && continue
-            S, exact = r
-            if exact && !(isconcretetype(S) || _istrait_type(S))
-                pinned = true
-                continue
-            end
-            push!(found, (k, S, exact))
-        end
-        # else all variables at once (a method that asks two of them at a time): each it binds
-        if isempty(found) && !pinned
-            body = g
+        bad = String[]
+        for pass in (:alone, :joint)
             for v in vars
                 k = _var_standin(v)
                 k == 0 && continue
-                r = _dispatch_binding(m.sig, G, v)
+                Gc = pass === :alone ? _generalize_one(tt, k) : G
+                Gc isa UnionAll || continue
+                r = _dispatch_binding(m.sig, Gc, pass === :alone ? Gc.var : v)
                 r === nothing && continue
                 S, exact = r
-                if exact && !(isconcretetype(S) || _istrait_type(S))
-                    pinned = true
+                if exact && !(isconcretetype(S) || _istrait_type(S) || is_declared_type(S))
+                    # an instance at a type no declaration admits (rule 6): the check cannot narrow to it
+                    push!(bad, string(S))
                     continue
                 end
                 push!(found, (k, S, exact))
             end
+            isempty(found) && isempty(bad) || break
         end
         for (k, S, exact) in found
-            push!(tests, (k, S, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where the open type is ",
+            push!(tests, (k, exact ? _Exact(S) : S, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where the open type is ",
                                        (exact || isconcretetype(S)) ? "" : "a subtype of ", S, ", in ", loc)))
         end
-        if isempty(found) && !pinned
-            ks = standins_in(tt)
-            push!(faults, (isempty(ks) ? 0 : minimum(ks), string("dispatch: ", _callform(m.sig), " may take ", _callform(tt),
+        ks = standins_in(tt)
+        k0 = isempty(ks) ? 0 : minimum(ks)
+        for S in bad
+            push!(faults, (k0, string("dispatch: ", _callform(m.sig), " takes ", _callform(tt), " where the open type is ", S,
+                " exactly, a type no declaration admits (rule 6): the check cannot narrow to it; in ", loc)))
+        end
+        if isempty(found) && isempty(bad)
+            push!(faults, (k0, string("dispatch: ", _callform(m.sig), " may take ", _callform(tt),
                 " where nothing is known of the variables, and narrows no variable alone; in ", loc)))
         end
     end
@@ -964,9 +1189,11 @@ function _dispatch_binding(@nospecialize(msig), @nospecialize(Gc), v::TypeVar)
     end
     S isa Type || return nothing
     S = _close_free(S)
-    S == v.ub && return nothing
+    # an exact binding is the type itself, its bound too (`Vector{Any}` binds `Any`): the review of FT-S1, S6
     exact = !(b isa TypeVar) && _invariant_in(g, v)
-    return (S, exact)
+    exact && return (S, true)
+    S == v.ub && return nothing
+    return (S, false)
 end
 # a type with each free variable it holds wrapped (`Vector{T}` with `T` free is `Vector{T} where T`)
 function _close_free(@nospecialize(S))
@@ -1030,7 +1257,7 @@ _builtin_form(@nospecialize(f), ats) = string(f, "(", join((a isa Core.Const ? r
 
 # Whether a builtin's call at types that hold stand-ins may return where nothing is known of the variables: its
 # transfer function at the arguments generalized (each stand-in its bound)
-function _builtin_may_return_at_bound(@nospecialize(f), ats::Vector{Any}, world::UInt)
+function _builtin_may_return_at_bound(@nospecialize(f), ats::Vector{Any}, world::UInt; interp = CC.NativeInterpreter(world))
     gats = Any[]
     for a in ats
         T = CC.widenconst(a)
@@ -1044,7 +1271,7 @@ function _builtin_may_return_at_bound(@nospecialize(f), ats::Vector{Any}, world:
             push!(gats, G === nothing ? Any : G)
         end
     end
-    rt = try CC.builtin_tfunction(CC.NativeInterpreter(world), f, gats, nothing) catch; return true end
+    rt = try CC.builtin_tfunction(interp, f, gats, nothing) catch; return true end
     return rt !== Union{}
 end
 
@@ -1136,7 +1363,12 @@ function _branch_test!(res::_WalkResult, src, spt, gsrc, i::Int, @nospecialize(c
         # not a type test, or not on a stand-in: a fault only where the condition depends on one
         ks = _slice_standins(src, spt, cond, 0)
         isempty(ks) && return
-        gsrc === nothing && return              # not decided by comparing the readings: no claim
+        if gsrc === nothing
+            # no reading where nothing is known of the variable: the branch is a fault (the review of FT-S1, S3)
+            push!(res.faults, (minimum(ks), :test, string("the branch at ", loc, " (statement ", i,
+                ") folds at the stand-in, and the check has no reading where nothing is known of the variable: bound the variable by a trait, or test its type")))
+            return
+        end
         push!(res.faults, (minimum(ks), :test, string("the branch at ", loc, " (statement ", i,
             ") is decided by the type of an open variable, by no type test: bound the variable by a trait, or test its type")))
         return

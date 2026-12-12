@@ -400,11 +400,21 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
     for (root, rs) in byroot
         rr = Any[]
         R = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
+        res = reach === nothing ? nothing : Any[]
         _check_methods(Method[reqs[i][1] for (i, _) in rs]; root, css = CheckSignature[cs for (_, cs) in rs],
                        ats = Any[reqs[i][3] for (i, _) in rs], tags = Any[i for (i, _) in rs], results = rr, reach = R,
-                       boundary = false)
+                       boundary = false, residuals = res)
         append!(rows, rr)
-        R === nothing || _merge_reach!(reach, R)
+        if R !== nothing
+            # the residual's Base calls can change a verdict too (rule 14's residual, the review of FT-S1, §4)
+            for r in res
+                (r[2] isa Function || r[2] isa Type) || continue
+                F = r[2] isa Function ? typeof(r[2]) : r[2]
+                v = get!(() -> Method[], R, F)
+                any(x -> x === r[1], v) || push!(v, r[1])
+            end
+            _merge_reach!(reach, R)
+        end
     end
     for (i, cs) in walkreq
         m, e, s = reqs[i]
@@ -423,7 +433,9 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
             # the check signature selects another method, or none (a kept form beside the method as written): the method
             # itself inferred at its check signature, not narrowed; `Union{}` within where it raises at the bound too
             d = CC.declared_result_at(esig, ert, cs.sig)
-            rt = _infer_new_method(m, cs.sig, world; reach = reach === nothing ? nothing : (m, reach))
+            lr = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
+            rt = _infer_new_method(m, cs.sig, world; reach = lr === nothing ? nothing : (m, lr))
+            lr === nothing || _merge_reach!(reach, lr)
             k = rt === Union{} ? (_may_return_at_bound(cs.sig, world) ? :vacuous : :within) : _verdict_kind(rt, d)
             out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, cs.vars), _standins_named(d, cs.vars), e)
             continue
@@ -439,10 +451,21 @@ end
 # the free judgement (traits §6.8): inference at the meeting with its variables free, in the world it runs in
 function _judge_free(m::Method, e::Core.SimpleVector, @nospecialize(s), world::UInt, reach)
     declared = CC.declared_result_at(e[1], e[2], s)
-    rt = _infer_new_method(m, s, world; reach = reach === nothing ? nothing : (m, reach))
+    lr = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
+    rt = _infer_new_method(m, s, world; reach = lr === nothing ? nothing : (m, lr))
+    lr === nothing || _merge_reach!(reach, lr)
     return DeclaredVerdict(m, _verdict_kind(rt, declared), s, rt, declared, e)
 end
 function _merge_reach!(into::IdDict{Any,Vector{Method}}, from::IdDict{Any,Vector{Method}})
+    into === _RULE10_REACH || return _merge_reach_unlocked!(into, from)
+    lock(_RULE10_LOCK)
+    try
+        return _merge_reach_unlocked!(into, from)
+    finally
+        unlock(_RULE10_LOCK)
+    end
+end
+function _merge_reach_unlocked!(into::IdDict{Any,Vector{Method}}, from::IdDict{Any,Vector{Method}})
     for (F, ms) in from
         v = get!(() -> Method[], into, F)
         for m in ms
@@ -575,16 +598,23 @@ const _RULE10_PENDING = IdDict{Module,Vector{Method}}()
 const _RULE10_REACH = IdDict{Any,Vector{Method}}()
 # whether the module's `module … end` is still being evaluated (the runtime's `jl_module_being_defined`)
 _module_open(M::Module) = ccall(:jl_module_being_defined, Cint, (Any,), M) != 0
+# the rule 10 state's lock: definitions from two tasks are legal (the review of FT-S1, §5)
+const _RULE10_LOCK = ReentrantLock()
 function _rule10_pend!(m::Method)
-    v = get(_RULE10_PENDING, m.module, nothing)
-    if v === nothing
-        v = Method[]
-        _RULE10_PENDING[m.module] = v
+    lock(_RULE10_LOCK)
+    try
+        v = get(_RULE10_PENDING, m.module, nothing)
+        if v === nothing
+            v = Method[]
+            _RULE10_PENDING[m.module] = v
+        end
+        for x in v
+            x === m && return nothing
+        end
+        push!(v, m)
+    finally
+        unlock(_RULE10_LOCK)
     end
-    for x in v
-        x === m && return nothing
-    end
-    push!(v, m)
     return nothing
 end
 # a method still in the table (not replaced by a redefinition, nor deleted)
@@ -609,7 +639,8 @@ function _result_requests(ms::Vector{Method})
 end
 # the pending methods of a module that ends, still in the table
 function _take_pending!(M::Module)
-    ms = pop!(_RULE10_PENDING, M, Method[])
+    lock(_RULE10_LOCK)
+    ms = try pop!(_RULE10_PENDING, M, Method[]) finally unlock(_RULE10_LOCK) end
     world = Base.get_world_counter()
     return Method[m for m in ms if _method_in_table(m, world)]
 end
@@ -630,32 +661,47 @@ function _rule10_at_end(M::Module)
     return nothing
 end
 
+# the key a later method's function is noted under in the reach (`_reach_key` without the owner's filter)
+function _reach_lookup_key(@nospecialize(F))
+    F isa DataType || return nothing
+    if F.name === Type.body.name
+        X = Base.unwrap_unionall(F.parameters[1])
+        return X isa DataType ? X.name : nothing
+    end
+    return F
+end
+function _function_type_of(m::Method)
+    msig = _positional_sig(m)
+    msig === nothing && return nothing
+    u = Base.unwrap_unionall(msig)
+    (u isa DataType && !isempty(u.parameters)) || return nothing
+    return u.parameters[1]
+end
+
 # whether a definition asks rule 10 after it: a method of a declared function, or of a function a judged method's result
 # rested on
 function _rule10_after_needed(m::Method)
-    msig = _positional_sig(m)
-    msig === nothing && return false
-    u = Base.unwrap_unionall(msig)
-    (u isa DataType && !isempty(u.parameters)) || return false
-    F = u.parameters[1]
+    F = _function_type_of(m)
     F isa DataType || return false
-    return isdefined(F.name, :declared) || haskey(_RULE10_REACH, F)
+    isdefined(F.name, :declared) && return true
+    key = _reach_lookup_key(F)
+    return (key !== nothing && haskey(_RULE10_REACH, key)) || haskey(_RULE10_REACH, :any)
 end
 
 """
-Rule 10 after a definition (traits §6.8), where the method's module has ended or never ends (`Main`): its result judged
-now, in the table with the method; and every method whose result rested on the function it adds a method to, judged
-again. Under `@enforce_fully_typed` a verdict that is not within refuses the method, which goes.
+Rule 10 after a definition (traits §6.8): where the method's module has ended or never ends (`Main`), its result judged
+now, with the method in the table (under `@enforce_fully_typed` a verdict that is not within refuses it, and it goes);
+and, wherever it is defined, every method whose verdict rested on the function it adds a method to, judged again. A
+method of the same module that fails is the owner's edit: refused in enforce mode. Another module's method is never
+deleted: the newcomer is refused where it is in `@enforce_fully_typed`, else reported to its module, naming both
+methods (as the second net reports, traits §14.4).
 """
 function _rule10_after_definition(m::Method)
-    _module_open(m.module) && return nothing
-    msig = _positional_sig(m)
-    msig === nothing && return nothing
-    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+    F = _function_type_of(m)
     F isa DataType || return nothing
     world = Base.get_world_counter()
     refuse(msg) = (ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m); throw(DeclarationError(msg)))
-    if isdefined(F.name, :declared) && (_method_mode(m) != 0 || _author_sees(m))
+    if !_module_open(m.module) && isdefined(F.name, :declared) && (_method_mode(m) != 0 || _author_sees(m))
         reqs = _result_requests(Method[m])
         if !isempty(reqs)
             for v in _judge_results(reqs; world, reach = _RULE10_REACH)
@@ -665,66 +711,28 @@ function _rule10_after_definition(m::Method)
             end
         end
     end
-    again = Method[x for x in get(_RULE10_REACH, F, Method[]) if x !== m && _method_in_table(x, world)]
+    key = _reach_lookup_key(F)
+    again = Method[]
+    for k in (key, :any)
+        k === nothing && continue
+        for x in get(_RULE10_REACH, k, Method[])
+            (x === m || any(y -> y === x, again)) && continue
+            _method_in_table(x, world) && push!(again, x)
+        end
+    end
     isempty(again) && return nothing
     for v in _judge_results(_result_requests(again); world, reach = _RULE10_REACH)
         v.kind === :within && continue
-        if _method_mode(v.method) == 2
-            refuse(string(_verdict_message(v), "; since the method ", m, " at ", m.file, ":", m.line))
-        end
-        _act_on(v, v.method)
-    end
-    return nothing
-end
-
-# The implicit form (rule 5): in a module in a fully typed mode, a method of the module's own exported or `public`
-# function written with its result declares its signature, where no declared signature contains it
-function _implicit_declaration!(m::Method)
-    _method_mode(m) == 0 && return nothing
-    isdefined(m, :declared_result) || return nothing
-    rt = m.declared_result
-    (rt isa Type || rt isa TypeVar) || return nothing
-    u = Base.unwrap_unionall(m.sig)
-    (u isa DataType && !isempty(u.parameters)) || return nothing
-    F = u.parameters[1]
-    (F isa DataType && isdefined(F, :instance) && F.name.module === m.module) || return nothing
-    f = F.instance
-    nm = nameof(f)
-    Base.ispublic(m.module, nm) || return nothing
-    for e in _entries(f)
-        m.sig <: (e::Core.SimpleVector)[1] && return nothing
-    end
-    # rule 6 at the definition, a cheap rule (traits §14.2, §14.3): a declared type is built from concrete types, traits,
-    # types with a contract and variables; in `@enforce_fully_typed` the method does not exist, in warn mode the module's
-    # report names it
-    bad = _signature_not_rule6(m.sig)
-    (rt isa TypeVar || is_declared_type(rt)) || push!(bad, string("the result ", rt))
-    if !isempty(bad)
-        if _method_mode(m) == 2
-            ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
-            throw(DeclarationError(string(_callform(m.sig), "::", rt, " at ", m.file, ":", m.line, " in `@enforce_fully_typed`: ",
-                "its declared signature is not built from concrete types, traits, types with a contract and `where` ",
-                "variables (rule 6): ", join(bad, "; "))))
-        end
-        return nothing
-    end
-    _check_nesting(f, m.sig, rt, nothing)
-    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, nothing, m.module, m.file, Int(m.line)))
-    _note_declared!(f)
-    return nothing
-end
-
-# At a module's end (compiler §10.1): the implicit declarations of the methods defined before their function was
-# declared `public` or exported
-function _end_implicit_declarations(mod::Module)
-    _module_mode(mod) == 0 && return nothing
-    for name in names(mod)
-        isdefined(mod, name) || continue
-        f = try getglobal(mod, name) catch; continue end
-        (f isa Function && typeof(f).name.module === mod) || continue
-        for m in methods(f)
-            m = m::Method
-            m.module === mod && _implicit_declaration!(m)
+        x = v.method
+        if x.module === m.module
+            _method_mode(x) == 2 && refuse(string(_verdict_message(v), "; since the method ", m, " at ", m.file, ":", m.line))
+            _act_on(v, x)
+        else
+            msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", x.module,
+                         ", changes what ", x.module, "'s method runs: ", _verdict_message(v), ". ", m.module,
+                         " answers for it, not ", x.module, " (traits §6.8, §14.4)")
+            _method_mode(m) == 2 && throw(DeclarationError(msg))
+            _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
         end
     end
     return nothing

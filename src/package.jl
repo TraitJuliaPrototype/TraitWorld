@@ -405,7 +405,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                         walk::Bool = true, boundary::Bool = true, lists::Tuple = (1,),
                         results::Union{Nothing,Vector{Any}} = nothing, tags::Union{Nothing,Vector{Any}} = nothing,
                         ats::Union{Nothing,Vector{Any}} = nothing, reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing,
-                        where_::String = "")
+                        where_::String = "", readings = nothing, layout::Union{Nothing,Set{Any}} = nothing)
     world = Base.get_world_counter()
     out = Vector{Any}(undef, length(ms))
     sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
@@ -461,7 +461,11 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 d isa Method || continue
                 u = Base.unwrap_unionall(d.sig)
                 (u isa DataType && !isempty(u.parameters)) || continue
-                F = u.parameters[1]
+                # only what a later method can change a verdict through: the package's own functions (the review of
+                # FT-S1, §4); Base's undeclared functions are rule 14's residual, and a declared function's new method is
+                # judged itself
+                F = _reach_key(u.parameters[1], rootmod)
+                F === nothing && continue
                 for r in rs
                     mm = ms[idx[entry_of[mis[r]]]]
                     v = get!(() -> Method[], reach, F)
@@ -560,15 +564,19 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     # rule 7's walk, per entry: the type tests in the module's own code, and what code followed elsewhere rests on; its
     # readings at the stand-ins from the check's own inference (GT-39 (a))
     if walk
-        rd = _WalkReadings(world)
-        rd.unopt = keep.unopt
+        # one package check's readings and memos, shared by its narrowed branches (GT-39; the review of FT-S1, §4); each
+        # closed check lends its own frames to its own walk
+        rd = readings === nothing ? _WalkReadings(world) : readings::_WalkReadings
+        saved = rd.unopt
         for (j, i) in enumerate(idx)
+            rd.unopt = keep.unopt
             c = out[i]
             _walk_and_narrow!(c, ms[i], allvars[j], rootmod; overrides, depth, branch, nopen, strict_base, residuals,
                               readings = rd, results, tag = tags === nothing ? nothing : tags[i],
-                              at = ats === nothing ? nothing : ats[i], reach, where_)
+                              at = ats === nothing ? nothing : ats[i], reach, where_, layout)
         end
-        _WALK_STATS[1] += rd.hits; _WALK_STATS[2] += rd.misses
+        rd.unopt = saved
+        readings === nothing && (_WALK_STATS[1] += rd.hits; _WALK_STATS[2] += rd.misses)
     end
     # each reading's result, for rule 10 (traits §6.8): `(tag, check signature, result, the faults of this reading that
     # make it raise, where the reading's variables are narrowed, the reading's variables)`
@@ -576,14 +584,32 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         for (j, i) in enumerate(idx)
             j in resulted || continue
             c = out[i]
-            push!(results, (tags[i], sigs[j], c.result, count(f -> f.branch == branch && f.kind in _RAISE_KINDS, c.faults),
-                            where_, allvars[j]))
+            # (every fault of the reading: in a plain module no fault refuses, so the verdict carries it; the review of
+            # FT-S1, P4)
+            push!(results, (tags[i], sigs[j], c.result, count(f -> f.branch == branch, c.faults), where_, allvars[j]))
         end
     end
     return MethodCheck[out...]
 end
 # the walk's readings from the check's own inference, and those read apart (GT-39 (a); `JULIA_TW_PACKAGE_CHECK` prints them)
 const _WALK_STATS = [0, 0]
+
+# The key under which a check notes that it reached a function, or nothing where a later method cannot change a verdict
+# through it: the package's own functions and constructors (by their type's name), not a declared function (rule 10
+# judges its new method itself), an operation, nor Base's undeclared functions (rule 14's residual, rule 19's net)
+function _reach_key(@nospecialize(F), root::Module)
+    F isa DataType || return nothing
+    if F.name === Type.body.name
+        X = Base.unwrap_unionall(F.parameters[1])
+        X isa DataType || return nothing
+        _within_module(X.name.module, root) || return nothing
+        return X.name
+    end
+    _is_operation_fn(F) && return nothing
+    _within_module(F.name.module, root) || return nothing
+    isdefined(F, :instance) && !isempty(_entries(F.instance)) && return nothing
+    return F
+end
 _frame_method(f) = (li = f.linfo; li isa Core.CodeInstance && (li = CC.get_ci_mi(li)); li isa Core.MethodInstance ? li.def : li)
 _with_result(c::MethodCheck, @nospecialize(r)) =
     MethodCheck(c.method, c.sig, c.vars, c.verdicts, c.faults, c.narrowed, c.rests_on, c.notes, r, c.unhandled)
@@ -627,7 +653,7 @@ end
 # rule 7's walk and narrowing for one checked method (the second half of `check_method`)
 function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, root::Module; overrides, depth, branch,
                            nopen, strict_base, residuals = nothing, readings = nothing, results = nothing, tag = nothing,
-                           at = nothing, reach = nothing, where_::String = "")
+                           at = nothing, reach = nothing, where_::String = "", layout = nothing)
     sig = c.sig
     sig === nothing && return c
     faults, narrowed, rests, notes, verdicts = c.faults, c.narrowed, c.rests_on, c.notes, c.verdicts
@@ -647,24 +673,44 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
     end
     append!(notes, w.notes)
     known = Set{String}(f.what for f in faults)
-    if depth < 2
+    if layout !== nothing
+        # the reading at the immutable stand-in narrows nothing of its own: a test it meets that the reading at the opaque
+        # stand-in did not is a fault (default deny, the review of FT-S1)
+        for (k, S, what) in w.tests
+            (k, S isa _Exact ? S.T : S) in layout && continue
+            push!(faults, StandInFault(k, :test, string(what, ": met at the immutable stand-in only, which the check does not narrow: bound the variable by a trait"), branch))
+        end
+    elseif depth >= 2
+        # past the last level of narrowing a test is a fault, not dropped (the review of FT-S1, S2)
+        done = Set{Tuple{Int,Any}}()
+        for (k, S, what) in w.tests
+            (k, S) in done && continue
+            push!(done, (k, S))
+            push!(faults, StandInFault(k, :depth, string(what, ": met past the check's two levels of narrowing: bound the variable by a trait"), branch))
+        end
+    else
         done = Set{Tuple{Int,Any}}()
         for (k, S, what) in w.tests
             (k, S) in done && continue
             push!(done, (k, S))
             v = findfirst(x -> x.k == k || standin_id(x.standin) == k, vars)
-            v === nothing && (push!(narrowed, string(what, ": not followed (a variable of a place)")); continue)
+            if v === nothing
+                # a test at a variable of a place, which the check does not narrow: a fault (default deny)
+                push!(faults, StandInFault(k, :test, string(what, ": a test at a trait's open parameter at a place, which the check does not narrow: open it by a method at the trait with its parameter"), branch))
+                push!(narrowed, string(what, ": not followed (a variable of a place)"))
+                continue
+            end
             k = vars[v].k
-            for val in _narrowed_standins(S, vars[v])
+            for val in (S isa _Exact ? Any[S.T] : _narrowed_standins(S, vars[v]))
                 if val === nothing
                     push!(narrowed, string(what, ": the branch is dead at the variable's bound"))
                     continue
                 end
                 if val isa String
-                    # a test by dispatch the check cannot follow is a fault (traits §14.1): the method it selects is
-                    # checked nowhere
-                    startswith(what, "dispatch:") && push!(faults, StandInFault(k, :dispatch, string(what, ": the check cannot narrow to it (",
-                        val, "): bound the variable by a trait, or keep the method out of the call"), branch))
+                    # a test the check cannot follow is a fault (traits §14.1; the review of FT-S1, choice 4 and its
+                    # proposal): what the branch or the method it selects does is checked nowhere
+                    push!(faults, StandInFault(k, startswith(what, "dispatch:") ? :dispatch : :test, string(what, ": the check cannot narrow to it (",
+                        val, "): bound the variable by a trait, or test a type it can stand under"), branch))
                     push!(narrowed, string(what, ": not followed (", val, ")"))
                     continue
                 end
@@ -674,7 +720,7 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
                             uo === nothing ? _tstr(val) : string("a subtype of ", uo[1]))
                 c2 = _check_methods([m]; root, depth = depth + 1, overrides = ov, branch = string(what, " → ", _tstr(val)), nopen,
                                     strict_base, results, tags = tag === nothing ? nothing : Any[tag],
-                                    ats = at === nothing ? nothing : Any[at], reach, where_ = w2)[1]
+                                    ats = at === nothing ? nothing : Any[at], reach, where_ = w2, readings)[1]
                 n = 0
                 for f in c2.faults
                     f.what in known && continue
@@ -694,7 +740,8 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
             ov = copy(overrides); ov[k] = OpaqueBits{k}
             c2 = _check_methods([m]; root, depth = 2, overrides = ov, branch = string("at the immutable stand-in OpaqueBits{", k, "}"), nopen,
                                 strict_base, results, tags = tag === nothing ? nothing : Any[tag], ats = at === nothing ? nothing : Any[at],
-                                reach, where_ = string(isempty(where_) ? "" : string(where_, ", "), vars[v].name, " is an immutable value with a field"))[1]
+                                reach, where_ = string(isempty(where_) ? "" : string(where_, ", "), vars[v].name, " is an immutable value with a field"),
+                                readings, layout = Set{Any}((kk, S isa _Exact ? S.T : S) for (kk, S, _) in w.tests))[1]
             n = 0
             for f in c2.faults
                 (f.k == k && !(f.what in known)) || continue
@@ -745,13 +792,13 @@ function _package_check_at_end(M::Module)
         R = IdDict{Any,Vector{Method}}()
         _WALK_STATS .= 0
         r = check_fully_typed(M; own = true, residuals = res, rule10 = _take_pending!(M), reach = R)
-        _ENTRY_REACH[M] = R
+        _record_entry_reach!(M, R)
         _WALK_INTERP[] = nothing                    # the walk's code goes with the check
         _record_residuals!(M, res)                  # rule 14's residual, for the second net of the packages after (rule 19)
         haskey(ENV, "JULIA_TW_PACKAGE_CHECK") && println(stderr, "[package check] ", M, ": ", length(r.methods),
             " entries in ", round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r), "; walk readings from the check ",
             _WALK_STATS[1], ", apart ", _WALK_STATS[2], "; narrowed ", sum(c -> length(c.narrowed), r.methods; init = 0))
-        _PACKAGE_CHECKED[M] = true
+        lock(_RULE10_LOCK); try _PACKAGE_CHECKED[M] = true finally unlock(_RULE10_LOCK) end
         isfullytyped(r) && return nothing
         mode == 2 && return PackageCheckError(r)
         @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r))
@@ -774,40 +821,81 @@ function _outside_the_image(f)
     end
 end
 
-# the functions each entry's check reached, by the module checked at its end: a method added to one later checks the
-# entries that reached it again (traits §14.3)
+# the functions each entry's check reached, by the module checked at its end (`_reach_key`): a method added to one later
+# checks the entries that reached it again (traits §14.3); and each such key's checked modules
 const _ENTRY_REACH = IdDict{Module,IdDict{Any,Vector{Method}}}()
+const _REACHED_KEYS = IdDict{Any,Vector{Module}}()
+function _record_entry_reach!(M::Module, R::IdDict{Any,Vector{Method}})
+    lock(_RULE10_LOCK)
+    try
+        _ENTRY_REACH[M] = R
+        for key in keys(R)
+            v = get!(() -> Module[], _REACHED_KEYS, key)
+            any(x -> x === M, v) || push!(v, M)
+        end
+    finally
+        unlock(_RULE10_LOCK)
+    end
+    return nothing
+end
+# whether a definition after a module's end changes a checked module's entries: its own module checked, or a function
+# (a constructor, by its type) whose owner's checked entries reached it
+function _edit_needed(m::Method)
+    (_module_mode(m.module) != 0 && get(_PACKAGE_CHECKED, m.module, false)) && return true
+    F = _function_type_of(m)
+    key = F === nothing ? nothing : _reach_lookup_key(F)
+    return key !== nothing && haskey(_REACHED_KEYS, key)
+end
 
-# A method of a checked module defined after its end (an edit): checked with the entries whose check reached its function
-# (a later method of an owner-only function changes what dispatch selects in them, traits §14.1), refused in enforce mode
-# (the method goes)
+# A method defined after a checked module's end (an edit), keyed on the function's owner (the review of FT-S1, S7): the
+# entries whose check reached its function (a later method of an owner-only function changes what dispatch selects in
+# them, traits §14.1), and the method itself where it is an entry of its own checked module. The owner's own edit is
+# refused in enforce mode (the method goes); another module's method (a pirate, traits §12.2) is never deleted: it is
+# refused where its module is in `@enforce_fully_typed`, else reported to its module, naming both methods, and the
+# owner is not named at fault
 function _package_check_edit(m::Method)
-    M = m.module
-    get(_PACKAGE_CHECKED, M, false) || return nothing
-    mode = _module_mode(M)
-    mode == 0 && return nothing
-    entries = package_entries(M; own = true)
-    again = Method[]
-    m in entries && push!(again, m)
-    u = Base.unwrap_unionall(m.sig)
-    R = get(_ENTRY_REACH, M, nothing)
-    if R !== nothing && u isa DataType && !isempty(u.parameters)
-        world = Base.get_world_counter()
-        for e in get(R, u.parameters[1], Method[])
-            (e === m || any(x -> x === e, again)) && continue
-            any(x -> x === e, entries) && _method_in_table(e, world) && push!(again, e)
+    F = _function_type_of(m)
+    key = F === nothing ? nothing : _reach_lookup_key(F)
+    owners = Module[]
+    (_module_mode(m.module) != 0 && get(_PACKAGE_CHECKED, m.module, false)) && push!(owners, m.module)
+    if key !== nothing
+        for M in get(_REACHED_KEYS, key, Module[])
+            any(x -> x === M, owners) || push!(owners, M)
         end
     end
-    isempty(again) && return nothing
-    R2 = IdDict{Any,Vector{Method}}()
-    cs = _check_methods(again; root = _package_root(M), reach = R2)
-    R === nothing || _merge_reach!(R, R2)
-    all(isfullytyped, cs) && return nothing
-    r = FullyTypedModuleReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c for c in cs if !isfullytyped(c)], String[])
-    if mode == 2
-        ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
-        throw(PackageCheckError(r))
+    world = Base.get_world_counter()
+    for M in owners
+        mode = _module_mode(M)
+        mode == 0 && continue
+        entries = package_entries(M; own = true)
+        again = Method[]
+        m.module === M && m in entries && push!(again, m)
+        R = get(_ENTRY_REACH, M, nothing)
+        if R !== nothing && key !== nothing
+            for e in get(R, key, Method[])
+                (e === m || any(x -> x === e, again)) && continue
+                any(x -> x === e, entries) && _method_in_table(e, world) && push!(again, e)
+            end
+        end
+        isempty(again) && continue
+        R2 = IdDict{Any,Vector{Method}}()
+        cs = _check_methods(again; root = _package_root(M), reach = R2)
+        R === nothing || _merge_reach!(R, R2)
+        all(isfullytyped, cs) && continue
+        r = FullyTypedModuleReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c for c in cs if !isfullytyped(c)], String[])
+        if m.module !== M
+            msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
+                         ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,
+                         ":\n", sprint(show, MIME"text/plain"(), r))
+            _method_mode(m) == 2 && throw(DeclarationError(msg))
+            _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
+            continue
+        end
+        if mode == 2
+            ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
+            throw(PackageCheckError(r))
+        end
+        _runtime_site(() -> @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r)))
     end
-    _runtime_site(() -> @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r)))
     return nothing
 end
