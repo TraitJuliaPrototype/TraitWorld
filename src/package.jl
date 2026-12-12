@@ -571,7 +571,11 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
             # caller's, at its call. (Elsewhere, the residual is listed for the second net of the packages after.)
             if any(r -> r[1] === cm, rs) && Base.isdispatchtuple(catype) && !isempty(js)
                 v = get!(obliged, catype) do
-                    rep = try fully_typed_by_type(catype; package = true) catch; nothing end
+                    # (the callee's own code is read here, through the declarations of the packages it rests on: the stop
+                    # off, or the check would settle the very calls whose residuals it discharges)
+                    saved = _MODULAR[]
+                    _MODULAR[] = false
+                    rep = try fully_typed_by_type(catype; package = true) catch; nothing finally _MODULAR[] = saved end
                     rep === nothing || isfullytyped(rep) ? nothing :
                         string(isempty(rep.nomethods) ? (isempty(rep.sites) ? "not fully typed" : string(rep.sites[1].call)) :
                                string(rep.nomethods[1].call, " has no method"))
@@ -606,6 +610,9 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 for e in es
                     e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
                     (e isa Core.MethodInstance && e.def isa Method && _julias_own((e.def::Method).module)) || continue
+                    # (the runtime's membership queries are the language)
+                    u = Base.unwrap_unionall(e.specTypes)
+                    (u isa DataType && !isempty(u.parameters) && u.parameters[1] === typeof(Core.implements)) && continue
                     k = (cmi.def, e.specTypes)
                     any(x -> x[1] === k[1] && x[2] == k[2], v) || push!(v, k)
                 end

@@ -175,7 +175,9 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
     # definitions after it, and the code that read the program's members is inferred again at each call. Kept by the
     # entry's signature, not its instance: an edit that redefines the entry's method ends the code that reached it,
     # and keeps the rest
-    keep = get!(() -> CC.ClosedCheck(base; package), _CHECKS_KEPT, (sig, base, package))
+    # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
+    modular = package && _MODULAR[]
+    keep = get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular))
     errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
