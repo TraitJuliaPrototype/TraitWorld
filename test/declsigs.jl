@@ -127,12 +127,12 @@ DV.vpick(::Type{T}, ::Mine) where {T} = T <: Integer ? 1 : error("no")   # outsi
 end
 @testset "rule 10 at the check signature" begin
     r = check_declared(DW)
-    bad = Dict(string(v.method.name, "/", v.method.sig.body.parameters[3]) => v for v in r.faults)
+    bad = Dict(string(v.method.name, "/", nameof(v.method.sig.body.parameters[3])) => v for v in r.faults)
     @test r.within == 0 && length(r.faults) == 4
-    @test bad["vconv/Main.DW.Mine"].kind === :disjoint && bad["vwrap/Main.DW.Mine"].kind === :disjoint &&
-          bad["vpick/Main.DW.Mine"].kind === :disjoint
+    @test bad["vconv/Mine"].kind === :disjoint && bad["vwrap/Mine"].kind === :disjoint &&
+          bad["vpick/Mine"].kind === :disjoint
     # `Union{}` at the stand-in is within only where it raises on purpose (traits §6.8)
-    @test bad["vconv/Main.DW.Yours"].kind === :vacuous
+    @test bad["vconv/Yours"].kind === :vacuous
     bad = Dict(string(v.method.name) => v for v in r.faults if v.kind === :disjoint)
     msg = TraitWorld._verdict_message(bad["vconv"])
     @test occursin("returns Int64, outside T", msg)
