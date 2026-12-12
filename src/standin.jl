@@ -1119,13 +1119,16 @@ function _dispatch_tests(@nospecialize(tt), m0::Core.MethodMatch, world::UInt, l
         push!(vars, g.var); g = g.body
     end
     covers = (try G <: m0m.sig catch; false end)
+    fk = _reach_lookup_key((Base.unwrap_unionall(tt)::DataType).parameters[1])
+    fowned = fk isa Core.TypeName ? _within_module(fk.module, root) : fk isa DataType ? _within_module(fk.name.module, root) : false
     for mm in ms
         mm = mm::Core.MethodMatch
         m = mm.method
         m === m0m && continue
-        # the package's own methods (the review of FT-S1: keyed on the methods' owner); a method elsewhere is rule 14's
-        # residual (Base's undeclared functions) or another package's, which the boundary pass judges
-        (_within_module(m.module, root) && m.module !== StandIns) || continue
+        # the package's own methods (the review of FT-S1: keyed on the methods' owner), and any method of the package's own
+        # function (a pirate's, after the end: §12.2); a method elsewhere is rule 14's residual (Base's undeclared
+        # functions) or another package's, which the boundary pass judges
+        ((_within_module(m.module, root) && m.module !== StandIns) || fowned) || continue
         # less specific than a method that takes the call at every type the variables may take: never selected
         covers && ccall(:jl_type_morespecific, Cint, (Any, Any), m0m.sig, m.sig) != 0 && continue
         found = Tuple{Int,Any,Bool}[]     # (variable, type, exact)

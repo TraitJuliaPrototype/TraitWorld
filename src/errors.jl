@@ -17,7 +17,7 @@ function _callform(@nospecialize(sig))
     u = Base.unwrap_unionall(sig)
     (u isa DataType && u <: Tuple && !isempty(u.parameters)) || return sprint(show, sig; context = :compact => true)
     ft = u.parameters[1]
-    fname = ft isa DataType && isdefined(ft, :instance) ? string(nameof(ft.instance)) :
+    fname = ft isa DataType && isdefined(ft, :instance) && ft.instance isa Function ? string(nameof(ft.instance)) :
             ft isa DataType && ft.name === Type.body.name ? sprint(show, ft.parameters[1]; context = :compact => true) :
             string("(::", sprint(show, ft; context = :compact => true), ")")
     args = join(("::" * sprint(show, p; context = :compact => true) for p in u.parameters[2:end]), ", ")
