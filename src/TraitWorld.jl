@@ -73,7 +73,7 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, Muta
 
 # TraitBase (traits §10.5): the fully typed surface of Base and the standard libraries, and the option `surface` (traits §13)
 include("traitbase.jl")
-export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms
+export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms, surface_calls
 
 # The hooks the runtime and Base call through `invokelatest` or `jl_apply`: precompiled, so that no session
 # compiles them at its first package load (W-121, E-286: `_strict_at_load!` took half of TraitWorld's load)
@@ -82,6 +82,17 @@ precompile(_report_at_load!, (Base.PkgId,))
 precompile(_report_endings!, (Vector{Any},))
 precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package load (gate n75)
 precompile(_ambiguities_load_hook!, (Base.PkgId,))
+# The package check's own code is the library's: compiled into its image, not in each package's precompile (the review of
+# FT-S3, §5; traits §14.1, T-194)
+precompile(_module_end_hook, (Module,))
+precompile(_package_check_at_end, (Module,))
+precompile(_second_net_at_end, (Module,))
+precompile(_surface_at_end, (Module,))
+precompile(_drop_standin_code!, ())
+precompile(surface_uses, (Module, Module))
+precompile(Core.kwcall, (@NamedTuple{own::Bool}, typeof(check_fully_typed), Module))
+precompile(Core.kwcall, (@NamedTuple{own::Bool, residuals::Vector{Any}, rule10::Vector{Method}, reach::IdDict{Any,Vector{Method}}},
+                         typeof(check_fully_typed), Module))
 precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))

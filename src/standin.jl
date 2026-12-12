@@ -610,8 +610,12 @@ struct _WalkResult
     # tested type turns (rule 19's residual, traits §14.4)
     tested::Vector{Tuple{Int,Any,String}}
     called::Set{Any}                         # the callee types of the calls at an open value the walk met (the reach)
+    # the calls the walk stopped at a checked package's declaration, `(call's types, the method that takes them)`: the
+    # callee's residuals carry up to the entry, as at the calls the closed check settled (traits §14.3)
+    settled::Vector{Any}
 end
-_WalkResult(tests, faults, rests, layout, notes, tested) = _WalkResult(tests, faults, rests, layout, notes, tested, Set{Any}())
+_WalkResult(tests, faults, rests, layout, notes, tested) = _WalkResult(tests, faults, rests, layout, notes, tested, Set{Any}(), Any[])
+_WalkResult(tests, faults, rests, layout, notes, tested, called) = _WalkResult(tests, faults, rests, layout, notes, tested, called, Any[])
 
 # a stand-in replaced by a variable under its bound: the signature at which nothing is known of the variable
 function _generalize(@nospecialize(X))
@@ -782,6 +786,7 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200, reading
         union!(res.layout, iw.layout); append!(res.tested, iw.tested); append!(res.notes, iw.notes)
         first_m && append!(res.notes, iw.asserts)
         union!(res.called, iw.called)
+        append!(res.settled, iw.settled)
         first_m = false
         append!(queue, iw.pushes)
     end
@@ -799,9 +804,10 @@ struct _InstanceWalk
     asserts::Vector{String}      # notes read only at the walk's first instance
     pushes::Vector{Any}          # the instances it follows, `(T, method or nothing)`
     called::Set{Any}             # the callee types of its calls at an open value
+    settled::Vector{Any}         # the calls it stopped at a checked package's declaration
 end
 _InstanceWalk() = _InstanceWalk(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(),
-                                Tuple{Int,Any,String}[], String[], String[], Any[], Set{Any}())
+                                Tuple{Int,Any,String}[], String[], String[], Any[], Set{Any}(), Any[])
 
 # the builtins that call a function: what they call is the walk's to follow
 const _CALLING_BUILTINS = Set{Any}([Core.invoke, Core._apply_iterate, Core._call_latest, Core._call_in_world,
@@ -998,13 +1004,18 @@ end
 # whose methods are held to it (Base's, by Base's gate; a module's whose package check passed), so that the check takes
 # the declaration and reads no further. `_MODULAR[] = false` is a measurement's control: the check reads on, as before.
 const _MODULAR = Ref(true)
-function _declaration_settles(@nospecialize(tt))
+function _declaration_settles(@nospecialize(tt), root::Module)
     _MODULAR[] || return false
     u = Base.unwrap_unionall(tt)
     (u isa DataType && !isempty(u.parameters)) || return false
     FT = u.parameters[1]
     (FT isa DataType && isdefined(FT.name, :declared)) || return false
     CC.declared_entries_trusted(FT.name) || return false
+    # (not where an argument carries the module's own code, a function, a closure or a callable of the module: the callee
+    # runs it, so its body is the module's check, the review of FT-S3, V1)
+    for i in 2:length(u.parameters)
+        CC.carries_module_code(u.parameters[i], root) && return false
+    end
     return any(e -> tt <: (e::Core.SimpleVector)[1], getfield(FT.name, :declared)::Core.SimpleVector)
 end
 
@@ -1027,7 +1038,10 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         end
         # the check stops at a declaration (traits §14.3): a declared function's call within a declared signature whose
         # methods are held to it (Base's; a checked package's) is not followed into its method
-        _declaration_settles(tt) && return
+        if _declaration_settles(tt, root)
+            got isa Vector && length(got) == 1 && push!(iw.settled, (tt, (got[1]::Core.MethodMatch).method))
+            return
+        end
         if got isa Vector && length(got) == 1
             callee = (got[1]::Core.MethodMatch).method
             (!_within_module(callee.module, root) && _in_fully_typed_mode(callee)) || push!(iw.pushes, (tt, nothing))

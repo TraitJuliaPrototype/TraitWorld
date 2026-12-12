@@ -719,15 +719,19 @@ function _module_end_hook(m::Module)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
     # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
-    # a module restricted to a surface (traits §13): the names it uses outside it, at their lines
-    haskey(_SURFACE, m) && _runtime_site(_surface_at_end, m)
-    if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
-        _runtime_site(_package_check_at_end, m)
-    else
-        haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
+    # (the checks' own code, compiled where they first run, is the library's and is not recorded for the package's image:
+    # the whole of the end's checks inside `_outside_the_image`, their compilation included; traits §14.1, T-194)
+    _outside_the_image() do
+        # a module restricted to a surface (traits §13): the names it uses outside it, at their lines
+        haskey(_SURFACE, m) && _runtime_site(_surface_at_end, m)
+        if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
+            _runtime_site(_package_check_at_end, m)
+        else
+            haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
+        end
+        # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
+        _net_on() && _runtime_site(_second_net_at_end, m)
     end
-    # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
-    _net_on() && _runtime_site(_second_net_at_end, m)
     return nothing
 end
 

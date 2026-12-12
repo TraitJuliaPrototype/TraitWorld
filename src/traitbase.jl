@@ -243,8 +243,9 @@ function surface_uses(M::Module, S::Module = TraitBase)
             ex = Meta.isexpr(st, :(=)) ? st.args[2] : st
             if Meta.isexpr(ex, :call) && !isempty(ex.args)
                 f = ex.args[1]
-                # a qualified name: `getproperty(<Julia's module>, :name)`
-                if f isa GlobalRef && f.name === :getproperty && length(ex.args) == 3 && ex.args[3] isa QuoteNode
+                # a qualified name: `getproperty(<Julia's module>, :name)`, and `getglobal` or `getfield` of one with a
+                # constant name (the review of FT-S3, choice 5)
+                if f isa GlobalRef && f.name in (:getproperty, :getglobal, :getfield) && length(ex.args) == 3 && ex.args[3] isa QuoteNode
                     a = ex.args[2]
                     a isa Core.SSAValue && (a = code[a.id])
                     if a isa GlobalRef && isdefined(a.mod, a.name)
@@ -335,5 +336,32 @@ function _surface_at_end(M::Module)
     err = SurfaceError(M, S, uses)
     _module_mode(M) == 2 && throw(err)
     @warn sprint(showerror, err)
+    return nothing
+end
+
+# --- the calls a surface did not settle (the review of FT-S3, proposal 3) -----------------------------------------------
+
+# per module restricted to a surface: `(the module's method, the types of the frame of Julia's code it entered)`, from the
+# package check's own record of the frames it inferred; a call the surface settled (at a declaration) left no frame
+const _SURFACE_CALLS = IdDict{Module,Vector{Any}}()
+
+"""
+    surface_calls(M::Module) -> Vector{Tuple{Method,Any}}
+
+The calls of `M`'s own code (a module with `surface = …` whose package check ran) into Julia's code that no declaration
+settled: each frame of Julia's code the check inferred, entered directly from the module's code, with the method that
+entered it. It is the surface's guarantee read at the calls, beside the names `surface_uses` reads.
+"""
+surface_calls(M::Module) = Tuple{Method,Any}[(x[1], x[2]) for x in get(_SURFACE_CALLS, M, Any[])]
+
+# at the module's end, after its package check: reported, not refused, while the surface's tiers grow (traits §13)
+function _surface_calls_report(M::Module)
+    haskey(_SURFACE, M) || return nothing
+    v = get(_SURFACE_CALLS, M, Any[])
+    isempty(v) && return nothing
+    lines = [string("  `", x[2], "` from ", x[1].name, " (", basename(string(x[1].file)), ":", x[1].line, ")") for x in first(v, 12)]
+    @warn string(M, " sees only the fully typed surface; its package check entered ", length(v), " frame",
+                 length(v) == 1 ? "" : "s", " of Julia's code no declaration settled (traits §13):\n", join(lines, "\n"),
+                 length(v) > 12 ? "\n  …" : "")
     return nothing
 end
