@@ -84,15 +84,18 @@ precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package lo
 precompile(_ambiguities_load_hook!, (Base.PkgId,))
 # The package check's own code is the library's: compiled into its image, not in each package's precompile (the review of
 # FT-S3, §5; traits §14.1, T-194)
-precompile(_module_end_hook, (Module,))
-precompile(_package_check_at_end, (Module,))
-precompile(_second_net_at_end, (Module,))
-precompile(_surface_at_end, (Module,))
-precompile(_drop_standin_code!, ())
-precompile(surface_uses, (Module, Module))
-precompile(Core.kwcall, (@NamedTuple{own::Bool}, typeof(check_fully_typed), Module))
-precompile(Core.kwcall, (@NamedTuple{own::Bool, residuals::Vector{Any}, rule10::Vector{Method}, reach::IdDict{Any,Vector{Method}}},
-                         typeof(check_fully_typed), Module))
+# (`JULIA_TW_NO_CHECK_PRECOMPILE=1` at the library's precompile leaves them out: a measurement's control, E-582)
+if get(ENV, "JULIA_TW_NO_CHECK_PRECOMPILE", "0") != "1"
+    precompile(_module_end_hook, (Module,))
+    precompile(_package_check_at_end, (Module,))
+    precompile(_second_net_at_end, (Module,))
+    precompile(_surface_at_end, (Module,))
+    precompile(_drop_standin_code!, ())
+    precompile(surface_uses, (Module, Module))
+    precompile(Core.kwcall, (@NamedTuple{own::Bool}, typeof(check_fully_typed), Module))
+    precompile(Core.kwcall, (@NamedTuple{own::Bool, residuals::Vector{Any}, rule10::Vector{Method}, reach::IdDict{Any,Vector{Method}}},
+                             typeof(check_fully_typed), Module))
+end
 precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
