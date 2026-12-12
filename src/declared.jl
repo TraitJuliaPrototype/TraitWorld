@@ -738,6 +738,59 @@ function _rule10_after_definition(m::Method)
     return nothing
 end
 
+# The implicit form (rule 5): in a module in a fully typed mode, a method of the module's own exported or `public`
+# function written with its result declares its signature, where no declared signature contains it
+function _implicit_declaration!(m::Method)
+    _method_mode(m) == 0 && return nothing
+    isdefined(m, :declared_result) || return nothing
+    rt = m.declared_result
+    (rt isa Type || rt isa TypeVar) || return nothing
+    u = Base.unwrap_unionall(m.sig)
+    (u isa DataType && !isempty(u.parameters)) || return nothing
+    F = u.parameters[1]
+    (F isa DataType && isdefined(F, :instance) && F.name.module === m.module) || return nothing
+    f = F.instance
+    nm = nameof(f)
+    Base.ispublic(m.module, nm) || return nothing
+    for e in _entries(f)
+        m.sig <: (e::Core.SimpleVector)[1] && return nothing
+    end
+    # rule 6 at the definition, a cheap rule (traits §14.2, §14.3): a declared type is built from concrete types, traits,
+    # types with a contract and variables; in `@enforce_fully_typed` the method does not exist, in warn mode the module's
+    # report names it
+    bad = _signature_not_rule6(m.sig)
+    (rt isa TypeVar || is_declared_type(rt)) || push!(bad, string("the result ", rt))
+    if !isempty(bad)
+        if _method_mode(m) == 2
+            ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
+            throw(DeclarationError(string(_callform(m.sig), "::", rt, " at ", m.file, ":", m.line, " in `@enforce_fully_typed`: ",
+                "its declared signature is not built from concrete types, traits, types with a contract and `where` ",
+                "variables (rule 6): ", join(bad, "; "))))
+        end
+        return nothing
+    end
+    _check_nesting(f, m.sig, rt, nothing)
+    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, nothing, m.module, m.file, Int(m.line)))
+    _note_declared!(f)
+    return nothing
+end
+
+# At a module's end (compiler §10.1): the implicit declarations of the methods defined before their function was
+# declared `public` or exported
+function _end_implicit_declarations(mod::Module)
+    _module_mode(mod) == 0 && return nothing
+    for name in names(mod)
+        isdefined(mod, name) || continue
+        f = try getglobal(mod, name) catch; continue end
+        (f isa Function && typeof(f).name.module === mod) || continue
+        for m in methods(f)
+            m = m::Method
+            m.module === mod && _implicit_declaration!(m)
+        end
+    end
+    return nothing
+end
+
 # --- the session's list of declared functions, the report, the hint -----------------------------------------------
 
 # the functions declared in this session; an image's are found by a walk over the methods (`_declared_functions`)
