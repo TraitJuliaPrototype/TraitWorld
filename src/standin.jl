@@ -1045,7 +1045,11 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         end
         if got isa Vector && length(got) == 1
             callee = (got[1]::Core.MethodMatch).method
-            (!_within_module(callee.module, root) && _in_fully_typed_mode(callee)) || push!(iw.pushes, (tt, nothing))
+            if !_within_module(callee.module, root) && _in_fully_typed_mode(callee)
+                push!(iw.settled, (tt, callee))     # a fully typed dependency's: its residuals carry up (V4)
+            else
+                push!(iw.pushes, (tt, nothing))
+            end
         end
         return
     end
@@ -1092,7 +1096,8 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         push!(iw.faults, (kk, :dispatch, what))
     end
     callee = match.method
-    !_within_module(callee.module, root) && _in_fully_typed_mode(callee) && return
+    # (a fully typed dependency's method is covered by its own check; its residuals carry up to the entry, V4)
+    !_within_module(callee.module, root) && _in_fully_typed_mode(callee) && (push!(iw.settled, (tt, callee)); return)
     push!(iw.pushes, disp ? (tt, nothing) : (tt, callee))
     return
 end
