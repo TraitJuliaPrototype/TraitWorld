@@ -323,7 +323,10 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
         s === Union{} && continue
         msig <: esig && (within_some = true)
         if !own && msig <: esig && !_method_names_open_position(m, msig, esig)
+            # only the owner defines it; a plain module's method exists anyway (a pirate, §12.2), so its result is
+            # judged too and a disjoint one reported where its author sees it (rule 18's exception reads it)
             push!(out, DeclaredVerdict(m, :owner, s, nothing, e[2], e))
+            iskw || push!(reqs, (e, s))
             continue
         end
         if iskw

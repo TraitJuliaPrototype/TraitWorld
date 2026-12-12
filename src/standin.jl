@@ -856,6 +856,7 @@ function _walk_instance(@nospecialize(T), mfix, root::Module, rd::_WalkReadings,
     for (i, st) in enumerate(src.code)
         reach[i] || continue
         if st isa Core.GotoIfNot && own
+            _bool_condition!(res, src, spt, st.cond, k0, loc)
             _branch_test!(res, src, spt, gsrc, i, st.cond, loc, world)
             continue
         end
@@ -1002,6 +1003,14 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         # an operation's or a declared function's call is settled by its declaration (traits §14.3: rule 10 and the
         # membership's check hold its methods): followed where one method takes it at its types, else left to it
         got = disp ? (try Base._methods_by_ftype(tt, 1, world) catch; nothing end) : nothing
+        # ... where a method takes it: a declaration types a call's result, it makes no method. In the module's own code
+        # a declared call at an open value that no method takes at the stand-in only raises there (§14.1), whatever its
+        # declaration: a declared signature takes an unbounded variable only where a method covers every type (§14.3)
+        if own && got isa Vector && isempty(got) && mentions_standin(tt)
+            push!(iw.faults, (k, :needs_method, string(_callform(tt), " has no method at the open value: its declaration ",
+                "types the result, no method covers the variable; bound it by a trait whose contract has the function, in ", loc)))
+            return
+        end
         if got isa Vector && length(got) == 1
             callee = (got[1]::Core.MethodMatch).method
             (!_within_module(callee.module, root) && _in_fully_typed_mode(callee)) || push!(iw.pushes, (tt, nothing))
@@ -1389,6 +1398,18 @@ end
 # A branch in the module's own code: where its condition folds at the stand-ins and not at the generalized signature
 # (or, where that is not read, where it is a builtin test on a stand-in that depends on it), it is decided by an open
 # variable's type. A type test narrows; any other is a fault.
+# A branch needs a `Bool` (traits §14.1, §14.3): `if`, `while`, `&&`, `||` and `?:` take a `Bool` only. In the module's own
+# code a condition typed by a set with a member that is no `Bool` (`BoolLike`, the declared result of `==` at an
+# unbounded variable) is a fault, as `ifelse`'s first argument is by rule 13: at such a member the branch can only raise.
+function _bool_condition!(res::_WalkResult, src, spt, @nospecialize(cond), k::Int, loc)
+    ct = try CC.widenconst(CC.argextype(cond, src, spt)) catch; return end
+    (ct === Union{} || ct <: Bool) && return
+    ccall(:jl_has_open_set, Cint, (Any,), ct) != 0 || return
+    push!(res.faults, (k, :branch, string("a branch needs a `Bool`: its condition is ", _tstr(ct), ", in ", loc,
+        ". Bound the variable by `Base.Equatable` (`==` is then a `Bool`), or compare with `isequal`")))
+    return
+end
+
 function _branch_test!(res::_WalkResult, src, spt, gsrc, i::Int, @nospecialize(cond), loc, world)
     ct = try CC.argextype(cond, src, spt) catch; return end
     (ct isa Core.Const && ct.val isa Bool) || return
