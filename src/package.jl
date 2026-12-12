@@ -439,7 +439,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     st = _BoundaryState(rootmod, strict_base, BoundaryUse[], Set{Any}())
     base = _build_base()
     # (its frames' typed code as written is kept for the walk: one inference answers both, GT-39 (a))
-    keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk)
+    keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[])
     mis = Any[]
     entry_of = IdDict{Any,Int}()
     for (j, sig) in enumerate(sigs)
@@ -550,6 +550,26 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 end
             end
         end
+        # the calls the check settled at a checked package's declaration (traits §14.3): the callee's residuals carry up to
+        # the caller's check as its own, not trusted away (rule 14's calls that rest on Base, rule 19's points)
+        for x in keep.settled
+            cmi, _, cm = x[1], x[2], x[3]
+            cm isa Method || continue
+            rs = _package_residuals(cm.module)
+            isempty(rs) && continue
+            js = cmi isa Core.MethodInstance ? entries_of(cmi) : Int[]
+            for r in rs
+                r[1] === cm || continue
+                for j in js
+                    c = out[idx[j]]
+                    x2 = replace(string("rests on ", r[4], " (through ", cm.module, ".", cm.name, ")"), r"Opaque\{1\d{5}\}" => "Opaque{…}")
+                    x2 in c.rests_on || push!(c.rests_on, x2)
+                    residuals === nothing || push!(residuals, (ms[idx[j]], r[2], r[3], string(r[4], " (through ", cm.module, ".", cm.name, ")")))
+                end
+            end
+        end
+        _CODES_PROBE[] === nothing || append!(_CODES_PROBE[]::Vector{Any}, Any[CC.get_ci_mi(ci::Core.CodeInstance) for ci in keep.codes])
+        _CODES_PROBE[] === nothing || append!(_SETTLED_PROBE, keep.settled)
         # each entry's result at its check signature
         for mi in mis
             for ci in get(byMI, mi, Any[])
@@ -832,7 +852,7 @@ function _package_check_at_end(M::Module)
             " entries in ", round(time() - t; digits = 2), " s; fully typed ", isfullytyped(r), "; walk readings from the check ",
             _WALK_STATS[1], ", apart ", _WALK_STATS[2], "; narrowed ", sum(c -> length(c.narrowed), r.methods; init = 0))
         lock(_RULE10_LOCK); try _PACKAGE_CHECKED[M] = true finally unlock(_RULE10_LOCK) end
-        isfullytyped(r) && return nothing
+        isfullytyped(r) && (_mark_check!(M, true); return nothing)
         mode == 2 && return PackageCheckError(r)
         @warn("@warn_not_fully_typed: " * sprint(show, MIME"text/plain"(), r))
         return nothing
@@ -840,6 +860,33 @@ function _package_check_at_end(M::Module)
     err === nothing || throw(err)
     return nothing
 end
+
+# A module whose package check passed (traits §14.3): marked in the module (`__tw_check_passed__`, kept in its image, which
+# Julia loads only with the dependencies it was written with), so that a later package's check stops at its entries'
+# declarations (`Compiler.declared_entries_trusted`); a later edit that its check refuses and that stays clears it
+function _mark_check!(M::Module, ok::Bool)
+    try
+        if Base.invokelatest(isdefinedglobal, M, :__tw_check_passed__)
+            v = Base.invokelatest(getglobal, M, :__tw_check_passed__)
+            v isa Base.RefValue{Bool} && (v[] = ok)
+        elseif ok
+            Core.eval(M, :(const __tw_check_passed__ = $(Ref(true))))
+        end
+    catch
+        # a module whose definition has ended (a check after the load): nothing is marked
+    end
+    return nothing
+end
+# a checked package's residuals, by the module of a method (its root's `__tw_residuals__`)
+function _package_residuals(m::Module)
+    root = _package_root(m)
+    Base.invokelatest(isdefinedglobal, root, :__tw_residuals__) || return Any[]
+    v = Base.invokelatest(getglobal, root, :__tw_residuals__)
+    return v isa Vector{Any} ? v : Any[]
+end
+# a gate's probe: the instances each closed check infers, and the calls it settles at a declaration, while set
+const _CODES_PROBE = Ref{Any}(nothing)
+const _SETTLED_PROBE = Any[]
 
 # The check's own code, compiled while a package is precompiled, is the library's, not the package's: it is not recorded
 # for the package's image (traits §14.1, the check leaves nothing in the world), as Julia records none of the code it
@@ -915,6 +962,9 @@ function _package_check_edit(m::Method)
         cs = _check_methods(again; root = _package_root(M), reach = R2)
         R === nothing || _merge_reach!(R, R2)
         all(isfullytyped, cs) && continue
+        # (the module's check no longer passes, but where its owner's edit is refused and goes: callers' checks read its
+        # entries again, traits §14.3)
+        (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || _mark_check!(M, false)
         r = FullyTypedModuleReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c for c in cs if !isfullytyped(c)], String[])
         if m.module !== M
             msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,

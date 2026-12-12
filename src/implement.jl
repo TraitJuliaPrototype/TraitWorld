@@ -719,6 +719,8 @@ function _module_end_hook(m::Module)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
     # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
+    # a module restricted to a surface (traits §13): the names it uses outside it, at their lines
+    haskey(_SURFACE, m) && _runtime_site(_surface_at_end, m)
     if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
         _runtime_site(_package_check_at_end, m)
     else

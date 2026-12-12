@@ -71,6 +71,10 @@ using .BaseTraits
 export HasLength, HasTLength, lengthtype, IntegerLike, Iterable, Indexable, MutableIndexable, Resizable, Keyed,
        Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!
 
+# TraitBase (traits §10.5): the fully typed surface of Base and the standard libraries, and the option `surface` (traits §13)
+include("traitbase.jl")
+export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms
+
 # The hooks the runtime and Base call through `invokelatest` or `jl_apply`: precompiled, so that no session
 # compiles them at its first package load (W-121, E-286: `_strict_at_load!` took half of TraitWorld's load)
 precompile(_strict_at_load!, (Base.PkgId,))

@@ -994,6 +994,20 @@ function _walk_call!(iw::_InstanceWalk, @nospecialize(fT), wts::Vector{Any}, ks:
     end
     return nothing
 end
+# The modular check (traits §14.3, §10.5): whether a call at `tt` lies within a declared signature of a declared function
+# whose methods are held to it (Base's, by Base's gate; a module's whose package check passed), so that the check takes
+# the declaration and reads no further. `_MODULAR[] = false` is a measurement's control: the check reads on, as before.
+const _MODULAR = Ref(true)
+function _declaration_settles(@nospecialize(tt))
+    _MODULAR[] || return false
+    u = Base.unwrap_unionall(tt)
+    (u isa DataType && !isempty(u.parameters)) || return false
+    FT = u.parameters[1]
+    (FT isa DataType && isdefined(FT.name, :declared)) || return false
+    CC.declared_entries_trusted(FT.name) || return false
+    return any(e -> tt <: (e::Core.SimpleVector)[1], getfield(FT.name, :declared)::Core.SimpleVector)
+end
+
 function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt), own::Bool, loc, root::Module,
                          rd::_WalkReadings, world::UInt, k::Int)
     disp = Base.isdispatchtuple(tt)
@@ -1011,6 +1025,9 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
                 "types the result, no method covers the variable; bound it by a trait whose contract has the function, in ", loc)))
             return
         end
+        # the check stops at a declaration (traits §14.3): a declared function's call within a declared signature whose
+        # methods are held to it (Base's; a checked package's) is not followed into its method
+        _declaration_settles(tt) && return
         if got isa Vector && length(got) == 1
             callee = (got[1]::Core.MethodMatch).method
             (!_within_module(callee.module, root) && _in_fully_typed_mode(callee)) || push!(iw.pushes, (tt, nothing))
