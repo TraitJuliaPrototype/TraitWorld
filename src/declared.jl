@@ -663,6 +663,7 @@ end
 
 # the key a later method's function is noted under in the reach (`_reach_key` without the owner's filter)
 function _reach_lookup_key(@nospecialize(F))
+    F = Base.unwrap_unionall(F)
     F isa DataType || return nothing
     if F.name === Type.body.name
         X = Base.unwrap_unionall(F.parameters[1])

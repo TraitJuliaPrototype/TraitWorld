@@ -598,6 +598,7 @@ const _WALK_STATS = [0, 0]
 # through it: the package's own functions and constructors (by their type's name), not a declared function (rule 10
 # judges its new method itself), an operation, nor Base's undeclared functions (rule 14's residual, rule 19's net)
 function _reach_key(@nospecialize(F), root::Module)
+    F = Base.unwrap_unionall(F)
     F isa DataType || return nothing
     if F.name === Type.body.name
         X = Base.unwrap_unionall(F.parameters[1])
@@ -659,6 +660,15 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
     faults, narrowed, rests, notes, verdicts = c.faults, c.narrowed, c.rests_on, c.notes, c.verdicts
     w = _walk_tests(sig, root; readings)
     append!(rests, w.rests)
+    # every callee the walk met at an open value is in the reach too (a constructor that folds to `new` leaves no edge)
+    if reach !== nothing
+        for F in w.called
+            key = _reach_key(F, root)
+            key === nothing && continue
+            v = get!(() -> Method[], reach, key)
+            any(x -> x === m, v) || push!(v, m)
+        end
+    end
     # the tests met in Julia's code at an abstract type, at the entry's own variable: rule 19's residuals (traits §14.4),
     # `(entry, isa, tested type, the test, variable)`, so that a package declaring a type under it finds the entry
     if residuals !== nothing && depth == 0

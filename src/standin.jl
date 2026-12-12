@@ -609,7 +609,9 @@ struct _WalkResult
     # (variable, the abstract type tested, the test) in Julia's code: a test a type another package declares under the
     # tested type turns (rule 19's residual, traits §14.4)
     tested::Vector{Tuple{Int,Any,String}}
+    called::Set{Any}                         # the callee types of the calls at an open value the walk met (the reach)
 end
+_WalkResult(tests, faults, rests, layout, notes, tested) = _WalkResult(tests, faults, rests, layout, notes, tested, Set{Any}())
 
 # a stand-in replaced by a variable under its bound: the signature at which nothing is known of the variable
 function _generalize(@nospecialize(X))
@@ -779,6 +781,7 @@ function _walk_tests(@nospecialize(sig), root::Module; bound::Int = 200, reading
         append!(res.tests, iw.tests); append!(res.faults, iw.faults); append!(res.rests, iw.rests)
         union!(res.layout, iw.layout); append!(res.tested, iw.tested); append!(res.notes, iw.notes)
         first_m && append!(res.notes, iw.asserts)
+        union!(res.called, iw.called)
         first_m = false
         append!(queue, iw.pushes)
     end
@@ -795,9 +798,10 @@ struct _InstanceWalk
     notes::Vector{String}
     asserts::Vector{String}      # notes read only at the walk's first instance
     pushes::Vector{Any}          # the instances it follows, `(T, method or nothing)`
+    called::Set{Any}             # the callee types of its calls at an open value
 end
 _InstanceWalk() = _InstanceWalk(Tuple{Int,Any,String}[], Tuple{Int,Symbol,String}[], String[], Set{Int}(),
-                                Tuple{Int,Any,String}[], String[], String[], Any[])
+                                Tuple{Int,Any,String}[], String[], String[], Any[], Set{Any}())
 
 # the builtins that call a function: what they call is the walk's to follow
 const _CALLING_BUILTINS = Set{Any}([Core.invoke, Core._apply_iterate, Core._call_latest, Core._call_in_world,
@@ -1002,6 +1006,7 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
     end
     match = got[1]::Core.MethodMatch
     FT = (tt::DataType).parameters[1]
+    push!(iw.called, FT)
     # uniform dispatch (traits §14.1): where a further method at the variables' bounds is the package's own, the call is a
     # type test by dispatch (the review of FT-S1: keyed on the methods' owner, so a closure, a callable struct and a
     # keyword call's sorter are asked too)
