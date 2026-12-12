@@ -989,6 +989,18 @@ end
 function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt), own::Bool, loc, root::Module,
                          rd::_WalkReadings, world::UInt, k::Int)
     disp = Base.isdispatchtuple(tt)
+    FT = (tt::DataType).parameters[1]
+    push!(iw.called, FT)
+    if _typed_by_declaration(FT)
+        # an operation's or a declared function's call is settled by its declaration (traits §14.3: rule 10 and the
+        # membership's check hold its methods): followed where one method takes it at its types, else left to it
+        got = disp ? (try Base._methods_by_ftype(tt, 1, world) catch; nothing end) : nothing
+        if got isa Vector && length(got) == 1
+            callee = (got[1]::Core.MethodMatch).method
+            (!_within_module(callee.module, root) && _in_fully_typed_mode(callee)) || push!(iw.pushes, (tt, nothing))
+        end
+        return
+    end
     got = try Base._methods_by_ftype(tt, disp ? 1 : -1, world) catch; nothing end
     got isa Vector || (own && push!(iw.faults, (k, :unfollowed, string("the methods at ", _callform(tt), " cannot be listed, in ", loc))); return)
     # in the module's own code, a call at an open value that a method takes and that only raises: the generic code it
@@ -1005,17 +1017,13 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         return
     end
     match = got[1]::Core.MethodMatch
-    FT = (tt::DataType).parameters[1]
-    push!(iw.called, FT)
     # uniform dispatch (traits §14.1): where a further method at the variables' bounds is the package's own, the call is a
     # type test by dispatch (the review of FT-S1: keyed on the methods' owner, so a closure, a callable struct and a
     # keyword call's sorter are asked too)
-    if !_typed_by_declaration(FT)
-        dt, df = _dispatch_tests(tt, match, world, loc, root)
-        append!(iw.tests, dt)
-        for (kk, what) in df
-            push!(iw.faults, (kk, :dispatch, what))
-        end
+    dt, df = _dispatch_tests(tt, match, world, loc, root)
+    append!(iw.tests, dt)
+    for (kk, what) in df
+        push!(iw.faults, (kk, :dispatch, what))
     end
     callee = match.method
     !_within_module(callee.module, root) && _in_fully_typed_mode(callee) && return
