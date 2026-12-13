@@ -346,7 +346,8 @@ function _call_types(c::Contract, op::OperationDecl, env, @nospecialize(R))
     ts = Any[]
     for (i, (_, ty)) in enumerate(op.args)
         if i == op.receiver
-            push!(ts, R)
+            # (an operation at the type, `zero(t::Type{Self})`: the receiver's type, traits §10.6)
+            push!(ts, ty == :(Type{Self}) ? Type{R} : R)
         else
             t = ty === nothing ? Any : try
                 # the operation's own `where` variables at their bounds: a variable the trait's parameters

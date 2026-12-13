@@ -13,7 +13,7 @@ import Dates
 
 @trait_module
 
-export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Ordered, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
        Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
        ConvertsTo
 
@@ -25,11 +25,10 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, Flo
 # declared them would add methods of Base's functions at the kept forms at its load, which end plain code (GT-37).
 # BaseTraits exports them; `HasLength` is its alias.
 using Base: IntegerLike, HasTLength, lengthtype
-# The numeric hierarchy, `Ordered` and `Bounded` are Base's for the same reason (traits §10.6): `Additive`, `Arithmetic
-# <: Additive`, `IntegerLike` and `FloatLike` each `<: All{Arithmetic, Equatable, Ordered}`, with Base's numbers as
+# The numeric hierarchy, `Comparable` and `Bounded` are Base's for the same reason (traits §10.6): `Additive`, `Arithmetic
+# <: Additive`, `IntegerLike` and `FloatLike` each `<: All{Arithmetic, Equatable, Comparable}`, with Base's numbers as
 # members. BaseTraits exports them.
-using Base: Additive, Arithmetic, FloatLike, Bounded
-using Base.Order: Ordered     # (in `Base.Order`: Base's own `Ordered` is a value of `OrderStyle`)
+using Base: Additive, Arithmetic, FloatLike, Comparable, Bounded     # (`Base.Ordered` names `OrderStyle`'s value)
 # `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept
 # forms' forwarding methods and Base's numbers' memberships. BaseTraits exports it.
 using Base: ConvertsTo

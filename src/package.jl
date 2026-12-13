@@ -82,19 +82,20 @@ end
 # every one, or nothing.
 function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
     F = _callee_type(f)
-    sigs = Any[]
-    es = Any[]
-    # (a stand-in under a set, traits §14.1: the set's entries, each read with its `Self` positions, so that a call
-    # mixing the stand-in with another value of the set is no call of a same-type operation)
-    standin = any(p -> CC.standin_set(p) !== nothing, wts)
+    # the operations' entries of the sets an argument is known by (a set's value, a stand-in under a set), each read with
+    # its `Self` positions (traits §10.6, §14.1: two values known only by the set, or a stand-in and another value, are no
+    # call of a same-type operation); a parameter left free in an entry's signature taken from the argument's set
+    ops = Any[]
     if isop
+        es = Any[]
         for p in wts
             ccall(:jl_has_open_set, Cint, (Any,), p) != 0 && CC.operation_entries!(es, F, p, 0)
             X = CC.standin_set(p)
             X === nothing || CC.operation_entries!(es, F, X, 0)
         end
         for e in es
-            S = (e::Core.SimpleVector)[2]
+            e = e::Core.SimpleVector
+            S = e[2]
             if S isa Type && Base.has_free_typevars(S)
                 for p in wts
                     ccall(:jl_has_open_set, Cint, (Any,), p) != 0 || continue
@@ -102,25 +103,18 @@ function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
                     Base.has_free_typevars(S2) || (S = S2; break)
                 end
             end
-            push!(sigs, S)
+            push!(ops, Core.svec(e[1], S, e[3], e[4], length(e) >= 5 ? e[5] : 0))
         end
     end
     # (a function that is both an operation and a declared function, `convert`: `ConvertsTo{T}`'s operation and the
     # identity's declaration, traits §10.6; a call lies within one of either)
-    for e in _entries_at(F)
-        push!(sigs, (e::Core.SimpleVector)[1])
-    end
-    isempty(sigs) && return nothing
+    sigs = Any[(e::Core.SimpleVector)[1] for e in _entries_at(F)]
+    (isempty(ops) && isempty(sigs)) && return nothing
     combos = _combinations(wts)
     combos === nothing && return nothing
-    nops = isop ? length(es) : 0        # (the first `nops` signatures are the operations' entries, in `es`'s order)
     for c in combos
         tt = try Tuple{F, c...} catch; continue end
-        if standin && any(p -> CC.standin_set(p) !== nothing, c)
-            any(i -> (try CC.operation_entry_result(es[i]::Core.SimpleVector, tt) !== nothing catch; false end), 1:nops) && continue
-            any(i -> (try tt <: sigs[i] catch; false end), nops+1:length(sigs)) || return tt
-            continue
-        end
+        any(e -> (try CC.operation_entry_result(e::Core.SimpleVector, tt) !== nothing catch; false end), ops) && continue
         any(S -> (try tt <: S catch; false end), sigs) || return tt
     end
     return nothing

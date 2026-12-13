@@ -144,8 +144,8 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
         # (a float is a member of Base's `Equatable` too, a set whose contract is the declared signatures that name it)
         # (and of Base's `ConvertsTo`: a float converts to the integers, raising where it is no integer, traits §10.6)
         # (and of Base's numeric hierarchy and order, traits §10.6: `FloatLike`, through it `Arithmetic`, `Additive`,
-        # `Ordered`)
-        @test [g.trait for g in f.traits] == Any[Additive, Arithmetic, BoundedText, ConvertsTo, Base.Equatable, FloatLike, Ordered]
+        # `Comparable`, `Base.Comparable`)
+        @test [g.trait for g in f.traits] == Any[Additive, Arithmetic, BoundedText, ConvertsTo, Base.Equatable, FloatLike, Comparable]
         bt = f.traits[findfirst(g -> g.trait === BoundedText, f.traits)]
         @test texts(bt.operations) == ["textbound(x::BoundedText)::Int"]
         @test bt.via == "as Number"
