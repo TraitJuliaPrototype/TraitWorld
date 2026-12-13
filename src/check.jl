@@ -274,6 +274,10 @@ function _check_contract!(problems, c::Contract, env, @nospecialize(S), @nospeci
                     rt = prt
                 end
             end
+            # a result of the member's own type where the declared result holds the instance being declared (`IntegerLike`'s
+            # `a + n::Int` returning the member): the check holds under the membership it checks, which makes the member's
+            # type a member there (FT-T2)
+            (!(rt <: declared) && rt <: S && rt !== Union{} && (try inst <: declared catch; false end)) && (rt = declared)
             # the declared result as written, and what it is at S where that differs (`T` = `Float64`)
             dstr = string(op.result) == string(declared) ? "$declared" : "$(op.result) = $declared"
             rt <: declared ||
@@ -342,7 +346,8 @@ function _call_types(c::Contract, op::OperationDecl, env, @nospecialize(R))
     ts = Any[]
     for (i, (_, ty)) in enumerate(op.args)
         if i == op.receiver
-            push!(ts, R)
+            # (an operation at the type, `zero(t::Type{Self})`: the receiver's type, traits §10.6)
+            push!(ts, ty == :(Type{Self}) ? Type{R} : R)
         else
             t = ty === nothing ? Any : try
                 # the operation's own `where` variables at their bounds: a variable the trait's parameters

@@ -146,6 +146,202 @@ function _laws_convertsto(@nospecialize(X), x, out)
     return out
 end
 
+# --- the numeric hierarchy, the order, the bound (traits §10.6) ---------------------------------------------------------
+# A comparison the laws can read: a `Bool`, else `nothing` (a symbolic member's `==` is an expression: its laws are
+# identities of expressions, which values do not test, so they are skipped). Two values are the same where `isequal`
+# says so, or `==` (`-0.0 + 0.0` is `0.0`, which `==` equates with `-0.0`; `NaN` is the same as itself by `isequal`).
+_bool(r) = r isa Bool ? r : nothing
+function _same(a, b)
+    i = try _bool(isequal(a, b)) catch; nothing end
+    i === true && return true
+    e = try _bool(a == b) catch; nothing end
+    (i === nothing && e === nothing) && return nothing
+    return e === true
+end
+_raises(f) = try f(); false catch; true end
+# the identities (`zero`, `one`) are laws where a value equals itself: an IEEE `NaN` does not (a complex number with a
+# `NaN` part multiplies to `NaN` parts)
+_reflexive(a) = (try _bool(a == a) catch; nothing end) !== false
+# whether a member's arithmetic is exact, so that associativity and distributivity are laws for it (traits §10.6): the
+# integers (modulo 2^n where `+` wraps), `Rational` of them, `Complex` of exact members. A float's is not.
+_exact_arithmetic(@nospecialize(T)) = T <: IntegerLike || T <: Rational || (T <: Complex && _exact_arithmetic(real(T)))
+_law!(out, X, x, ok, law, seen) = (ok === false && push!(out, LawFailure(X, x, law, seen)); out)
+
+function _laws_additive(@nospecialize(X), a, out)
+    z = zero(a)
+    typeof(z) === typeof(a) || return push!(out, LawFailure(X, a, "zero(a) is of a's type", string(typeof(z))))
+    s = a + z
+    typeof(s) === typeof(a) || return push!(out, LawFailure(X, a, "a + b is of a's type (the contract is same-type)", string(typeof(s))))
+    zt = try zero(typeof(a)) catch; nothing end
+    zt === nothing || _law!(out, X, a, _same(zt, z), "zero(T) == zero(a) at the member's type", string(zt))
+    _reflexive(a) || return out
+    _law!(out, X, a, _same(s, a), "zero(a) is the identity of +: a + zero(a) == a", string(s))
+    _law!(out, X, a, _same(a - z, a), "a - zero(a) == a", string(a - z))
+end
+function _laws_additive2(@nospecialize(X), a, b, out)
+    p = try a + b catch; return out end                   # (an overflow may raise: the laws hold where it returns)
+    q = try b + a catch; return out end
+    _law!(out, X, a, _same(p, q), "+ is commutative", string(a, " + ", b))
+    if _exact_arithmetic(typeof(a))
+        r = try (a + b) - b catch; return out end         # (an overflow may raise: the law holds where it returns)
+        _law!(out, X, a, _same(r, a), "(a + b) - b == a, where + is exact", string("with b = ", b, ": ", r))
+    end
+    return out
+end
+function _laws_additive3(@nospecialize(X), a, b, c, out)
+    _exact_arithmetic(typeof(a)) || return out
+    l = try (a + b) + c catch; return out end
+    r = try a + (b + c) catch; return out end
+    _law!(out, X, a, _same(l, r), "+ is associative, where it is exact", string("with ", b, ", ", c))
+end
+function _laws_arithmetic(@nospecialize(X), a, out)
+    o = one(a)
+    typeof(o) === typeof(a) || return push!(out, LawFailure(X, a, "one(a) is of a's type", string(typeof(o))))
+    _reflexive(a) && _law!(out, X, a, _same(a * o, a), "one(a) is the identity of *: a * one(a) == a", string(a * o))
+    z0 = try oftype(a, 0) catch; nothing end
+    z0 === nothing || _law!(out, X, a, _same(z0, zero(a)), "oftype(a, 0) == zero(a)", string(z0))
+    o1 = try oftype(a, 1) catch; nothing end
+    o1 === nothing || _law!(out, X, a, _same(o1, o), "oftype(a, 1) == one(a)", string(o1))
+    return out
+end
+function _laws_arithmetic2(@nospecialize(X), a, b, out)
+    p = try a * b catch; return out end
+    q = try b * a catch; return out end
+    _law!(out, X, a, _same(p, q), "* is commutative", string(a, " * ", b))
+end
+function _laws_arithmetic3(@nospecialize(X), a, b, c, out)
+    _exact_arithmetic(typeof(a)) || return out
+    l = try (a * b) * c catch; return out end
+    r = try a * (b * c) catch; return out end
+    _law!(out, X, a, _same(l, r), "* is associative, where it is exact", string("with ", b, ", ", c))
+    l = try a * (b + c) catch; return out end
+    r = try a * b + a * c catch; return out end
+    _law!(out, X, a, _same(l, r), "* distributes over +, where it is exact", string("with ", b, ", ", c))
+end
+function _laws_ordered2(@nospecialize(X), a, b, out)
+    n = count((isless(a, b), isless(b, a), isequal(a, b)))
+    n == 1 || push!(out, LawFailure(X, a, "exactly one of isless(a, b), isless(b, a), isequal(a, b) holds", string("with b = ", b, ": ", n)))
+    return out
+end
+function _laws_ordered3(@nospecialize(X), a, b, c, out)
+    (isless(a, b) && isless(b, c) && !isless(a, c)) &&
+        push!(out, LawFailure(X, a, "isless is transitive", string(a, " < ", b, " < ", c)))
+    return out
+end
+function _laws_bounded(@nospecialize(X), a, out)
+    lo, hi = typemin(a), typemax(a)
+    (typeof(lo) === typeof(a) && typeof(hi) === typeof(a)) ||
+        return push!(out, LawFailure(X, a, "typemin(a) and typemax(a) are of a's type", string(typeof(lo), ", ", typeof(hi))))
+    (isless(a, lo) || isless(hi, a)) && push!(out, LawFailure(X, a, "typemin(a) <= a <= typemax(a)", string(lo, ", ", hi)))
+    return out
+end
+function _laws_floatlike(@nospecialize(X), a, out)
+    _law!(out, X, a, isnan(a) == !(a == a), "isnan(a) == !(a == a)", string(isnan(a)))
+    e = eps(a)
+    typeof(e) === typeof(a) || return push!(out, LawFailure(X, a, "eps(a) is of a's type", string(typeof(e))))
+    # (finite by the contract's operations: equal to itself, and neither infinity, `typemax(a)` or `zero(a) - typemax(a)`)
+    m = typemax(a)
+    finite = a == a && !isequal(a, m) && !isequal(a, zero(a) - m)
+    finite && _law!(out, X, a, isless(zero(a), e), "eps(a) > zero(a) where a is finite", string(e))
+    (isnan(a) || !isless(m, a)) || push!(out, LawFailure(X, a, "no value is greater than typemax(a), its infinity, but NaN", string(m)))
+    _reflexive(a) && _law!(out, X, a, _same(a / one(a), a), "a / one(a) == a", string(a / one(a)))
+    _laws_floatlike_ieee(X, a, out)
+end
+function _laws_floatlike_ieee(@nospecialize(X), a, out)
+    o = try oftype(a, 1.0) catch; nothing end
+    o === nothing || _law!(out, X, a, _same(o, one(a)), "oftype(a, 1.0) == one(a)", string(o))
+    isnan(a) || _law!(out, X, a, !(abs(a) < zero(a)), "abs(a) is not below zero(a) where a is no NaN", string(abs(a)))
+    return out
+end
+function _laws_floatlike2(@nospecialize(X), a, b, out)
+    # IEEE `<` agrees with the order where neither is a `NaN`: `isless` but not equal (`-0.0 < 0.0` is false)
+    (isnan(a) || isnan(b)) || _law!(out, X, a, (a < b) == (isless(a, b) && !(a == b)), "a < b agrees with isless where neither is NaN", string("with b = ", b))
+    (isnan(a) || isnan(b)) || _law!(out, X, a, (a <= b) == (a < b || a == b), "a <= b is a < b or a == b", string("with b = ", b))
+    # (`/` of the same type, `*`'s inverse where nothing is lost: b * (a / b) == a is no law for a float)
+    q = a / b
+    typeof(q) === typeof(a) || push!(out, LawFailure(X, a, "a / b is of a's type", string(typeof(q))))
+    return out
+end
+function _laws_integerlike(@nospecialize(X), a, out)
+    for n in (-2, -1, 0, 1, 2, 7)
+        r = try oftype(a, n) catch; continue end          # (it may raise `InexactError`)
+        Int(r) == n || push!(out, LawFailure(X, a, "Int(oftype(a, n)) == n where it returns", string(n, " became ", r)))
+    end
+    # (mixed with an `Int` through promotion: the same value where `a + one(a)` does not wrap)
+    s1 = try a + one(a) catch; nothing end
+    (s1 === nothing || !isless(a, s1)) ||
+        _law!(out, X, a, a + 1 == s1, "a + 1 == a + one(a) where it does not wrap (mixed with an Int through promotion)", string(a + 1))
+    # `+` wraps at a member's width, or raises: at a bounded member, typemax(a) + one(a) is typemin(a) or a raise
+    if a isa Bounded
+        hi = typemax(a)
+        w = try hi + one(hi) catch; nothing end
+        (w === nothing || isequal(w, typemin(a))) ||
+            push!(out, LawFailure(X, a, "+ wraps at the member's width or raises: typemax(a) + one(a) is typemin(a)", string(w)))
+    end
+    # the laws of the integers over ℤ, for the members that do not wrap (no bound, or a raise at it): a successor is larger
+    nowrap = !(a isa Bounded) || _raises(() -> typemax(a) + one(a))
+    if nowrap
+        s = try a + one(a) catch; nothing end
+        s === nothing || isless(a, s) || push!(out, LawFailure(X, a, "isless(a, a + one(a)), over ℤ where + does not wrap", string(s)))
+    end
+    return out
+end
+function _laws_integerlike2(@nospecialize(X), a, b, out)
+    _law!(out, X, a, (a <= b) == !isless(b, a), "a <= b == !isless(b, a)", string("with b = ", b))
+    if !(a isa Bounded) || _raises(() -> typemax(a) + one(a))
+        # an order kept by +, over ℤ where + does not wrap
+        c = one(a)
+        l = try a + c catch; nothing end
+        r = try b + c catch; nothing end
+        (l === nothing || r === nothing || !isless(a, b) || isless(l, r)) ||
+            push!(out, LawFailure(X, a, "isless(a, b) implies isless(a + c, b + c), over ℤ where + does not wrap", string("with b = ", b)))
+    end
+    return out
+end
+# a member whose `==` is no `Bool` (a symbolic number): its results' types only, the contract being same-type
+function _laws_types(@nospecialize(X), @nospecialize(Y), a, out)
+    for (what, f) in ((Additive, () -> (a + a, a - a, zero(a))), (Arithmetic, () -> (a * a, one(a), oftype(a, 1))))
+        Y === what || continue
+        rs = try f() catch err; return push!(out, LawFailure(X, a, string("the operations of ", Y, " run"), sprint(showerror, err))) end
+        all(r -> typeof(r) === typeof(a), rs) ||
+            push!(out, LawFailure(X, a, string("the operations of ", Y, " return a's type"), join(map(r -> string(typeof(r)), rs), ", ")))
+    end
+    return out
+end
+# the laws of one sample, of two and of three, by trait; two and three samples of one type (the contract is same-type)
+const _NUMERIC_LAWS = Any[(Additive, _laws_additive, _laws_additive2, _laws_additive3),
+                          (Arithmetic, _laws_arithmetic, _laws_arithmetic2, _laws_arithmetic3),
+                          (Comparable, nothing, _laws_ordered2, _laws_ordered3),
+                          (Bounded, _laws_bounded, nothing, nothing),
+                          (FloatLike, _laws_floatlike, _laws_floatlike2, nothing),
+                          (IntegerLike, _laws_integerlike, _laws_integerlike2, nothing)]
+function _numeric_laws!(out, @nospecialize(X), samples)
+    groups = IdDict{Any,Vector{Any}}()
+    for x in samples
+        x isa X || continue
+        push!(get!(() -> Any[], groups, typeof(x)), x)
+    end
+    for (T, xs) in groups
+        xs = xs[1:min(end, 12)]
+        for (Y, one1, two, three) in _NUMERIC_LAWS
+            (X <: Y && T <: Y) || continue
+            # a member whose comparison is no `Bool` (a symbolic number): its laws are identities of expressions
+            if _bool(try xs[1] == xs[1] catch; nothing end) === nothing && Y !== Comparable
+                foreach(a -> _laws_types(X, Y, a, out), xs)
+                continue
+            end
+            try
+                one1 === nothing || foreach(a -> one1(X, a, out), xs)
+                two === nothing || for a in xs, b in xs; two(X, a, b, out); end
+                three === nothing || for a in xs, b in xs, c in xs; three(X, a, b, c, out); end
+            catch err
+                push!(out, LawFailure(X, xs[1], string("the laws of ", Y, " run"), sprint(showerror, err)))
+            end
+        end
+    end
+    return out
+end
+
 const _LAWS = Any[(Iterable, _laws_iterable), (Reiterable, _laws_reiterable), (HasTLength, _laws_hastlength),
                   (Indexable, _laws_indexable), (MutableIndexable, _laws_mutableindexable), (Resizable, _laws_resizable),
                   (Keyed, _laws_keyed)]
@@ -157,11 +353,18 @@ The laws of the trait `X` and of its supertraits over sample values (traits §10
 items' and states' types and Base's trait functions (`Iterable`); repetition (`Reiterable`); `length`'s count and type, and
 a finite `IteratorSize` (`HasTLength`); each position read (`Indexable`); a write that reads back (`MutableIndexable`);
 `push!` and `resize!` on a copy (`Resizable`); each iterated pair read back by key (`Keyed`); for `ConvertsTo{T}`, a `T`
-or a raise, lossless under `isequal` where it returns, and the identity. A sample that is no member of `X` is a failure. Empty where every
+or a raise, lossless under `isequal` where it returns, and the identity. The numeric hierarchy's, over the samples of one
+type: same-type results, `zero` and `one` the identities, `+` and `*` commutative, and associative and distributive where
+the member's arithmetic is exact (`Additive`, `Arithmetic`); exactly one of `isless(a, b)`, `isless(b, a)`,
+`isequal(a, b)`, `isless` transitive (`Comparable`); `typemin(a) <= a <= typemax(a)` (`Bounded`); `isnan`, `eps` and
+`typemax` as the infinity (`FloatLike`); `Int(oftype(a, n)) == n`, `<=` by the order, `+` wrapping at the width or
+raising, and the laws over ℤ for a member that does not wrap (`IntegerLike`). A member whose `==` is no `Bool` (a
+symbolic number) is tested for its types only. A sample that is no member of `X` is a failure. Empty where every
 law holds over the samples.
 """
 function check_laws(@nospecialize(X), samples)
     out = LawFailure[]
+    any(Y -> X <: Y, (Additive, Comparable, Bounded)) && _numeric_laws!(out, X, samples)
     for x in samples
         if !(x isa X)
             push!(out, LawFailure(X, x, "the sample is a member", string(typeof(x), " is no member of ", X)))

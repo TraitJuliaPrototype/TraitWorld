@@ -252,7 +252,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     back = IdDict{Any,Any}()                      # a stand-in => the variable it stands for
     implicit = TypeVar[]
     for v in cs.vars
-        v.kind in (:open, :under) || continue
+        v.kind in (:open, :under, :member) || continue
         i = findfirst(w -> string(w.name) == v.name, wvars)
         back[v.standin] = i === nothing ? v : wvars[i]
     end
@@ -264,7 +264,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
                 x = back[T]
                 x isa TypeVar && return x
                 return get!(named, x) do
-                    tv = TypeVar(Symbol("A", length(named) + 1), x.kind === :under ? x.bound : Any)
+                    tv = TypeVar(Symbol("A", length(named) + 1), x.kind in (:under, :member) ? x.bound : Any)
                     push!(implicit, tv); tv
                 end
             end
@@ -302,7 +302,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     wh = isempty(allvars) ? "" : string(" where {", join([v.ub === Any ? string(v.name) : string(v.name, " <: ", ts(v.ub)) for v in allvars], ", "), "}")
     text = string(fname, "(", join(args, ", "), ")::", ts(R), wh)
     note = ""
-    if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under), cs.vars)
+    if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under, :member), cs.vars)
         note = string("the result, ", ts(R), ", names none of the method's variables: a concrete type promised for every one")
     end
     !isempty(Base.kwarg_decl(m)) &&

@@ -66,19 +66,20 @@ function _default_method(@nospecialize(f), mod::Module, nargs::Int)
     return best
 end
 
-# A trait's operations for the compiler (compiler §4.1): each entry `(f, sig, rt, default, vars)` with the
-# signature and result in the variables `vars`, wrapped in those that occur. Written once, at the declaration.
+# A trait's operations for the compiler (compiler §4.1): each entry `(f, sig, rt, default, vars, mark)` with the
+# signature and result in the variables `vars`, wrapped in those that occur, and the positions typed `Self` (bit 0 the
+# result, bit i the i-th argument). Written once, at the declaration.
 function _set_operations!(@nospecialize(X), entries::Vector{Any})
     out = Any[]
     for e in entries
         e === nothing && continue
-        f, sig, rt, default, vars = e
+        f, sig, rt, default, vars, mark = e
         (rt isa Type || rt isa TypeVar) || continue
         for v in reverse(vars)
             v isa TypeVar || continue
             any(w -> w === v, _free_vars(sig)) && (sig = UnionAll(v, sig))
         end
-        push!(out, Core.svec(f, sig, rt, default))
+        push!(out, Core.svec(f, sig, rt, default, mark::Int))
     end
     ccall(:jl_set_contract_operations, Cvoid, (Any, Any), X, Core.svec(out...))
     return nothing
