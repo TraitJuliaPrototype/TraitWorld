@@ -14,6 +14,14 @@ function set_methods(@nospecialize(X))
     return ms isa Vector ? ms : Any[]
 end
 
+# whether a pair in `out` has the first element `T` (a loop: a closure capturing the type `T` would be compiled for each)
+function _has_first(out, @nospecialize(T))
+    for p in out
+        p.first == T && return true
+    end
+    return false
+end
+
 """
 The compile requests for `S` as a member of the trait instance `inst` (traits §16): each a signature,
 with the trait argument's bit where the request is for a method at the set (`0` for an operation's
@@ -35,10 +43,10 @@ function ahead_requests(@nospecialize(inst), @nospecialize(S))
             tt = _call_types(c, op, env, S)
             tt === nothing && continue
             T = Tuple{Core.Typeof(op.f), (tt::Type{<:Tuple}).parameters...}
-            Base.isdispatchtuple(T) && !any(p -> p.first == T, out) && push!(out, T => UInt32(0))
+            Base.isdispatchtuple(T) && !_has_first(out, T) && push!(out, T => UInt32(0))
             # and the pointer a split's table makes for S at the operation's call (compiler §7.3)
             P = _split_target_sig(c, op, env, S, tt)
-            P === nothing || any(p -> p.first == P, out) || push!(out, P => UInt32(0))
+            P === nothing || _has_first(out, P) || push!(out, P => UInt32(0))
         end
     end
     return out

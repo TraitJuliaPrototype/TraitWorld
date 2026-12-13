@@ -112,12 +112,34 @@ function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
     (isempty(ops) && isempty(sigs)) && return nothing
     combos = _combinations(wts)
     combos === nothing && return nothing
+    # (loops, not closures: a closure capturing `tt` is a type of its own for each call's types, and the function it is
+    # passed to would be compiled again for each; tools/closure_types)
     for c in combos
         tt = try Tuple{F, c...} catch; continue end
-        any(e -> (try CC.operation_entry_result(e::Core.SimpleVector, tt) !== nothing catch; false end), ops) && continue
-        any(S -> (try tt <: S catch; false end), sigs) || return tt
+        _within_entries(ops, tt) && continue
+        _within_sigs(sigs, tt) || return tt
     end
     return nothing
+end
+function _within_entries(ops::Vector{Any}, @nospecialize(tt))
+    for e in ops
+        r = try CC.operation_entry_result(e::Core.SimpleVector, tt) catch; nothing end
+        r === nothing || return true
+    end
+    return false
+end
+function _within_sigs(sigs::Vector{Any}, @nospecialize(tt))
+    for S in sigs
+        (try tt <: S catch; false end) && return true
+    end
+    return false
+end
+# whether a narrowed branch of the variable `k` at the value `val` is among the jobs (a loop: `val` is a type)
+function _has_job(jobs, k::Int, @nospecialize(val))
+    for jb in jobs
+        (jb[3] == k && isequal(jb[2], val)) && return true
+    end
+    return false
 end
 
 # whether a set an argument is known by (a set's value, or a stand-in under a set) has an operation's entry for the
@@ -135,6 +157,10 @@ function _set_entries_at(@nospecialize(F), wts::Vector{Any})
     end
     return false
 end
+
+# a use the boundary pass records (the call's types `tt` an argument, not captured by a local function: a closure that
+# captures a type value is a type of its own for each value, compiled again for each; tools/closure_types)
+_add_use!(st, m, line, mi, sk, @nospecialize(tt), rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
 
 function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vector{Any}, sv)
     sv isa CC.InferenceState || return
@@ -170,7 +196,6 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     end
     F = _callee_type(f)          # (a type called as a constructor: `Type{f}`, whose declared signatures are its own)
     tt = try Tuple{F, wts...} catch; nothing end
-    add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
     callform = _callform(Tuple{F, wts...})
     # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16). An
     # operation is a function with an entry in a set an argument is known by (a set's value, a stand-in under a set),
@@ -179,7 +204,7 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     if isop || _has_declared(F)
         bad = _outside_declarations(f, wts, isop)
         bad === nothing && return
-        add!(16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
+        _add_use!(st, m, line, mi, sk, tt, 16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
             isop && any(w -> w isa UnionAll, wts) ? ": its values may come from two values of a trait with an open parameter, each of a type of its own; a method at the trait with its parameter (`f(c::X{T}) where {T}`) opens one value" : "",
             ", in ", loc))
         return
@@ -218,7 +243,7 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     base = owner !== nothing && (owner === Base || owner === Core || _within_module(owner, Base) || _is_stdlib(owner))
     if any(c -> c === :set, classes)
         # rule 13: a value known by its trait passed to a function outside its contract
-        add!(13, :fault, string(callform, " passes a value known by its trait to `", f isa Function ? nameof(f) : f,
+        _add_use!(st, m, line, mi, sk, tt, 13, :fault, string(callform, " passes a value known by its trait to `", f isa Function ? nameof(f) : f,
             "`: no operation of its trait, no declared signature, not owner-only. A member's owner may add a method of it ",
             "that this check cannot see. Make it an operation, declare it, or keep it internal; in ", loc))
         return
@@ -228,9 +253,9 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     # and is listed; a call that needs a method the variable has not is a "no method" there, the package's by rule 15's
     # stand-in clause, or a call that only raises at the stand-in (rule 7)
     if base && !st.strict_base
-        add!(14, :rests_on, string("Base's `", f isa Function ? nameof(f) : f, "` at ", callform, " in ", loc))
+        _add_use!(st, m, line, mi, sk, tt, 14, :rests_on, string("Base's `", f isa Function ? nameof(f) : f, "` at ", callform, " in ", loc))
     else
-        add!(14, :fault, string(callform, " passes a value whose type holds an open variable to `",
+        _add_use!(st, m, line, mi, sk, tt, 14, :fault, string(callform, " passes a value whose type holds an open variable to `",
             f isa Function ? nameof(f) : f, "`, whose result is not declared in terms of it; in ", loc))
     end
     return
@@ -869,7 +894,7 @@ function _walk_and_narrow!(c::MethodCheck, m::Method, vars::Vector{StandInVar}, 
                 w2 = string(isempty(where_) ? "" : string(where_, ", "), vars[v].name, " is ",
                             uo === nothing ? _tstr(val) : string("a subtype of ", uo[1]))
                 # (one branch per variable and value: two tests that narrow alike are one reading)
-                any(jb -> jb[3] == k && isequal(jb[2], val), jobs) || push!(jobs, (what, val, k, ov, string(what, " → ", _tstr(val)), w2))
+                _has_job(jobs, k, val) || push!(jobs, (what, val, k, ov, string(what, " → ", _tstr(val)), w2))
             end
         end
         # the narrowed branches of this level, checked in one closed check (batching 1)
