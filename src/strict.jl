@@ -16,12 +16,15 @@ function strict!(on::Bool = true)
     return nothing
 end
 
-"A pirate's membership (traits §12.2), as `PirateError` names it: the trait, the member, the declaring module."
+"""A pirate's membership (traits §12.2), as `PirateError` names it: the trait, the member, the declaring module; and, where
+the pair is made through a set the trait written joins (traits §12.1), the trait written."""
 struct PirateMembership
     trait::Any
     member::Any
     mod::Module
+    written::Any
 end
+PirateMembership(@nospecialize(trait), @nospecialize(member), mod::Module) = PirateMembership(trait, member, mod, nothing)
 
 """
     PirateError
@@ -73,8 +76,10 @@ end
 function Base.showerror(io::IO, e::PirateError)
     m = e.method
     if m isa PirateMembership
-        print(io, "PirateError: strict mode refuses the membership of `", _short(m.member, 40), "` in `", _short(m.trait, 40),
-              "`, declared by ", _owner_name(e.definer), ".\n  It would change ", _fact_text(e.sig),
+        print(io, "PirateError: strict mode refuses the membership of `", _short(m.member, 40), "` in `", _short(m.trait, 40), "`")
+        m.written === nothing ||
+            print(io, ", made by `@implement ", _short(m.written, 40), "` (a set it joins: a declaration makes a pair for each)")
+        print(io, ", declared by ", _owner_name(e.definer), ".\n  It would change ", _fact_text(e.sig),
               ", which code compiled by facts relies on (in `", _code_name(e.caller), "`).\n  ",
               _owner_name(e.definer), " owns neither the trait nor the type (a pirate's membership). ",
               "The trait's owner or the type's owner declares it, a foreign pair in the trait owner's package extension; ",
@@ -381,7 +386,15 @@ finds (`_STRICT_MISSES`) is undone as a method's is, the membership taken back, 
 function _declare_pirate!(@nospecialize(member), @nospecialize(inst), mod::Module, @nospecialize(by),
                           receiver::Symbol, @nospecialize(X))
     definer = owner(mod)
-    pm = PirateMembership(bare(X), member, mod)
+    # the pair refused: the one written, or the first a set it joins makes (traits §12.1)
+    pm = if owns(definer, _type_owner(bare(X))) || owns(definer, _type_owner(member))
+        jp = _pirate_joined_pairs(mod, X, member)
+        isempty(jp) ? PirateMembership(bare(X), member, mod) : PirateMembership(jp[1][2], jp[1][1], mod, bare(X))
+    else
+        PirateMembership(bare(X), member, mod)
+    end
+    # the warning's text, taken before the declaration: after it, a joined pair holds and the text would name none
+    what = _pirate_membership_text(mod, X, member)
     msig = ccall(:jl_membership_method_sig, Any, (Any, Any), member, inst)
     v = _membership_violation(mod, member, inst, msig)
     v === nothing || throw(PirateError(pm, definer, v[1], v[2], false))
@@ -393,7 +406,7 @@ function _declare_pirate!(@nospecialize(member), @nospecialize(inst), mod::Modul
         rethrow()
     end
     log = _strict_log_stop!()
-    _warn_pirate_membership(_pirate_membership_text(mod, X, member))
+    _warn_pirate_membership(what)
     v = log isa Vector ? _strict_log_hit(log, definer) : nothing
     if v !== nothing
         # the miss is undone as a method's is: the membership taken back (traits §5.13), then refused
@@ -426,10 +439,38 @@ function _image_membership(m::Method)
     member = pm isa TypeVar ? wrap(getfield(pm, :ub)) : wrap(pm)
     return (member, px)
 end
+# a membership's method's member and set instance (the pattern's variables existential in the set instance)
+function _image_pair(m::Method)
+    member, px = _image_membership(m)
+    return (member, Base.rewrap_unionall(px, m.sig))
+end
+
 function _membership_method_pirate(m::Method)
     b = Base.unwrap_unionall(m.sig)::DataType
     definer = owner(m.module)
-    return !(owns(definer, _type_owner(bare(_sig_arg(b.parameters[2])))) || owns(definer, _type_owner(_sig_arg(b.parameters[3]))))
+    X = bare(_sig_arg(b.parameters[2]))
+    owns(definer, _type_owner(X)) || owns(definer, _type_owner(_sig_arg(b.parameters[3]))) || return true
+    # the pairs it makes beyond the one written (traits §12.1), at the instance, their holding asked in the world before
+    # the membership's; an image's method not yet activated is asked by the image hook's own path (`_image_joined_pirate`)
+    pw = m.primary_world
+    (pw == typemax(UInt) || pw <= 1) && return false
+    member, Xi = _image_pair(m)
+    return !isempty(_pirate_joined_pairs(m.module, Xi, member, pw - 1))
+end
+
+# The pirate's pair a membership's method makes, as `PirateMembership` names it: the pair written, or the first pair made
+# through a set its set joins (traits §12.1), its holding asked in the world before the method's
+function _membership_method_pm(m::Method)
+    b = Base.unwrap_unionall(m.sig)::DataType
+    X = _sig_arg(b.parameters[2]); S = _sig_arg(b.parameters[3])
+    definer = owner(m.module)
+    pw = m.primary_world
+    if (owns(definer, _type_owner(bare(X))) || owns(definer, _type_owner(S))) && pw != typemax(UInt) && pw > 1
+        member, Xi = _image_pair(m)
+        jp = _pirate_joined_pairs(m.module, Xi, member, pw - 1)
+        isempty(jp) || return PirateMembership(jp[1][2], jp[1][1], m.module, bare(X))
+    end
+    return PirateMembership(X, S, m.module)
 end
 
 "Strict mode's part of the definition hook: before the method is visible, the walk; after, the log."
@@ -447,20 +488,61 @@ function _strict_on_definition(m::Method, after::Bool)
 end
 
 "Strict mode's part of the image hook: the image's methods that would win at a fact, left inactive."
+# An image's memberships, not in force while its hook runs (compiler §9): method, member, set instance, ... for each of
+# its membership methods (the instance in the pattern's variables, as an entry keeps it), which the rule on pairs reads
+# beside the entries in force (traits §12.1)
+function _image_pending(ms::Vector{Any})
+    out = Any[]
+    for m in ms
+        (m isa Method && _is_membership_method(m)) || continue
+        member, px = _image_membership(m)
+        push!(out, m)
+        push!(out, member)
+        push!(out, px)
+    end
+    return out
+end
+
+# For an image's membership whose pair written is owned: the first pair it makes beyond it (the member in each set its
+# set joins; a trait's members in its set and in those), by the entries in force and the image's others, that neither
+# side's owner declares and that does not hold already by the declarer's dependency closure (traits §12.1); `nothing`
+# where there is none.
+function _image_joined_pirate(m::Method, pending::Vector{Any})
+    extra = Any[]
+    for k in 1:3:length(pending)-2
+        pending[k] === m && continue
+        push!(extra, pending[k+1])
+        push!(extra, pending[k+2])
+    end
+    member, Xi = _image_pair(m)
+    jp = _pirate_joined_pairs(m.module, Xi, member, typemax(UInt), extra)
+    return isempty(jp) ? nothing : jp[1]
+end
+
 function _strict_image_refusals(ms::Vector{Any})
     STRICT[] || return Any[]
     out = Any[]
+    pending = nothing
     for m in ms
         m isa Method || continue
         if _is_membership_method(m)
             # an image's membership (compiler §5.6): a pirate's that would change code compiled by facts
-            # is refused; the runtime refuses the entry whose method stays inactive (compiler §9)
-            _membership_method_pirate(m) || continue
-            member, inst = _image_membership(m)
-            v = _membership_violation(m.module, member, inst, m.sig)
-            v === nothing && continue
+            # is refused; the runtime refuses the entry whose method stays inactive (compiler §9). A pair it makes
+            # through a set its set joins is asked too (traits §12.1)
             b = Base.unwrap_unionall(m.sig)::DataType
-            pm = PirateMembership(_sig_arg(b.parameters[2]), _sig_arg(b.parameters[3]), m.module)
+            if _membership_method_pirate(m)
+                member, inst = _image_membership(m)
+                v = _membership_violation(m.module, member, inst, m.sig)
+                pm = PirateMembership(_sig_arg(b.parameters[2]), _sig_arg(b.parameters[3]), m.module)
+            else
+                pending === nothing && (pending = _image_pending(ms))
+                jp = _image_joined_pirate(m, pending::Vector{Any})
+                jp === nothing && continue
+                M, Y = jp
+                v = _membership_violation(m.module, M, Y, ccall(:jl_membership_method_sig, Any, (Any, Any), M, Y))
+                pm = PirateMembership(Y, M, m.module, _sig_arg(b.parameters[2]))
+            end
+            v === nothing && continue
             _runtime_site(() -> @error sprint(showerror, PirateError(pm, owner(m.module), v[1], v[2], false)) * "\n  (the image's membership is refused)")
             push!(out, m)
             continue

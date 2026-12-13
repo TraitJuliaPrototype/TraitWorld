@@ -335,17 +335,22 @@ end
 
 _owner_name(@nospecialize(o)) = o === :Julia ? "Julia" : string(o)
 
-# A membership is declared by the trait's owner or the type's owner (traits §12.1); one in a package
-# extension names each of its triggers. Returns whether the membership is a pirate's (traits §12.2):
-# one by neither owner. It behaves as a pirate's method: refused in a scope that declares `no_pirates`,
-# followed elsewhere with a warning, and under strict mode refused where it would change code compiled
-# by facts (`_declare_pirate!`).
+# A membership is declared by the trait's owner or the type's owner (traits §12.1), for every pair it makes, at the
+# instances it names: the member in the set written and in each set that set joins, and, for a trait declared a member,
+# each of its members by the entries in force in those sets; a pair other than the one written may hold already, by a
+# declaration in the declarer's dependency closure. One in a package extension names each of its triggers.
+# Returns whether the membership is a pirate's (traits §12.2): a pair made by neither owner. It behaves as a pirate's
+# method: refused in a scope that declares `no_pirates`, followed elsewhere with a warning, and under strict mode refused
+# where it would change code compiled by facts (`_declare_pirate!`).
 function _check_membership_owner(mod::Module, @nospecialize(X), @nospecialize(member))
     definer = owner(mod)
     to = _type_owner(bare(X))
     mo = _type_owner(member)
-    if !(owns(definer, to) || owns(definer, mo))
-        what = _pirate_membership_text(mod, X, member)
+    written = !(owns(definer, to) || owns(definer, mo))
+    jp = written ? Tuple{Any,Any}[] : _pirate_joined_pairs(mod, X, member)
+    if written || !isempty(jp)
+        what = _pirate_membership_text(mod, X, member, jp)
+        _log_pirate_pair(written ? "written" : "joined", what)
         _no_pirates(mod) && throw(OwnershipError(what * ": a pirate's membership, and the scope declares `no_pirates`. " *
             "The trait's owner or the type's owner declares it, a foreign pair in the trait owner's package extension"))
         STRICT[] || _warn_pirate_membership(what)
@@ -362,10 +367,310 @@ function _check_membership_owner(mod::Module, @nospecialize(X), @nospecialize(me
     return false
 end
 
-function _pirate_membership_text(mod::Module, @nospecialize(X), @nospecialize(member))
-    return "@implement $(bare(X)) $member in $mod: $(_owner_name(owner(mod))) owns neither the trait " *
-        "(owned by $(_owner_name(_type_owner(bare(X))))) nor the type (owned by $(_owner_name(_type_owner(member))))"
+# The pair log (a tool for counting what the rule on pairs refuses, traits §12.1): with `JULIA_TW_PAIR_LOG=<file>`, one
+# line per pirate's membership declared, in a session or while an image is written: its kind (`written`: the pair
+# written; `joined`: a pair beyond it, the member in a set the trait joins or a trait's member) and its text.
+function _log_pirate_pair(kind::String, what::String)
+    f = get(ENV, "JULIA_TW_PAIR_LOG", "")
+    isempty(f) && return nothing
+    _runtime_site() do
+        open(f, "a") do io
+            println(io, kind, "\t", replace(what, '\n' => ' '))
+        end
+    end
+    return nothing
 end
+
+function _pirate_membership_text(mod::Module, @nospecialize(X), @nospecialize(member),
+                                 jp::Union{Nothing,Vector{Tuple{Any,Any}}} = nothing)
+    definer = owner(mod)
+    owns(definer, _type_owner(bare(X))) || owns(definer, _type_owner(member)) ||
+        return "@implement $(bare(X)) $member in $mod: $(_owner_name(definer)) owns neither the trait " *
+            "(owned by $(_owner_name(_type_owner(bare(X))))) nor the type (owned by $(_owner_name(_type_owner(member))))"
+    # the pair written is owned; a pair it makes beyond it is not (traits §12.1)
+    parts = String[]
+    for (M, S) in (jp === nothing ? _pirate_joined_pairs(mod, X, member) : jp)
+        push!(parts, "$M a member of $S (owned by $(_owner_name(_type_owner(S)))), and $M is owned by " *
+            "$(_owner_name(_type_owner(M)))")
+    end
+    return "@implement $(bare(X)) $member in $mod makes " * join(parts, "; ") * ": $(_owner_name(definer)) owns " *
+        "neither side of " * (length(parts) == 1 ? "that pair" : "those pairs") * " (a declaration makes a pair for the " *
+        "set written and for each set it joins, and a trait declared a member makes one for each of its members), " *
+        "and none holds already by a package $(_owner_name(definer)) depends on"
+end
+
+# The rule on pairs (traits §12.1). A declaration `@implement X P` makes the pair written, (P, X), and these, at the
+# instances it names: (P, Z) for each set instance Z that X is under; and for a trait P (traits §5.9), (Q, X) and (Q, Z)
+# for each member Q under P by the entries in force (a type, a family, a closed abstract type, a subset), at the part of
+# it under P. A pair other than the one written is a pirate's where the declarer owns neither side and the pair does not
+# hold already by a declaration in the declarer's dependency closure (`_dep_closure`).
+
+_entry_live(en::Core.MembershipEntry, w::UInt) = getfield(en, :min_world) <= w <= getfield(en, :max_world)
+
+# The set instance an entry gives the types `T` of its member pattern: the pattern's variables bound by `T`, those `T`
+# leaves free kept as existentials; `Union{}` where `T` is not under the pattern
+function _instance_at(@nospecialize(T), @nospecialize(member), @nospecialize(inst))
+    both = Base.rewrap_unionall(Tuple{Base.unwrap_unionall(member), inst}, member)
+    r = typeintersect(Tuple{T, Any}, both)
+    b = Base.unwrap_unionall(r)
+    (b isa DataType && length(b.parameters) == 2) || return Union{}
+    return Base.rewrap_unionall(b.parameters[2], r)
+end
+
+# The part of an entry's member pattern whose set instance is under the set instance `S`; `Union{}` where none is
+function _member_at(@nospecialize(S), @nospecialize(member), @nospecialize(inst))
+    both = Base.rewrap_unionall(Tuple{Base.unwrap_unionall(member), inst}, member)
+    r = typeintersect(Tuple{Any, S}, both)
+    b = Base.unwrap_unionall(r)
+    (b isa DataType && length(b.parameters) == 2) || return Union{}
+    return Base.rewrap_unionall(b.parameters[1], r)
+end
+
+function _in_types(v::Vector{Any}, @nospecialize(t))
+    for x in v
+        (x === t || ccall(:jl_types_equal, Cint, (Any, Any), x, t) != 0) && return true
+    end
+    return false
+end
+
+function _in_owners(v::Vector{Any}, @nospecialize(o))
+    for x in v
+        x === o && return true
+    end
+    return false
+end
+
+function _in_names(v::Vector{Core.TypeName}, t::Core.TypeName)
+    for x in v
+        x === t && return true
+    end
+    return false
+end
+
+# The type names whose entries can put `T` under a set: a set's own; a type value's `Type{S}` (traits §3.1), `S`'s; a
+# type's or a family's own and its declared supertypes' (an entry at a closed abstract type covers its subtypes)
+function _entry_homes(@nospecialize(T))
+    out = Core.TypeName[]
+    b = Base.unwrap_unionall(T)
+    b isa DataType || return out
+    if b.name === (Base.unwrap_unionall(Type)::DataType).name && length(b.parameters) == 1
+        s = Base.unwrap_unionall(b.parameters[1])
+        s isa DataType && push!(out, s.name)
+        return out
+    end
+    d = b
+    while true
+        push!(out, d.name)
+        istrait(d) && break
+        d === Any && break
+        d = supertype(d)
+    end
+    return out
+end
+
+# The set instances `T` is under, at the instance, by the entries in force in world `w` whose declarer's owner is in
+# `closure` (`nothing`: every declarer), with `extra`'s pending entries (an image's, not yet in force: member, instance,
+# member, instance, ...): `T`'s own entries, its declared supertypes', then each set's set-in-set entries
+function _sets_over(@nospecialize(T), w::UInt, closure::Union{Nothing,Vector{Any}}, extra::Vector{Any})
+    out = Any[]
+    todo = Any[T]
+    while !isempty(todo) && length(out) < 64
+        S = pop!(todo)
+        for tn in _entry_homes(S)
+            list = getfield(tn, :memberships)::Core.SimpleVector
+            for k in 1:length(list)
+                en = list[k]::Core.MembershipEntry
+                _entry_live(en, w) || continue
+                closure === nothing || _in_owners(closure, owner(getfield(en, :declarer)::Module)) || continue
+                m = getfield(en, :member)
+                S <: m || continue
+                Z = _instance_at(S, m, getfield(en, :instance))
+                (Z === Union{} || _in_types(out, Z)) && continue
+                push!(out, Z)
+                push!(todo, Z)
+            end
+        end
+        for k in 1:2:length(extra)-1
+            m = extra[k]
+            S <: m || continue
+            Z = _instance_at(S, m, extra[k+1])
+            (Z === Union{} || _in_types(out, Z)) && continue
+            push!(out, Z)
+            push!(todo, Z)
+        end
+    end
+    return out
+end
+
+_is_kept_form(@nospecialize(P)) = (b = Base.unwrap_unionall(P); b isa DataType && b.name in _KEPT_NAMES)
+
+# The members under the set instance `Y` by the entries in force in world `w` (with `extra`'s): the entries naming `Y`,
+# at the part of their pattern under `Y`, and through each subset among them, the entries naming it. A set's kept forms
+# are its own declaration (compiler §4.3) and are left out.
+function _members_under(@nospecialize(Y), w::UInt, extra::Vector{Any})
+    out = Any[]
+    todo = Any[Y]
+    seen = Any[]
+    while !isempty(todo) && length(seen) < 64
+        S = pop!(todo)
+        _in_types(seen, S) && continue
+        push!(seen, S)
+        Sn = (Base.unwrap_unionall(S)::DataType).name
+        list = ccall(:jl_set_entries_at, Any, (Any,), S)::Vector{Any}
+        for k in 1:length(list)
+            en = list[k]::Core.MembershipEntry
+            _entry_live(en, w) || continue
+            P = _member_at(S, getfield(en, :member), getfield(en, :instance))
+            (P === Union{} || _is_kept_form(P) || _in_types(out, P)) && continue
+            push!(out, P)
+            istrait(P) && push!(todo, P)
+        end
+        for k in 1:2:length(extra)-1
+            ib = Base.unwrap_unionall(extra[k+1])
+            (ib isa DataType && ib.name === Sn) || continue
+            P = _member_at(S, extra[k], extra[k+1])
+            (P === Union{} || _is_kept_form(P) || _in_types(out, P)) && continue
+            push!(out, P)
+            istrait(P) && push!(todo, P)
+        end
+    end
+    return out
+end
+
+# Whether the pair (M, Z) holds already by a declaration in `closure` (traits §12.1): Z is reached from M by entries
+# whose declarers' owners are in the closure, in world `w`, with `extra`'s (the declarer's own image)
+function _holds_by(@nospecialize(M), @nospecialize(Z), w::UInt, closure::Vector{Any}, extra::Vector{Any})
+    Zb = Base.unwrap_unionall(Z)
+    Zb isa DataType || return false
+    for R in _sets_over(M, w, closure, extra)
+        Rb = Base.unwrap_unionall(R)
+        (Rb isa DataType && Rb.name === Zb.name) || continue
+        R <: Z && return true
+    end
+    return false
+end
+
+# A package's dependencies, by its root module: its Project.toml's `deps` (an extension's: its parent and its triggers)
+# as loaded; fixed once the package is, so kept, but not while an image is written (the store would go into the image)
+const _PKG_DEPS = IdDict{Module,Vector{Any}}()
+function _package_deps(r::Module)
+    c = get(_PKG_DEPS, r, nothing)
+    c === nothing || return c
+    deps = _runtime_site(_read_package_deps, r)::Vector{Any}
+    ccall(:jl_generating_output, Cint, ()) == 0 && (_PKG_DEPS[r] = deps)
+    return deps
+end
+function _read_package_deps(r::Module)
+    deps = Any[]
+    id = Base.PkgId(r)
+    v = get(Base.EXT_PRIMED, id, nothing)                  # extension => [parent, triggers...]
+    if v !== nothing
+        for q in v
+            m = get(Base.loaded_modules, q, nothing)
+            m === nothing || push!(deps, m)
+        end
+        return deps
+    end
+    d = pkgdir(r)
+    d === nothing && return deps
+    for f in ("JuliaProject.toml", "Project.toml")
+        p = joinpath(d, f)
+        isfile(p) || continue
+        ds = get(Base.parsed_toml(p), "deps", nothing)
+        if ds isa AbstractDict
+            for (name, uuid) in ds
+                (name isa String && uuid isa String) || continue
+                m = get(Base.loaded_modules, Base.PkgId(Base.UUID(uuid), name), nothing)
+                m === nothing || push!(deps, m)
+            end
+        end
+        break
+    end
+    return deps
+end
+
+# The modules a module at the prompt imports or uses
+function _bound_modules(m::Module)
+    out = Any[]
+    for u in ccall(:jl_module_usings, Any, (Any,), m)::Vector{Any}
+        u isa Module && push!(out, u)
+    end
+    _runtime_site(_imported_modules!, out, m)
+    return out
+end
+function _imported_modules!(out::Vector{Any}, m::Module)
+    for n in names(m; all = true, imported = true)
+        isdefined(m, n) || continue
+        v = getglobal(m, n)
+        v isa Module && v !== m && push!(out, v)
+    end
+    return out
+end
+
+"""
+The owners whose declarations a pair may hold already by (traits §12.1): Julia, the declarer's owner, and what the
+declarer depends on, transitively. A package's dependencies are its Project.toml's (an extension's: its parent and its
+triggers); a module at the prompt's, the modules it imports or uses. The same at the package's precompile and at each
+load, whatever else is loaded.
+"""
+function _dep_closure(mod::Module)
+    out = Any[:Julia]
+    _deps_into!(out, mod, Module[])
+    return out
+end
+function _deps_into!(out::Vector{Any}, mod::Module, seen::Vector{Module})
+    r = Base.moduleroot(mod)
+    key = r === Main ? owner(mod) : r
+    key isa Module || return out
+    for x in seen
+        x === key && return out
+    end
+    push!(seen, key)
+    o = owner(mod)
+    _in_owners(out, o) || push!(out, o)
+    o === :Julia && return out
+    if r === Main
+        for v in _bound_modules(key::Module)
+            _deps_into!(out, v::Module, seen)
+        end
+    else
+        for v in _package_deps(r)
+            _deps_into!(out, v::Module, seen)
+        end
+    end
+    return out
+end
+
+# The pairs (member, set) a declaration of `member` in `X` by `mod` makes beyond the one written, that `mod`'s owner owns
+# neither side of and that do not hold already by its dependency closure (traits §12.1). The sets and a trait's members
+# are taken in the latest world (with `extra`, an image's pending entries); a pair's holding is asked in the world
+# `before` (the world before a membership's method began, asked after it), or in the latest, asked before it.
+function _pirate_joined_pairs(mod::Module, @nospecialize(X), @nospecialize(member), before::UInt = typemax(UInt),
+                              extra::Vector{Any} = Any[])
+    definer = owner(mod)
+    wa = Base.get_world_counter()
+    wb = before == typemax(UInt) ? wa : before
+    out = Tuple{Any,Any}[]
+    sets = Any[X]
+    append!(sets, _sets_over(X, wa, nothing, extra))
+    members = Any[member]
+    istrait(member) && append!(members, _members_under(member, wa, extra))
+    closure = nothing
+    for i in 1:length(members)
+        M = members[i]
+        owns(definer, _type_owner(M)) && continue
+        for k in 1:length(sets)
+            (i == 1 && k == 1) && continue                 # the pair written
+            Z = sets[k]
+            owns(definer, _type_owner(Z)) && continue
+            closure === nothing && (closure = _dep_closure(mod))
+            _holds_by(M, Z, wb, closure::Vector{Any}, extra) && continue
+            push!(out, (M, Z))
+        end
+    end
+    return out
+end
+
 function _warn_pirate_membership(what::String)
     _runtime_site() do
         @warn what * ": a pirate's membership. It is followed; code that relied on its absence is compiled again. " *
