@@ -137,8 +137,9 @@ function _laws_convertsto(@nospecialize(X), x, out)
         return out                                # it may raise
     end
     r isa T || return push!(out, LawFailure(X, x, "convert(T, x) returns a T or raises", string("a ", typeof(r))))
-    # lossless where it returns: the same number, or the same value converted back
-    same = x isa Number && r isa Number ? (r == x) : (try isequal(convert(typeof(x), r), x) catch; true end)
+    # lossless where it returns, under `isequal` (Hashable's equivalence): the value converted back is the same, so
+    # `NaN32` widens lawfully and `-0.0` to `0` is a loss
+    same = try isequal(convert(typeof(x), r), x) catch; false end
     same || push!(out, LawFailure(X, x, "convert(T, x) is lossless where it returns", string(x, " became ", r)))
     # the identity: a value of the type converts to itself
     typeof(x) === T && !(r === x || isequal(r, x)) && push!(out, LawFailure(X, x, "convert(T, x::T) is x", string(r)))
@@ -156,7 +157,7 @@ The laws of the trait `X` and of its supertraits over sample values (traits §10
 items' and states' types and Base's trait functions (`Iterable`); repetition (`Reiterable`); `length`'s count and type, and
 a finite `IteratorSize` (`HasTLength`); each position read (`Indexable`); a write that reads back (`MutableIndexable`);
 `push!` and `resize!` on a copy (`Resizable`); each iterated pair read back by key (`Keyed`); for `ConvertsTo{T}`, a `T`
-or a raise, lossless where it returns, and the identity. A sample that is no member of `X` is a failure. Empty where every
+or a raise, lossless under `isequal` where it returns, and the identity. A sample that is no member of `X` is a failure. Empty where every
 law holds over the samples.
 """
 function check_laws(@nospecialize(X), samples)

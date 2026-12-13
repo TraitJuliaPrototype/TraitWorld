@@ -11,8 +11,8 @@ written otherwise (`@trait_module bounded = false`). No option decides how a tra
 value's type does (traits §7.5, §13). The options are Julia's module options (compiler §2.1).
 
 `surface = M` (off unless written): the module sees of Base, Core and the standard libraries only what the surface `M`
-exports (`TraitBase`, traits §10.5); a name it uses outside it is a fault at the module's end (`SurfaceError` in
-`@enforce_fully_typed`, a warning otherwise).
+exports (`TraitBase`, traits §10.5), and the option binds those names in the module (`using M`); a name it uses outside
+it is a fault at the module's end (`SurfaceError` in `@enforce_fully_typed`, a warning otherwise).
 """
 macro trait_module(opts...)
     given = Dict{Symbol,Bool}()
@@ -51,7 +51,17 @@ macro trait_module(opts...)
     fully_typed === nothing || push!(settings, Expr(:(=), :fully_typed, fully_typed))
     opts_call = Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@compiler_options")), __source__, settings...)
     surface === nothing && return esc(opts_call)
-    return esc(Expr(:toplevel, opts_call, :($(GlobalRef(@__MODULE__, :_set_surface!))(@__MODULE__, $surface))))
+    # the surface's names bound in the module, as `using M` would (traits §13): `TraitBase` or a path to it
+    path = Any[]
+    p = surface
+    while Meta.isexpr(p, :.) && length(p.args) == 2 && p.args[2] isa QuoteNode
+        pushfirst!(path, p.args[2].value)
+        p = p.args[1]
+    end
+    p isa Symbol || error("@trait_module surface = $surface: the surface is a module's name or a path to it (`TraitBase`)")
+    pushfirst!(path, p)
+    use = Expr(:using, Expr(:., :., path...))
+    return esc(Expr(:toplevel, opts_call, use, :($(GlobalRef(@__MODULE__, :_set_surface!))(@__MODULE__, $surface))))
 end
 
 # a trait argument's type, as the compiler reads it (compiler §6.3): a set, or an intersection of sets

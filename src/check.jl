@@ -22,6 +22,7 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
     served_own = _check_contract!(problems, c, env, S, inst, how)
     _check_concrete!(problems, c, env, S, how)
     _check_iteratorsize!(problems, c, S, how)
+    _check_iterstate!(problems, c, S, how)
     # the supertraits' contracts, at the parameters the subtrait gives them (traits §4.5)
     if inst isa DataType
         for (sc, senv) in _contracts_of(inst)
@@ -31,10 +32,40 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
             _agree!(problems, sc, sinst, S, how)
             _check_concrete!(problems, sc, senv, S, how)
             _check_iteratorsize!(problems, sc, S, how)
+            _check_iterstate!(problems, sc, S, how)
         end
     end
     receiver = how.by !== nothing ? :field : served_own ? :self : :none
     return (inst, receiver, problems)
+end
+
+# The iteration state, an associated type that is no parameter of `Iterable` (traits §10.6): the member's `iterstate`,
+# where its owner declares one, is compared with what `iterate(c)` infers at the member, and `iterate(c, s)` at a state of
+# that type stays within it. A type known when the check runs, read through a run-time site (W-167)
+function _check_iterstate!(problems, c::Contract, @nospecialize(S), how::How = How(nothing))
+    isdefined(@__MODULE__, :BaseTraits) || return
+    _runtime_site(_check_iterstate_at!, problems, c, S, how)
+    return
+end
+function _check_iterstate_at!(problems, c::Contract, @nospecialize(S), how::How)
+    B = getglobal(@__MODULE__, :BaseTraits)
+    Base.unwrap_unionall(c.trait).name === Base.unwrap_unionall(B.Iterable).name || return
+    R = _receiver_type(S, how)
+    (R isa DataType && !Base.has_free_typevars(R)) || return
+    st = B.iterstate(R)
+    (st isa Type && st !== Any) || return
+    states(rt) = Any[fieldtype(t, 2) for t in Base.uniontypes(rt) if t isa DataType && t <: Tuple && length(t.parameters) == 2]
+    r1 = try Base.infer_return_type(iterate, (R,)) catch; Any end
+    for x in states(r1)
+        x <: st || (push!(problems, string("`iterstate(", R, ")` is ", st, ", and `iterate(c)` returns a state of type ", x,
+                                           ": declare `iterstate` as the state `iterate` returns")); return)
+    end
+    hasmethod(iterate, Tuple{R, st}) || (push!(problems, string("`iterate(c, s)` takes no state of `iterstate(", R, ") = ", st, "`")); return)
+    r2 = try Base.infer_return_type(iterate, (R, st)) catch; Any end
+    for x in states(r2)
+        x <: st || (push!(problems, string("`iterate(c, s::", st, ")` returns a state of type ", x, ", outside `iterstate(", R, ")`")); return)
+    end
+    return
 end
 
 # Base's trait function read beside a membership (traits §10.6), as C++ reads a category's tag beside its concept: a member
@@ -103,8 +134,8 @@ function _params_at(c::Contract, @nospecialize(S), @nospecialize(stated), how::H
         end
     end
     sdt = Base.unwrap_unionall(stated)
-    # (a stated instance that leaves a parameter open, `Iterable{Int}` for `Iterable{Int, S} where S`: the parameters it
-    # states, the rest from the fields and equations)
+    # (a stated instance that leaves a parameter open, `HasTLength{L} where L`: the parameters it states, the rest from
+    # the fields and equations)
     if sdt isa DataType && sdt.name === Base.unwrap_unionall(c.trait).name
         for i in 1:length(c.params)              # by index (W-170)
             p = c.params[i]

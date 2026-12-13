@@ -60,6 +60,10 @@ end
 _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
 # the callee type of a callable: a function's type, or `Type{X}` for a type called as a constructor
 _callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
+# the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
+# `DataType`, whose module is `Core`: never the callee's owner)
+_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : parentmodule(f)) :
+                                                typeof(f).name.module
 # the callable a callee type names, or nothing: a function, or the type a constructor's `Type{X}` names
 function _callee_object(@nospecialize(F))
     F isa DataType || return nothing
@@ -315,7 +319,7 @@ end
 
 # whether the method's function is its definer's own: the same owner (joint owners count)
 function _owners_method(m::Method, @nospecialize(f))
-    fm = typeof(f).name.module
+    fm = _callee_module(f)
     return owns(owner(m.module), owner(fm))
 end
 
@@ -553,7 +557,7 @@ function _act_on(v::DeclaredVerdict, m::Method; at_declaration::Bool = false)
     mode = _method_mode(m)
     if at_declaration
         F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
-        mode = _owners_method(m, (F::DataType).instance) ? max(mode, _module_mode(v.entry[4]::Module)) : min(mode, 1)
+        mode = _owners_method(m, _callee_object(F)) ? max(mode, _module_mode(v.entry[4]::Module)) : min(mode, 1)
     end
     if mode == 0
         v.kind === :disjoint || return nothing
@@ -575,16 +579,16 @@ function _verdict_message(v::DeclaredVerdict)
     m = v.method
     e = v.entry
     F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
-    f = (F::DataType).instance
+    f = _callee_object(F)
     decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
     where_ = string(_runtime_site(_written_of_form, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
         return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
-                      _owner_name(owner(typeof(f).name.module)), ", its owner, adds a form of call (traits §6.8)")
+                      _owner_name(owner(_callee_module(f))), ", its owner, adds a form of call (traits §6.8)")
     elseif v.kind === :owner
         return string(where_, " lies in ", decl, ", whose arguments are concrete where the method names its own types: ",
-                      "only ", _owner_name(owner(typeof(f).name.module)), ", the function's owner, defines it (traits §6.8)")
+                      "only ", _owner_name(owner(_callee_module(f))), ", the function's owner, defines it (traits §6.8)")
     elseif v.kind === :disjoint
         return string(where_, " returns ", v.rt, ", outside ", v.declared, ", the declared result of ", decl,
                       ". Return within ", v.declared, (v.declared === Nothing ? ": end the method with `nothing`" : ""), " (traits §6.8)")
@@ -780,8 +784,8 @@ function _implicit_declaration!(m::Method)
     u = Base.unwrap_unionall(m.sig)
     (u isa DataType && !isempty(u.parameters)) || return nothing
     F = u.parameters[1]
-    (F isa DataType && isdefined(F, :instance) && F.name.module === m.module) || return nothing
-    f = F.instance
+    f = _callee_object(F)
+    (f !== nothing && _callee_module(f) === m.module) || return nothing
     nm = nameof(f)
     Base.ispublic(m.module, nm) || return nothing
     for e in _entries(f)

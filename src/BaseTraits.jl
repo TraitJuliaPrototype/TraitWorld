@@ -42,60 +42,53 @@ const HasLength = HasTLength{L} where {L <: IntegerLike}
     iterstate(T::Type) -> Type
 
 The type of the state `iterate(c)` returns for a member `c` of type `T` of [`Iterable`](@ref): declared by the member's
-owner, as `lengthtype` is (traits §10.6), and compared with what `iterate(c)` infers by the membership's check. `Any`
-unless the owner declares it: a family by an abstract type whose members' states differ (`AbstractArray`) states `Any`.
+owner (traits §10.6), and compared with what `iterate(c)` infers at the member's check. `Any` unless the owner declares
+it. It is no parameter of the trait: one box holds members with different states, and behind a box the state is the
+box's own; it types `iterate(c, s)` where the member is known.
 """
 iterstate(::Type) = Any
 
-@trait Iterable{T, S} begin
+@trait Iterable{T} begin
     T = eltype(Self)
-    S = iterstate(Self)
-    Base.iterate(c::Iterable)::Union{Nothing, Tuple{T, S}}
-    Base.iterate(c::Iterable, state::S)::Union{Nothing, Tuple{T, S}}
+    Base.iterate(c::Iterable)::Union{Nothing, Tuple{T, Any}}
+    Base.iterate(c::Iterable, state)::Union{Nothing, Tuple{T, Any}}
 end
 @doc """
-    Iterable{T, S}
     Iterable{T}
 
-Base's iteration protocol, with the item type `T = eltype(Self)` and the state's type `S = iterstate(Self)`. One pass is
-promised: a stream (`eachline`, a `Channel`, `Iterators.Stateful`) is a member. Code that iterates twice bounds by
-[`Reiterable`](@ref). `Iterable{T}` leaves the state open, as `HasLength` leaves the length type open.
+Base's iteration protocol, with the item type `T = eltype(Self)`; the state's type is the member's
+[`iterstate`](@ref), checked at its membership. One pass is promised: a stream (`eachline`, a `Channel`,
+`Iterators.Stateful`) is a member. Code that iterates twice bounds by [`Reiterable`](@ref).
 """ Iterable
 
-@trait Reiterable{T, S} <: Iterable{T, S} begin
+@trait Reiterable{T} <: Iterable{T} begin
     T = eltype(Self)
-    S = iterstate(Self)
 end
 @doc """
-    Reiterable{T, S} <: Iterable{T, S}
-    Reiterable{T}
+    Reiterable{T} <: Iterable{T}
 
 An `Iterable` whose iteration repeats and leaves the collection unchanged (traits §10.1, §10.6): two passes give the same
 items in the same order. Base's collections are members; a stream is not.
 """ Reiterable
 
-@trait Indexable{T, S} <: (HasTLength{Int}, Reiterable{T, S}) begin
+@trait Indexable{T} <: (HasTLength{Int}, Reiterable{T}) begin
     T = eltype(Self)
-    S = iterstate(Self)
     Base.getindex(c::Indexable, i::Int)::T
     Base.firstindex(c::Indexable)::Int
 end
 @doc """
-    Indexable{T, S} <: (HasTLength{Int}, Reiterable{T, S})
-    Indexable{T}
+    Indexable{T} <: (HasTLength{Int}, Reiterable{T})
 
 Reading by position: `c[i]` is a `T` for `i` in `firstindex(c):firstindex(c)+length(c)-1`. The first
 position is the member's: an offset vector is a member. Iteration repeats (`Reiterable`).
 """ Indexable
 
-@trait MutableIndexable{T, S} <: Indexable{T, S} begin
+@trait MutableIndexable{T} <: Indexable{T} begin
     T = eltype(Self)
-    S = iterstate(Self)
     Base.setindex!(c::MutableIndexable, x::T, i::Int)::Any
 end
 @doc """
-    MutableIndexable{T, S} <: Indexable{T, S}
-    MutableIndexable{T}
+    MutableIndexable{T} <: Indexable{T}
 
 Writing by position: `c[i] = x` for an `x` of the item type keeps the number of items, and `c[i]` then
 reads `x` back.
@@ -197,26 +190,30 @@ declared type, as a declared field's read.
 
 # --- Base's types, by Base's abstract types and Base's own methods (lowering §10) ---------------
 
-# The state's type, declared by the trait's owner for Base's types where one type holds every member's state: a string's
-# is its code unit's index (Base's `iterate(::AbstractString, ::Int)`); a stream's is `nothing`. A family by an abstract
-# type whose members' states differ (an array's `Int` or `(eachindex(A), state)`) keeps `Any` (traits §10.6).
-iterstate(::Type{<:AbstractString}) = Int
+# The state's type of Base's own concrete types, declared by the trait's owner where Base's `iterate` fixes it: an
+# `Array`'s, a `String`'s and a `SubString{String}`'s index, a `Dict`'s and a `Set`'s slot; a stream's `nothing`. A
+# package's string, array or dictionary declares its own (traits §10.6): no family states one for an abstract type.
+iterstate(::Type{<:Array}) = Int
+iterstate(::Type{String}) = Int
+iterstate(::Type{SubString{String}}) = Int
+iterstate(::Type{<:Dict}) = Int
+iterstate(::Type{<:Set}) = Int
 iterstate(::Type{<:Channel}) = Nothing
 iterstate(::Type{<:Base.EachLine}) = Nothing
 iterstate(::Type{<:Iterators.Stateful}) = Nothing
 # Base's collections repeat (`Reiterable`); its streams are `Iterable` only (traits §10.1)
-@implement Reiterable{T, Any} AbstractArray{T} where {T}
-@implement Reiterable{Pair{K, V}, Any} AbstractDict{K, V} where {K, V}
-@implement Reiterable{T, Any} AbstractSet{T} where {T}
-@implement Reiterable{Char, Int} AbstractString
-@implement Iterable{T, Nothing} Channel{T} where {T}
-@implement Iterable{String, Nothing} Base.EachLine{IOT} where {IOT}
-@implement Iterable{E, Nothing} Iterators.Stateful{I, Union{Nothing, Tuple{E, S}}} where {I, E, S}
-@implement Indexable{T, Any} AbstractVector{T} where {T}
-@implement MutableIndexable{T, Any} Vector{T} where {T}
-@implement MutableIndexable{Bool, Any} BitVector
+@implement Reiterable{T} AbstractArray{T} where {T}
+@implement Reiterable{Pair{K, V}} AbstractDict{K, V} where {K, V}
+@implement Reiterable{T} AbstractSet{T} where {T}
+@implement Reiterable{Char} AbstractString
+@implement Iterable{T} Channel{T} where {T}
+@implement Iterable{String} Base.EachLine{IOT} where {IOT}
+@implement Iterable{E} Iterators.Stateful{I, Union{Nothing, Tuple{E, S}}} where {I, E, S}
+@implement Indexable{T} AbstractVector{T} where {T}
+@implement MutableIndexable{T} Vector{T} where {T}
+@implement MutableIndexable{Bool} BitVector
 # a view is writable where its parent is: a family whose variable a trait bounds
-@implement MutableIndexable{T, Any} SubArray{T, 1, P} where {T, P <: MutableIndexable{T}}
+@implement MutableIndexable{T} SubArray{T, 1, P} where {T, P <: MutableIndexable{T}}
 @implement Resizable{T} Vector{T} where {T}
 @implement Resizable{Bool} BitVector
 @implement Keyed{K, V} AbstractDict{K, V} where {K, V}

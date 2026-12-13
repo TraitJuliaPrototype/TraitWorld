@@ -27,7 +27,7 @@ BaseTraits' traits (traits §10.1), and the operations of those traits. It defin
 same object as in Base, so a package's method of `show`, `iterate` or `==` is Base's. A standard library joins by a
 submodule on the same terms: `TraitBase.LinearAlgebra`.
 
-A trait module may see only the surface: `@trait_module surface = TraitBase`.
+A trait module may see only the surface: `@trait_module surface = TraitBase`, which binds the surface's names in it.
 """
 module TraitBase
 
@@ -58,7 +58,7 @@ end
 # `IndexCartesian` by name; the iterator traits in a submodule, since Base's `HasLength` (a value of `IteratorSize`) is
 # not BaseTraits' `HasLength` (the alias of `HasTLength`)
 import Base: IndexLinear, IndexCartesian
-export IndexLinear, IndexCartesian
+export IndexLinear, IndexCartesian, IteratorTraits
 
 """
     TraitBase.IteratorTraits
@@ -248,9 +248,10 @@ function surface_uses(M::Module, S::Module = TraitBase)
         F = Base.unwrap_unionall(m.sig)
         if F isa DataType && !isempty(F.parameters)
             ft = F.parameters[1]
-            if ft isa DataType && isdefined(ft, :instance) && ft.instance isa Function && _julias_own(parentmodule(ft.instance)) &&
-               !(ft.instance in objs) && !_is_language(ft.instance)
-                add!(m, string(parentmodule(ft.instance), ".", nameof(ft.instance)), :method, "", m.file, Int(m.line))
+            # (a function's method, or a constructor's, `Base.IteratorSize(::Type{W})`: the callable `_callee_object` names)
+            fo = _callee_object(ft)
+            if (fo isa Function || fo isa Type) && _julias_own(_callee_module(fo)) && !(fo in objs) && !_is_language(fo)
+                add!(m, string(_callee_module(fo), ".", nameof(fo)), :method, "", m.file, Int(m.line))
             end
         end
         src = try Base.uncompressed_ast(m) catch; nothing end

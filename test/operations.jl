@@ -136,7 +136,7 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
         ix = TraitWorld.operations(Indexable)
         @test [g.trait for g in ix.traits] == Any[Indexable, HasTLength, Reiterable, Iterable]   # its supertraits' contracts too
         @test "AbstractVector" in ix.members
-        @test occursin("HasTLength{Int}", shown(ix)) && occursin("Reiterable{T, S}", shown(ix))
+        @test occursin("HasTLength{Int}", shown(ix)) && occursin("Reiterable{T}", shown(ix))
     end
 
     @testset "plain values: BaseTraits' memberships, or other only" begin

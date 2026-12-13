@@ -58,13 +58,17 @@ end
 
 @testset "BaseTraits: one pass and repetition (traits §10.1, §10.6)" begin
     # Base's collections repeat; its streams are `Iterable` only, each state typed by `iterstate`
-    @test [1, 2] isa Reiterable{Int} && Dict(1 => 2) isa Reiterable{Pair{Int, Int}} && "ab" isa Reiterable{Char, Int}
+    @test [1, 2] isa Reiterable{Int} && Dict(1 => 2) isa Reiterable{Pair{Int, Int}} && "ab" isa Reiterable{Char}
     ch = Channel{Int}(1); put!(ch, 4); close(ch)
-    @test ch isa Iterable{Int, Nothing} && !(ch isa Reiterable)
-    @test eachline(IOBuffer("x")) isa Iterable{String, Nothing} && !(eachline(IOBuffer("x")) isa Reiterable)
-    @test Iterators.Stateful([1, 2]) isa Iterable{Int, Nothing}
+    @test ch isa Iterable{Int} && !(ch isa Reiterable)
+    @test eachline(IOBuffer("x")) isa Iterable{String} && !(eachline(IOBuffer("x")) isa Reiterable)
+    @test Iterators.Stateful([1, 2]) isa Iterable{Int}
     @test [1] isa Indexable{Int} && Indexable{Int} <: Reiterable{Int}
-    @test iterstate(String) === Int && iterstate(Vector{Int}) === Any && iterstate(Channel{Int}) === Nothing
+    @test iterstate(String) === Int && iterstate(Vector{Int}) === Int && iterstate(UnitRange{Int}) === Any &&
+          iterstate(Channel{Int}) === Nothing
+    # the state is no parameter: one box holds a string and a vector of characters (traits §10.6)
+    items(xs) = (v = Char[]; for c in xs; push!(v, c); end; v)
+    @test items(Dynamic{Iterable{Char}}("ab")) == ['a', 'b'] && items(Dynamic{Iterable{Char}}(['a'])) == ['a']
     # a member's own state: declared by its owner, compared with what `iterate` infers
     @test isempty(check_laws(Reiterable, Any[[1, 2], "ab", 1:3])) && isempty(check_laws(Iterable, Any[ch]))
     # a member of `HasTLength` whose `IteratorSize` is unknown is refused (traits §10.6)

@@ -140,9 +140,8 @@ end
 @testset "a function of Self that an equation names, through the kept forms" begin
     # traits §7.3, §7.4; lowering §2: `eltype(d)` of a box of `Iterable{Float64}` is `Float64`
     v = [3.0, 1.0, 2.0]
-    # (a box names every parameter of its trait: `Iterable{Float64}` leaves the state's type open, an array's is `Any`)
-    for x in (v, Dynamic{Iterable{Float64, Any}}(v), Dynamic{Indexable{Float64, Any}}(v), compiled_for(v),
-              Dynamic{All{Iterable{Float64, Any}, Indexable{Float64, Any}}}(v))   # an intersection: its components, in order
+    for x in (v, Dynamic{Iterable{Float64}}(v), Dynamic{Indexable{Float64}}(v), compiled_for(v),
+              Dynamic{All{Iterable{Float64}, Indexable{Float64}}}(v))   # an intersection: its components, in order
         @test eltype(x) === Float64 && eltype(typeof(x)) === Float64
     end
     @test eltype(Dynamic{Shape}(Circle(1.0))) === Any                     # no equation names it: Base's answer
