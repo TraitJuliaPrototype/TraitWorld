@@ -255,7 +255,8 @@ end
     @test Indexable{Int} <: HasTLength{Int}
     # the traits are Base's, declared in its image (traits §10.4); BaseTraits exports them
     @test IntegerLike === Base.IntegerLike && HasTLength === Base.HasTLength && lengthtype === Base.lengthtype
-    @test parentmodule(only(filter(m -> m.sig <: Tuple{typeof(oftype), Dynamic, Any}, collect(methods(oftype))))) === Base
+    ofm = filter(m -> m.sig <: Tuple{typeof(oftype), Dynamic, Any}, collect(methods(oftype)))
+    @test !isempty(ofm) && all(m -> parentmodule(m) === Base, ofm)     # (`Arithmetic`'s at an `Int`, `FloatLike`'s at a `Float64`)
 end
 
 # A range of a wide integer type is a member of `HasTLength{Int}` through `AbstractArray`, and its check fails at
