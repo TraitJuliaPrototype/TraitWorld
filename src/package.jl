@@ -1077,7 +1077,8 @@ function _edit_keys(m::Method)
             X = Base.unwrap_unionall(u.parameters[2])
             if X isa DataType
                 for k in keys(_REACHED_KEYS)
-                    k isa Tuple && k[1] === F && k[2] === X.name && push!(keys_, k)
+                    # (builtins: the library's hooks stay in the deep class, gate n36)
+                    k isa Tuple{Any, Any, Any} && getfield(k, 1) === F && getfield(k, 2) === X.name && push!(keys_, k)
                 end
             end
         end
