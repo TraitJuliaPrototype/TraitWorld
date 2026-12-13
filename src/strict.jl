@@ -502,12 +502,12 @@ function _image_joined_pirate(m::Method, sup::IdDict{Any,Vector{Any}})
     X = bare(_sig_arg(b.parameters[2]))
     member = _image_membership(m)[1]
     owns(definer, _type_owner(member)) && return nothing
-    seen = Base.IdSet{Any}()
+    seen = Core.TypeName[]
     todo = Any[X]
     while !isempty(todo)
         Y = pop!(todo)
         tn = (Base.unwrap_unionall(Y)::DataType).name
-        tn in seen && continue
+        _in_names(seen, tn) && continue
         push!(seen, tn)
         for Z in _sets_joined(Y)
             Z === Y || push!(todo, Z)

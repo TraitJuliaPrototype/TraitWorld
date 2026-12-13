@@ -398,29 +398,34 @@ end
 # The sets a declaration in the set `X` puts its member in: `X` and every set whose type name `X`'s type name reaches by
 # the set-in-set entries in force (its supertraits, transitively; compiler §4.5's reachability), by type names, `X`'s
 # own first.
-# (it reads the entries of a type name, values of any type: reached through a run-time site by intent, as the library's
-# code that handles values of any type by its purpose is, W-167)
-_sets_joined(@nospecialize(X)) = _runtime_site(_sets_joined_body, X)::Vector{Any}
-function _sets_joined_body(@nospecialize(X))
+function _sets_joined(@nospecialize(X))
     w = Base.get_world_counter()
     X0 = bare(X)
     out = Any[X0]
-    seen = Base.IdSet{Any}()
-    push!(seen, (Base.unwrap_unionall(X0)::DataType).name)
+    seen = Core.TypeName[(Base.unwrap_unionall(X0)::DataType).name]   # typed: Base's IdSet{Any} is no fact (gate n36)
     i = 1
     while i <= length(out)
         tn = (Base.unwrap_unionall(out[i])::DataType).name
         i += 1
-        for en in tn.memberships
+        list = getfield(tn, :memberships)::Core.SimpleVector
+        for k in 1:length(list)
+            en = list[k]::Core.MembershipEntry      # the entry's fields are typed: no run-time site (gate n36)
             (getfield(en, :min_world) <= w <= getfield(en, :max_world)) || continue
             sn = getfield(en, :set)
             sn isa Core.TypeName || continue
-            sn in seen && continue
+            _in_names(seen, sn) && continue
             push!(seen, sn)
             push!(out, sn.wrapper)
         end
     end
     return out
+end
+
+function _in_names(v::Vector{Core.TypeName}, t::Core.TypeName)
+    for x in v
+        x === t && return true
+    end
+    return false
 end
 
 # The pairs (member, set) a declaration of `member` in `X` by `mod` makes beyond the one written, that `mod`'s owner
