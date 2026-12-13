@@ -1036,6 +1036,9 @@ end
 # checks the entries that reached it again (traits §14.3); and each such key's checked modules
 const _ENTRY_REACH = IdDict{Module,IdDict{Any,Vector{Method}}}()
 const _REACHED_KEYS = IdDict{Any,Vector{Module}}()
+# the property keys among them (`_property_key`), by the type's TypeName: a later method of `getproperty` or `setproperty!`
+# finds its keys without a walk over the reach
+const _PROPERTY_KEYS = IdDict{Core.TypeName,Vector{Any}}()
 function _record_entry_reach!(M::Module, R::IdDict{Any,Vector{Method}})
     lock(_RULE10_LOCK)
     try
@@ -1043,6 +1046,14 @@ function _record_entry_reach!(M::Module, R::IdDict{Any,Vector{Method}})
         for key in keys(R)
             v = get!(() -> Module[], _REACHED_KEYS, key)
             any(x -> x === M, v) || push!(v, M)
+            if key isa Tuple{Any, Any, Any} && getfield(key, 2) isa Core.TypeName
+                pv = get!(() -> Any[], _PROPERTY_KEYS, getfield(key, 2)::Core.TypeName)
+                seen = false
+                for x in pv
+                    seen |= x === key
+                end
+                seen || push!(pv, key)
+            end
         end
     finally
         unlock(_RULE10_LOCK)
@@ -1076,9 +1087,12 @@ function _edit_keys(m::Method)
         if u isa DataType && length(u.parameters) >= 2
             X = Base.unwrap_unionall(u.parameters[2])
             if X isa DataType
-                for k in keys(_REACHED_KEYS)
-                    # (builtins: the library's hooks stay in the deep class, gate n36)
-                    k isa Tuple{Any, Any, Any} && getfield(k, 1) === F && getfield(k, 2) === X.name && push!(keys_, k)
+                # (a typed index and builtins: the library's hooks stay in the deep class, gate n36)
+                pv = get(_PROPERTY_KEYS, X.name, nothing)
+                if pv !== nothing
+                    for k in pv
+                        k isa Tuple{Any, Any, Any} && getfield(k, 1) === F && push!(keys_, k)
+                    end
                 end
             end
         end
@@ -1089,7 +1103,10 @@ end
 # (a constructor, by its type) whose owner's checked entries reached it
 function _edit_needed(m::Method)
     (_module_mode(m.module) != 0 && get(_PACKAGE_CHECKED, m.module, false)) && return true
-    return any(k -> haskey(_REACHED_KEYS, k), _edit_keys(m))
+    for k in _edit_keys(m)
+        haskey(_REACHED_KEYS, k) && return true
+    end
+    return false
 end
 
 # A method defined after a checked module's end (an edit), keyed on the function's owner (the review of FT-S1, S7): the
