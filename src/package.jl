@@ -53,6 +53,8 @@ function _open_class(@nospecialize(a))
     # stand-in holds an open variable
     T isa DataType && T <: Core.Dynamic && return mentions_standin(T) ? :holds : :none
     _trait_of(T) !== nothing && return :set
+    # a stand-in under a set (traits §14.1): a value known by its set, of one type the check does not name
+    CC.standin_set(T) !== nothing && return :set
     is_standin(T) && return :standin
     (mentions_standin(T) || (!isconcretetype(T) && ccall(:jl_has_open_set, Cint, (Any,), T) != 0)) && return :holds
     return :none
@@ -81,10 +83,15 @@ end
 function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
     F = _callee_type(f)
     sigs = Any[]
+    es = Any[]
+    # (a stand-in under a set, traits §14.1: the set's entries, each read with its `Self` positions, so that a call
+    # mixing the stand-in with another value of the set is no call of a same-type operation)
+    standin = any(p -> CC.standin_set(p) !== nothing, wts)
     if isop
-        es = Any[]
         for p in wts
             ccall(:jl_has_open_set, Cint, (Any,), p) != 0 && CC.operation_entries!(es, F, p, 0)
+            X = CC.standin_set(p)
+            X === nothing || CC.operation_entries!(es, F, X, 0)
         end
         for e in es
             S = (e::Core.SimpleVector)[2]
@@ -106,11 +113,33 @@ function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
     isempty(sigs) && return nothing
     combos = _combinations(wts)
     combos === nothing && return nothing
+    nops = isop ? length(es) : 0        # (the first `nops` signatures are the operations' entries, in `es`'s order)
     for c in combos
         tt = try Tuple{F, c...} catch; continue end
+        if standin && any(p -> CC.standin_set(p) !== nothing, c)
+            any(i -> (try CC.operation_entry_result(es[i]::Core.SimpleVector, tt) !== nothing catch; false end), 1:nops) && continue
+            any(i -> (try tt <: sigs[i] catch; false end), nops+1:length(sigs)) || return tt
+            continue
+        end
         any(S -> (try tt <: S catch; false end), sigs) || return tt
     end
     return nothing
+end
+
+# whether a set an argument is known by (a set's value, or a stand-in under a set) has an operation's entry for the
+# function of type `F` (compiler §4.1)
+function _set_entries_at(@nospecialize(F), wts::Vector{Any})
+    es = Any[]
+    for p in wts
+        if ccall(:jl_has_open_set, Cint, (Any,), p) != 0
+            CC.operation_entries!(es, F, p, 0)
+        else
+            X = CC.standin_set(p)
+            X === nothing || CC.operation_entries!(es, F, X, 0)
+        end
+        isempty(es) || return true
+    end
+    return false
 end
 
 function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vector{Any}, sv)
@@ -149,8 +178,10 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     tt = try Tuple{F, wts...} catch; nothing end
     add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
     callform = _callform(Tuple{F, wts...})
-    # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16)
-    isop = _is_operation_fn(F)
+    # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16). An
+    # operation is a function with an entry in a set an argument is known by (a set's value, a stand-in under a set),
+    # Base's sets' among them, whose functions are Base's and carry no binding flag
+    isop = _is_operation_fn(F) || _set_entries_at(F, wts)
     if isop || _has_declared(F)
         bad = _outside_declarations(f, wts, isop)
         bad === nothing && return
@@ -166,6 +197,7 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     for k in 2:length(args)
         classes[k-1] === :set || continue
         X = _trait_of(wts[k-1])
+        X === nothing && (X = CC.standin_set(wts[k-1]))
         X === nothing && (X = wts[k-1] <: Core.Dynamic ? (wts[k-1]::DataType).parameters[1] : nothing)
         X === nothing && continue
         _stores_in_slot(f, args, k, X) && (classes[k-1] = :none; continue)
@@ -429,7 +461,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
         vars = cs.vars
         verdicts = Dict{Int,Symbol}()
         for v in vars
-            verdicts[v.k] = v.kind === :trait ? :bounded : v.kind in (:concrete, :count, :contract) ? :none : :parametric
+            verdicts[v.k] = v.kind in (:trait, :member) ? :bounded : v.kind in (:concrete, :count, :contract) ? :none : :parametric
         end
         if cs.sig === nothing
             out[i] = MethodCheck(m, nothing, vars, verdicts, StandInFault[], String[], String[], String[], nothing, join(cs.unhandled, "; "))

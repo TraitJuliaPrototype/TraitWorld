@@ -149,7 +149,8 @@ end
 
 A variable of a method at its check signature: a `where` variable, an untyped argument, a trait's parameter the
 signature leaves open, or the open parameter of a trait at a place (an existential, `kind` `:place`). `kind`:
-`:trait` (bounded by a trait; read at its box), `:open` (at `Opaque{k}`), `:under` (bounded by an abstract type that is
+`:trait` (bounded by a trait; read at its box), `:member` (bounded by a trait with a same-type operation; at a fresh
+`mutable struct <: X`, which the compiler reads as a member of `X`), `:open` (at `Opaque{k}`), `:under` (bounded by an abstract type that is
 no trait; at a fresh `mutable struct <: S`), `:contract` (a type with a contract, `IO`; read at the type),
 `:concrete`, `:count` (a vararg's length), `:place`.
 """
@@ -166,8 +167,44 @@ mutable struct _SigBuild
     next::Int
     overrides::Dict{Int,Any}
     unhandled::Vector{String}
+    members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
 end
-_SigBuild(overrides = Dict{Int,Any}()) = _SigBuild(StandInVar[], 0, overrides, String[])
+_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members)
+
+# Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
+# result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
+# read from the marks of the compiler's entries (compiler §7.1).
+function _same_type_trait(@nospecialize(X))
+    u = Base.unwrap_unionall(X)
+    (u isa DataType && istrait(u) && isabstracttype(u) && !_has_free(X)) || return false
+    es = Any[]
+    CC.operation_entries!(es, Any, X, 0)
+    for e in es
+        e = e::Core.SimpleVector
+        length(e) >= 5 || continue
+        mark = e[5]::Int
+        args = mark & ~1
+        ((mark & 1 != 0 && args != 0) || count_ones(args) >= 2) && return true
+    end
+    return false
+end
+
+# The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): where the trait has a same-type operation,
+# one opaque stand-in declared under it, which the compiler reads as a member (compiler §7.1), so that two values of the
+# variable are of one type, as at every member (`length(xs) + one(length(xs))` at `HasLength`'s `L`, `a + b` at
+# `T <: Arithmetic`); else the box, a value known by its trait. A narrowed variable takes its override.
+function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
+    o = get(b.overrides, vv.k, nothing)
+    if b.members && _same_type_trait(Xc)
+        S = o === nothing ? opaque_under(Xc, vv.k) : o
+        if S !== nothing
+            vv.kind = :member
+            vv.bound = Xc
+            return vv.standin = S
+        end
+    end
+    return vv.standin = Core.Dynamic{Xc}
+end
 
 function _newvar!(b::_SigBuild, name, kind::Symbol, @nospecialize(bound))
     b.next += 1
@@ -191,7 +228,7 @@ function _close_trait!(b::_SigBuild, @nospecialize(X), label)
         val = if _istrait_type(ub)
             vv = _newvar!(b, "$(v.name) of $label", :trait, ub)
             Xc = _close_trait!(b, ub, "$(v.name) of $label")
-            Xc === nothing ? nothing : (vv.standin = Core.Dynamic{Xc})
+            Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)
         elseif ub === Any
             _newvar!(b, "$(v.name) of $label", :open, Any).standin
         elseif ub isa Type && isabstracttype(ub) && !_has_free(ub)
@@ -299,8 +336,9 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         elseif _istrait_type(ub)
             vv = _newvar!(b, v.name, :trait, ub)
             Xc = _close_trait!(b, ub, string(v.name))
-            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself; elsewhere the box
-            Xc === nothing ? nothing : (vv.standin = _in_kept_form(v, ps) ? Xc : Core.Dynamic{Xc})
+            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself; elsewhere the box, or a stand-in
+            # under a trait with a same-type operation
+            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
         elseif ub === Any
             _newvar!(b, v.name, :open, Any).standin
         elseif ub isa Type && Base.isdispatchelem(ub)
@@ -434,7 +472,7 @@ function _place_seeds(@nospecialize(sig), nopen::Int = 2)
     seeds = Tuple{Any,Any}[]
     vars = StandInVar[]
     for X in _open_places(sig)
-        b = _SigBuild()
+        b = _SigBuild(; members = false)     # (an existential at a place, opened anew at each read: its box)
         for _ in 1:nopen
             b.next = _fresh_number() - 1
             n0 = length(b.vars)
@@ -564,7 +602,7 @@ end
 # variable's bound; a concrete type as is; a trait at its box; an abstract type at a fresh stand-in under it; each
 # member of a small union. `nothing` for a dead branch; a string where the branch is not followed.
 function _narrowed_standins(@nospecialize(S), v::StandInVar)
-    ub = v.kind === :under ? v.bound : Any
+    ub = v.kind in (:under, :member) ? v.bound : Any
     I = ub === Any ? S : typeintersect(S, ub)
     I === Union{} && return Any[nothing]
     I isa Union && return Any[_narrowed_one(t) for t in Base.uniontypes(I)][1:min(end, 4)]

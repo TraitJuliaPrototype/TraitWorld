@@ -597,7 +597,7 @@ function _equation_value_method(trait::Symbol, params::Vector{Symbol}, bounds::V
 end
 
 # An operation's entry for the compiler (compiler §4.1), as an expression evaluated with the trait's parameters
-# bound to their type variables: `(f, sig, rt, default, vars)`, the declared signature and result built with the
+# bound to their type variables: `(f, sig, rt, default, vars, mark)`, `mark` the positions typed `Self`, the declared signature and result built with the
 # operation's own `where` variables, `Self` the trait at its parameters. A result that names `Self` inside another
 # type declares none: the entry is left out.
 function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module)
@@ -613,9 +613,16 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
         push!(tys, t)
     end
     rt = op.result
+    # the positions the operation types `Self` (compiler §7.1): bit 0 the result, bit i the i-th argument; a call at a
+    # stand-in under the set reads them, so a same-type operation is checked at one type (traits §14.1)
+    mark = 0
+    for (i, (nm, ty)) in enumerate(op.args)
+        (i == op.receiver ? selfy : ty === :Self) && (mark |= 1 << i)
+    end
     if _mentions(rt, :Self)
         (rt === :Self && selfy) || return :nothing
         rt = full
+        mark |= 1
     end
     wdefs = Any[]
     wnames = Any[]
@@ -631,7 +638,7 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
     default = op.body === nothing ? :nothing :
         :($(lib(:_default_method))($(op.fname), $mod, $(length(op.args) + 1)))
     return Expr(:let, Expr(:block, wdefs...),
-        :(($(op.fname), Tuple{typeof($(op.fname)), $(tys...)}, $rt, $default, Any[$(params...), $(wnames...)])))
+        :(($(op.fname), Tuple{typeof($(op.fname)), $(tys...)}, $rt, $default, Any[$(params...), $(wnames...)], $mark)))
 end
 
 function _mentions_any(@nospecialize(ex), names::Vector{Symbol})

@@ -22,7 +22,8 @@ end
     TraitBase
 
 The surface of Base and the standard libraries for fully typed code (traits §10.5). It exports Base's functions that have
-declared signatures (traits §10.4), Base's traits (`Equatable`, `BoolLike`, `IntegerLike`, `HasTLength`, `HasLength`),
+declared signatures (traits §10.4), Base's traits (`Equatable`, `BoolLike`, the numeric hierarchy `Additive`, `Arithmetic`,
+`IntegerLike`, `FloatLike`, `Ordered`, `Bounded`, `HasTLength`, `HasLength`),
 BaseTraits' traits (traits §10.1), and the operations of those traits. It defines no function of its own: each name is the
 same object as in Base, so a package's method of `show`, `iterate` or `==` is Base's. A standard library joins by a
 submodule on the same terms: `TraitBase.LinearAlgebra`.
@@ -36,13 +37,14 @@ using ..BaseTraits
 const DECLARED = parentmodule(@__MODULE__)._surface_declared_names()
 
 # Base's traits, and BaseTraits' (traits §10.1), but those of LinearAlgebra (its submodule)
-const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :HasTLength, :HasLength, :lengthtype, :Iterable, :Reiterable,
+const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :Additive, :Arithmetic, :FloatLike, :Ordered, :Bounded, :HasTLength, :HasLength, :lengthtype, :Iterable, :Reiterable,
                 :iterstate, :Indexable, :MutableIndexable, :Resizable, :Keyed, :HasProperty, :BoundedText, :textbound,
                 :asvector, :retain!, :ConvertsTo]
 # the operations of the exported traits: each has a declared signature at its trait (the trait's contract), so it comes with
 # the trait. The name enters with the trait; a call at a type that is no member is the package check's to judge.
 const OPERATIONS = [:iterate, :length, :getindex, :firstindex, :setindex!, :push!, :resize!, :haskey, :get, :keytype,
-                    :valtype, :eltype, :+, :-, :*, :isless, :<=, :one, :zero, :oftype]
+                    :valtype, :eltype, :+, :-, :*, :isless, :<=, :one, :zero, :oftype, :/, :isnan, :eps, :typemin,
+                    :typemax]
 
 for n in DECLARED
     Core.eval(TraitBase, Expr(:import, Expr(:(:), Expr(:., :Base), Expr(:., n))))
