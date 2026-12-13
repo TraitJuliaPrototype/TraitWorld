@@ -12,9 +12,9 @@ function _surface_declared_names()
         n in _SURFACE_HELD_OUT && continue
         isdefined(Base, n) || continue
         f = getglobal(Base, n)
-        f isa Function || continue
-        T = typeof(f)
-        T isa DataType && isdefined(T.name, :declared) && push!(out, n)
+        # a function, or a type called as a constructor (`IteratorSize`, traits §10.6), with declared signatures
+        (f isa Function || f isa Type) || continue
+        _has_declared(_callee_type(f)) && push!(out, n)
     end
     return sort!(out)
 end
@@ -27,7 +27,7 @@ BaseTraits' traits (traits §10.1), and the operations of those traits. It defin
 same object as in Base, so a package's method of `show`, `iterate` or `==` is Base's. A standard library joins by a
 submodule on the same terms: `TraitBase.LinearAlgebra`.
 
-A trait module may see only the surface: `@trait_module surface = TraitBase`.
+A trait module may see only the surface: `@trait_module surface = TraitBase`, which binds the surface's names in it.
 """
 module TraitBase
 
@@ -36,8 +36,9 @@ using ..BaseTraits
 const DECLARED = parentmodule(@__MODULE__)._surface_declared_names()
 
 # Base's traits, and BaseTraits' (traits §10.1), but those of LinearAlgebra (its submodule)
-const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :HasTLength, :HasLength, :lengthtype, :Iterable, :Indexable,
-                :MutableIndexable, :Resizable, :Keyed, :HasProperty, :BoundedText, :textbound, :asvector, :retain!]
+const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :HasTLength, :HasLength, :lengthtype, :Iterable, :Reiterable,
+                :iterstate, :Indexable, :MutableIndexable, :Resizable, :Keyed, :HasProperty, :BoundedText, :textbound,
+                :asvector, :retain!, :ConvertsTo]
 # the operations of the exported traits: each has a declared signature at its trait (the trait's contract), so it comes with
 # the trait. The name enters with the trait; a call at a type that is no member is the package check's to judge.
 const OPERATIONS = [:iterate, :length, :getindex, :firstindex, :setindex!, :push!, :resize!, :haskey, :get, :keytype,
@@ -52,6 +53,22 @@ end
 import Base: Equatable, BoolLike
 for n in unique!(vcat(DECLARED, TRAITS, OPERATIONS))
     Core.eval(TraitBase, Expr(:export, n))
+end
+# the results of Base's trait functions (traits §10.6), which a case analysis on one names: `IndexLinear` and
+# `IndexCartesian` by name; the iterator traits in a submodule, since Base's `HasLength` (a value of `IteratorSize`) is
+# not BaseTraits' `HasLength` (the alias of `HasTLength`)
+import Base: IndexLinear, IndexCartesian
+export IndexLinear, IndexCartesian, IteratorTraits
+
+"""
+    TraitBase.IteratorTraits
+
+The values of Base's trait functions `IteratorSize` and `IteratorEltype` (traits §10.6): `HasLength` (Base's, a value of
+`IteratorSize`), `HasShape`, `IsInfinite`, `SizeUnknown`, `HasEltype`, `EltypeUnknown`.
+"""
+module IteratorTraits
+import Base: HasLength, HasShape, IsInfinite, SizeUnknown, HasEltype, EltypeUnknown
+export HasLength, HasShape, IsInfinite, SizeUnknown, HasEltype, EltypeUnknown
 end
 
 """
@@ -231,9 +248,10 @@ function surface_uses(M::Module, S::Module = TraitBase)
         F = Base.unwrap_unionall(m.sig)
         if F isa DataType && !isempty(F.parameters)
             ft = F.parameters[1]
-            if ft isa DataType && isdefined(ft, :instance) && ft.instance isa Function && _julias_own(parentmodule(ft.instance)) &&
-               !(ft.instance in objs) && !_is_language(ft.instance)
-                add!(m, string(parentmodule(ft.instance), ".", nameof(ft.instance)), :method, "", m.file, Int(m.line))
+            # (a function's method, or a constructor's, `Base.IteratorSize(::Type{W})`: the callable `_callee_object` names)
+            fo = _callee_object(ft)
+            if (fo isa Function || fo isa Type) && _julias_own(_callee_module(fo)) && !(fo in objs) && !_is_language(fo)
+                add!(m, string(_callee_module(fo), ".", nameof(fo)), :method, "", m.file, Int(m.line))
             end
         end
         src = try Base.uncompressed_ast(m) catch; nothing end
@@ -275,10 +293,11 @@ function surface_uses(M::Module, S::Module = TraitBase)
                     callee || return                      # a type used as a type is no call
                     add!(m, string(gr.name), :constructor, "", file, line)
                 elseif v isa Function
-                    # (the conversion the lowering makes at a typed place, a declared result among them, is the
-                    # declaration's syntax: rule 5 asks every public function's result declared. `convert` written by
-                    # name is a use like any other)
-                    _julias_own(gr.mod) && gr.name === :convert && return
+                    # (field access and assignment are syntax in the surface, traits §10.5: the lowering's
+                    # `getproperty` and `setproperty!`, named in Julia's own module; a type's own `getproperty` is a use
+                    # of that method, which the package check's calls report, `surface_calls`. Written by name, either
+                    # is a use like any other)
+                    _julias_own(gr.mod) && (gr.name === :getproperty || gr.name === :setproperty!) && return
                     if _julias_own(gr.mod)
                         add!(m, string(gr.mod, ".", gr.name), :syntax, get(_SYNTAX_FORMS, gr.name, "a syntax or a macro's expansion"), file, line)
                     else
@@ -353,6 +372,16 @@ settled: each frame of Julia's code the check inferred, entered directly from th
 entered it. It is the surface's guarantee read at the calls, beside the names `surface_uses` reads.
 """
 surface_calls(M::Module) = Tuple{Method,Any}[(x[1], x[2]) for x in get(_SURFACE_CALLS, M, Any[])]
+
+# Julia's default `getproperty` and `setproperty!` (`getfield`, `setfield!` with `convert`): field access as syntax in the
+# surface (traits §10.5), so their frames are no call the surface left unsettled; a type's own method is
+const _DEFAULT_PROPERTY = Method[]
+function _is_default_property(m::Method)
+    if isempty(_DEFAULT_PROPERTY)
+        push!(_DEFAULT_PROPERTY, which(getproperty, Tuple{Any, Symbol}), which(setproperty!, Tuple{Any, Symbol, Any}))
+    end
+    return m === _DEFAULT_PROPERTY[1] || m === _DEFAULT_PROPERTY[2]
+end
 
 # at the module's end, after its package check: reported, not refused, while the surface's tiers grow (traits §13)
 function _surface_calls_report(M::Module)

@@ -134,15 +134,16 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
         @test "W150Circle" in ops.members && any(endswith("Sprite"), ops.members) && any(endswith("Tile"), ops.members)
         @test texts(group(ops, Shape).operations)[1] == "area(s::Shape)::Float64"
         ix = TraitWorld.operations(Indexable)
-        @test [g.trait for g in ix.traits] == Any[Indexable, HasTLength]   # its supertrait's contract too
+        @test [g.trait for g in ix.traits] == Any[Indexable, HasTLength, Reiterable, Iterable]   # its supertraits' contracts too
         @test "AbstractVector" in ix.members
-        @test occursin("<: HasTLength{Int}", shown(ix))
+        @test occursin("HasTLength{Int}", shown(ix)) && occursin("Reiterable{T}", shown(ix))
     end
 
     @testset "plain values: BaseTraits' memberships, or other only" begin
         f = TraitWorld.operations(1.5)
         # (a float is a member of Base's `Equatable` too, a set whose contract is the declared signatures that name it)
-        @test [g.trait for g in f.traits] == Any[BoundedText, Base.Equatable]
+        # (and of Base's `ConvertsTo`: a float converts to the integers, raising where it is no integer, traits §10.6)
+        @test [g.trait for g in f.traits] == Any[BoundedText, ConvertsTo, Base.Equatable]
         @test texts(f.traits[1].operations) == ["textbound(x::BoundedText)::Int"]
         @test f.traits[1].via == "as Number"
         @test length(f.other) == 12 && f.more > 0                       # the bound, with the count of the rest

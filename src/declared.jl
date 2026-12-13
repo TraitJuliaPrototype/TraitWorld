@@ -40,6 +40,39 @@ function declared_signatures(@nospecialize(f))
     return out
 end
 _entries(@nospecialize(f)) = (ds = ccall(:jl_declared_signatures, Any, (Any,), f); ds isa Core.SimpleVector ? ds : Core.svec())
+# The entries of the calls whose callee's type is `F` (compiler §6.8): a function's type's; a type's constructor's
+# (`F` is `Type{X}`, `IteratorSize(T)`, traits §10.6) on `X`'s own TypeName, which its instances' calls share, so each
+# entry is taken where its signature's callee type holds `F`
+function _entries_at(@nospecialize(F))
+    tn = CC.declared_typename(F)
+    (tn === nothing || !isdefined(tn, :declared)) && return Core.svec()
+    es = getfield(tn, :declared)::Core.SimpleVector
+    out = Any[]
+    for e in es
+        sig = (e::Core.SimpleVector)[1]
+        u = Base.unwrap_unionall(sig)
+        (u isa DataType && !isempty(u.parameters)) || continue
+        c = Base.rewrap_unionall(u.parameters[1], sig)
+        (try F <: c catch; false end) && push!(out, e)
+    end
+    return length(out) == length(es) ? es : Core.svec(out...)
+end
+_has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
+# the callee type of a callable: a function's type, or `Type{X}` for a type called as a constructor
+_callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
+# the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
+# `DataType`, whose module is `Core`: never the callee's owner)
+_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : parentmodule(f)) :
+                                                typeof(f).name.module
+# the callable a callee type names, or nothing: a function, or the type a constructor's `Type{X}` names
+function _callee_object(@nospecialize(F))
+    F isa DataType || return nothing
+    if F.name === Type.body.name
+        X = F.parameters[1]
+        return X isa TypeVar ? nothing : X
+    end
+    return isdefined(F, :instance) ? F.instance : nothing
+end
 
 # --- the macro -------------------------------------------------------------------------------------------------------
 
@@ -286,7 +319,7 @@ end
 
 # whether the method's function is its definer's own: the same owner (joint owners count)
 function _owners_method(m::Method, @nospecialize(f))
-    fm = typeof(f).name.module
+    fm = _callee_module(f)
     return owns(owner(m.module), owner(fm))
 end
 
@@ -310,8 +343,8 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     msig === nothing && return out, reqs
     u = Base.unwrap_unionall(msig)::DataType
     F = u.parameters[1]
-    (F isa DataType && isdefined(F, :instance)) || return out, reqs
-    f = F.instance
+    f = _callee_object(F)
+    f === nothing && return out, reqs
     own = _owners_method(m, f)
     # a keyword call's method (`kwcall`): its signature only; its result is its positional method's, checked there
     iskw = msig !== m.sig
@@ -524,7 +557,7 @@ function _act_on(v::DeclaredVerdict, m::Method; at_declaration::Bool = false)
     mode = _method_mode(m)
     if at_declaration
         F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
-        mode = _owners_method(m, (F::DataType).instance) ? max(mode, _module_mode(v.entry[4]::Module)) : min(mode, 1)
+        mode = _owners_method(m, _callee_object(F)) ? max(mode, _module_mode(v.entry[4]::Module)) : min(mode, 1)
     end
     if mode == 0
         v.kind === :disjoint || return nothing
@@ -546,16 +579,16 @@ function _verdict_message(v::DeclaredVerdict)
     m = v.method
     e = v.entry
     F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
-    f = (F::DataType).instance
+    f = _callee_object(F)
     decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
     where_ = string(_runtime_site(_written_of_form, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
         return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
-                      _owner_name(owner(typeof(f).name.module)), ", its owner, adds a form of call (traits §6.8)")
+                      _owner_name(owner(_callee_module(f))), ", its owner, adds a form of call (traits §6.8)")
     elseif v.kind === :owner
         return string(where_, " lies in ", decl, ", whose arguments are concrete where the method names its own types: ",
-                      "only ", _owner_name(owner(typeof(f).name.module)), ", the function's owner, defines it (traits §6.8)")
+                      "only ", _owner_name(owner(_callee_module(f))), ", the function's owner, defines it (traits §6.8)")
     elseif v.kind === :disjoint
         return string(where_, " returns ", v.rt, ", outside ", v.declared, ", the declared result of ", decl,
                       ". Return within ", v.declared, (v.declared === Nothing ? ": end the method with `nothing`" : ""), " (traits §6.8)")
@@ -576,12 +609,11 @@ function _check_declared_method(m::Method)
     msig = _positional_sig(m)
     msig === nothing && return nothing
     F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
-    F isa DataType || return nothing
-    isdefined(F.name, :declared) || return nothing
+    _has_declared(F) || return nothing
     # a plain module's method is reported only where its author sees it (`_act_on`): elsewhere nothing is inferred, so a
     # package loaded beside the library pays nothing for Base's declarations
     _method_mode(m) == 0 && !_author_sees(m) && return nothing
-    es = getfield(F.name, :declared)::Core.SimpleVector
+    es = _entries_at(F)
     # at a definition only the cheap rules run (traits §6.8)
     vs, reqs = _declared_cheap(m, es)
     for v in vs
@@ -632,8 +664,8 @@ function _result_requests(ms::Vector{Method})
         msig = _positional_sig(m)
         msig === nothing && continue
         F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
-        (F isa DataType && isdefined(F.name, :declared)) || continue
-        _, rs = _declared_cheap(m, getfield(F.name, :declared)::Core.SimpleVector)
+        _has_declared(F) || continue
+        _, rs = _declared_cheap(m, _entries_at(F))
         for (e, s) in rs
             push!(reqs, (m, e, s))
         end
@@ -687,7 +719,7 @@ end
 function _rule10_after_needed(m::Method)
     F = _function_type_of(m)
     F isa DataType || return false
-    isdefined(F.name, :declared) && return true
+    _has_declared(F) && return true
     key = _reach_lookup_key(F)
     return (key !== nothing && haskey(_RULE10_REACH, key)) || haskey(_RULE10_REACH, :any)
 end
@@ -705,7 +737,7 @@ function _rule10_after_definition(m::Method)
     F isa DataType || return nothing
     world = Base.get_world_counter()
     refuse(msg) = (ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m); throw(DeclarationError(msg)))
-    if !_module_open(m.module) && isdefined(F.name, :declared) && (_method_mode(m) != 0 || _author_sees(m))
+    if !_module_open(m.module) && _has_declared(F) && (_method_mode(m) != 0 || _author_sees(m))
         reqs = _result_requests(Method[m])
         if !isempty(reqs)
             for v in _judge_results(reqs; world, reach = _RULE10_REACH)
@@ -752,8 +784,8 @@ function _implicit_declaration!(m::Method)
     u = Base.unwrap_unionall(m.sig)
     (u isa DataType && !isempty(u.parameters)) || return nothing
     F = u.parameters[1]
-    (F isa DataType && isdefined(F, :instance) && F.name.module === m.module) || return nothing
-    f = F.instance
+    f = _callee_object(F)
+    (f !== nothing && _callee_module(f) === m.module) || return nothing
     nm = nameof(f)
     Base.ispublic(m.module, nm) || return nothing
     for e in _entries(f)
@@ -812,8 +844,8 @@ function _declared_functions()
         u = Base.unwrap_unionall(m.sig)
         (u isa DataType && !isempty(u.parameters)) || return
         F = u.parameters[1]
-        (F isa DataType && isdefined(F, :instance) && isdefined(F.name, :declared)) || return
-        seen[F.instance] = nothing
+        (_callee_object(F) !== nothing && _has_declared(F)) || return
+        seen[_callee_object(F)] = nothing
     end
     return collect(keys(seen))
 end

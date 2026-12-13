@@ -79,7 +79,7 @@ end
 # declared signatures (an operation's entries, or a declared function's). Returns the first combination outside
 # every one, or nothing.
 function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
-    F = typeof(f)
+    F = _callee_type(f)
     sigs = Any[]
     if isop
         es = Any[]
@@ -97,10 +97,11 @@ function _outside_declarations(@nospecialize(f), wts::Vector{Any}, isop::Bool)
             end
             push!(sigs, S)
         end
-    else
-        for e in _entries(f)
-            push!(sigs, (e::Core.SimpleVector)[1])
-        end
+    end
+    # (a function that is both an operation and a declared function, `convert`: `ConvertsTo{T}`'s operation and the
+    # identity's declaration, traits §10.6; a call lies within one of either)
+    for e in _entries_at(F)
+        push!(sigs, (e::Core.SimpleVector)[1])
     end
     isempty(sigs) && return nothing
     combos = _combinations(wts)
@@ -144,13 +145,13 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
         ks = standins_in(t)
         isempty(ks) || (sk = minimum(ks); break)
     end
-    F = typeof(f)
+    F = _callee_type(f)          # (a type called as a constructor: `Type{f}`, whose declared signatures are its own)
     tt = try Tuple{F, wts...} catch; nothing end
     add!(rule, kind, what) = push!(st.uses, BoundaryUse(rule, kind, what, m, line, mi, sk, tt))
     callform = _callform(Tuple{F, wts...})
     # an operation of a trait the value is known by, a declared function: within one declared signature (rule 16)
     isop = _is_operation_fn(F)
-    if isop || !isempty(_entries(f))
+    if isop || _has_declared(F)
         bad = _outside_declarations(f, wts, isop)
         bad === nothing && return
         add!(16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
@@ -239,7 +240,7 @@ function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argty
     owner = f isa Function ? parentmodule(F) : f isa Type ? _owner_module(f) : nothing
     owner === nothing && return
     _within_module(owner, st.root) && return
-    (_is_operation_fn(F) || !isempty(_entries(f))) && return
+    (_is_operation_fn(F) || _has_declared(_callee_type(f))) && return
     CC.is_owner_only(f isa Type ? Type{f} : F) && return
     line = _line(sv, m)
     key = (m, line, f, wts, :abstract)
@@ -367,7 +368,7 @@ end
 # whether `m` is a method of a function the module `M` owns and declares (`@declare`)
 function _declared_by(m::Method, M::Module)
     F = _function_type_of(m)
-    return F isa DataType && isdefined(F.name, :declared) && _within_module(F.name.module, M)
+    return F isa DataType && _has_declared(F) && _within_module(CC.declared_typename(F).module, M)
 end
 
 # the code instance of each method instance the check made, and the roots each reaches, through the edges
@@ -475,6 +476,26 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 # only what a later method can change a verdict through: the package's own functions (the review of
                 # FT-S1, §4); Base's undeclared functions are rule 14's residual, and a declared function's new method is
                 # judged itself
+                # field access at another package's type that is not fully typed, through Julia's default `getproperty`
+                # (`setproperty!`): a residual resting on that function at that type (traits §10.5, rule 19; the
+                # review of FT-T1, H2), and a key a later method of it at the type checks the entries again by
+                if _is_default_property(d)
+                    pk = _property_key(mi.specTypes, rootmod)
+                    pk === nothing && continue
+                    for r in rs
+                        mm = ms[idx[entry_of[mis[r]]]]
+                        v = get!(() -> Method[], reach, pk)
+                        any(x -> x === mm, v) || push!(v, mm)
+                        residuals === nothing && continue
+                        f = pk[1] === typeof(getproperty) ? getproperty : setproperty!
+                        pat = pk[1] === typeof(getproperty) ? Tuple{typeof(getproperty), pk[3], Symbol} :
+                                                             Tuple{typeof(setproperty!), pk[3], Symbol, Any}
+                        any(x -> x[1] === mm && x[2] === f && x[3] == pat, residuals) ||
+                            push!(residuals, (mm, f, pat, string("field access at ", pk[3], ", a type of ", parentmodule(pk[3]),
+                                                                 ", through Julia's default `", nameof(f), "`")))
+                    end
+                    continue
+                end
                 F = _reach_key(u.parameters[1], rootmod)
                 F === nothing && continue
                 for r in rs
@@ -539,7 +560,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                 # rule 19 checks the entry at its own signature where a package adds a method under that type)
                 if pat !== nothing && (Base.has_free_typevars(Base.unwrap_unionall(pat)) || u.standin == 0)
                     F = (Base.unwrap_unionall(u.call)::DataType).parameters[1]
-                    f = F isa DataType && isdefined(F, :instance) ? F.instance : F
+                    f = something(_callee_object(F), F)
                     for j in js
                         push!(residuals, (ms[idx[j]], f, pat, u.what))
                     end
@@ -614,6 +635,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
                     # (the runtime's membership queries are the language)
                     u = Base.unwrap_unionall(e.specTypes)
                     (u isa DataType && !isempty(u.parameters) && u.parameters[1] === typeof(Core.implements)) && continue
+                    # (field access at a type whose `getproperty` is Julia's default is syntax, traits §10.5)
+                    _is_default_property(e.def::Method) && continue
                     k = (cmi.def, e.specTypes)
                     any(x -> x[1] === k[1] && x[2] == k[2], v) || push!(v, k)
                 end
@@ -677,6 +700,8 @@ const _WALK_STATS = [0, 0]
 function _reach_key(@nospecialize(F), root::Module)
     F = Base.unwrap_unionall(F)
     F isa DataType || return nothing
+    # (a declared callee, a function or a type's constructor, traits §6.8: rule 10 judges its new method itself)
+    _has_declared(F) && return nothing
     if F.name === Type.body.name
         X = Base.unwrap_unionall(F.parameters[1])
         X isa DataType || return nothing
@@ -685,7 +710,6 @@ function _reach_key(@nospecialize(F), root::Module)
     end
     _is_operation_fn(F) && return nothing
     _within_module(F.name.module, root) || return nothing
-    isdefined(F, :instance) && !isempty(_entries(F.instance)) && return nothing
     return F
 end
 _frame_method(f) = (li = f.linfo; li isa Core.CodeInstance && (li = CC.get_ci_mi(li)); li isa Core.MethodInstance ? li.def : li)
@@ -947,8 +971,9 @@ function _checked_declared(r)
     tns = Any[]
     for c in r.methods
         F = _function_type_of(c.method)
-        (F isa DataType && isdefined(F.name, :declared)) || continue
-        any(x -> x === F.name, tns) || push!(tns, F.name)
+        (F isa DataType && _has_declared(F)) || continue
+        tn = CC.declared_typename(F)
+        any(x -> x === tn, tns) || push!(tns, tn)
     end
     return tns
 end
@@ -1011,6 +1036,9 @@ end
 # checks the entries that reached it again (traits §14.3); and each such key's checked modules
 const _ENTRY_REACH = IdDict{Module,IdDict{Any,Vector{Method}}}()
 const _REACHED_KEYS = IdDict{Any,Vector{Module}}()
+# the property keys among them (`_property_key`), by the type's TypeName: a later method of `getproperty` or `setproperty!`
+# finds its keys without a walk over the reach
+const _PROPERTY_KEYS = IdDict{Core.TypeName,Vector{Any}}()
 function _record_entry_reach!(M::Module, R::IdDict{Any,Vector{Method}})
     lock(_RULE10_LOCK)
     try
@@ -1018,19 +1046,67 @@ function _record_entry_reach!(M::Module, R::IdDict{Any,Vector{Method}})
         for key in keys(R)
             v = get!(() -> Module[], _REACHED_KEYS, key)
             any(x -> x === M, v) || push!(v, M)
+            if key isa Tuple{Any, Any, Any} && getfield(key, 2) isa Core.TypeName
+                pv = get!(() -> Any[], _PROPERTY_KEYS, getfield(key, 2)::Core.TypeName)
+                seen = false
+                for x in pv
+                    seen |= x === key
+                end
+                seen || push!(pv, key)
+            end
         end
     finally
         unlock(_RULE10_LOCK)
     end
     return nothing
 end
+# The key field access at a type `X` of another package that is not fully typed is noted under in the reach, from the
+# call's types `Tuple{typeof(getproperty), X, Symbol}` (`setproperty!`): `(the function's type, X's TypeName, X)`;
+# nothing at the module's own types, a fully typed package's, or a type that is not concrete
+function _property_key(@nospecialize(tt), root::Module)
+    u = Base.unwrap_unionall(tt)
+    (u isa DataType && length(u.parameters) >= 2) || return nothing
+    F = u.parameters[1]
+    (F === typeof(getproperty) || F === typeof(setproperty!)) || return nothing
+    X = u.parameters[2]
+    (X isa DataType && isconcretetype(X)) || return nothing
+    mod = X.name.module
+    (_within_module(mod, root) || _julias_own(mod) || _checked_package(mod)) && return nothing
+    return (F, X.name, X)
+end
+# the keys a later method is looked up by in the reach: its function's, and at `getproperty` or `setproperty!` the
+# property key of the type it is defined at
+function _edit_keys(m::Method)
+    F = _function_type_of(m)
+    F === nothing && return Any[]
+    keys_ = Any[]
+    key = _reach_lookup_key(F)
+    key === nothing || push!(keys_, key)
+    if F === typeof(getproperty) || F === typeof(setproperty!)
+        u = Base.unwrap_unionall(_positional_sig(m))
+        if u isa DataType && length(u.parameters) >= 2
+            X = Base.unwrap_unionall(u.parameters[2])
+            if X isa DataType
+                # (a typed index and builtins: the library's hooks stay in the deep class, gate n36)
+                pv = get(_PROPERTY_KEYS, X.name, nothing)
+                if pv !== nothing
+                    for k in pv
+                        k isa Tuple{Any, Any, Any} && getfield(k, 1) === F && push!(keys_, k)
+                    end
+                end
+            end
+        end
+    end
+    return keys_
+end
 # whether a definition after a module's end changes a checked module's entries: its own module checked, or a function
 # (a constructor, by its type) whose owner's checked entries reached it
 function _edit_needed(m::Method)
     (_module_mode(m.module) != 0 && get(_PACKAGE_CHECKED, m.module, false)) && return true
-    F = _function_type_of(m)
-    key = F === nothing ? nothing : _reach_lookup_key(F)
-    return key !== nothing && haskey(_REACHED_KEYS, key)
+    for k in _edit_keys(m)
+        haskey(_REACHED_KEYS, k) && return true
+    end
+    return false
 end
 
 # A method defined after a checked module's end (an edit), keyed on the function's owner (the review of FT-S1, S7): the
@@ -1040,11 +1116,10 @@ end
 # refused where its module is in `@enforce_fully_typed`, else reported to its module, naming both methods, and the
 # owner is not named at fault
 function _package_check_edit(m::Method)
-    F = _function_type_of(m)
-    key = F === nothing ? nothing : _reach_lookup_key(F)
+    eks = _edit_keys(m)
     owners = Module[]
     (_module_mode(m.module) != 0 && get(_PACKAGE_CHECKED, m.module, false)) && push!(owners, m.module)
-    if key !== nothing
+    for key in eks
         for M in get(_REACHED_KEYS, key, Module[])
             any(x -> x === M, owners) || push!(owners, M)
         end
@@ -1057,8 +1132,8 @@ function _package_check_edit(m::Method)
         again = Method[]
         m.module === M && m in entries && push!(again, m)
         R = get(_ENTRY_REACH, M, nothing)
-        if R !== nothing && key !== nothing
-            for e in get(R, key, Method[])
+        if R !== nothing
+            for key in eks, e in get(R, key, Method[])
                 (e === m || any(x -> x === e, again)) && continue
                 any(x -> x === e, entries) && _method_in_table(e, world) && push!(again, e)
             end
