@@ -44,7 +44,7 @@ const TRAITS = [:Equatable, :BoolLike, :IntegerLike, :Additive, :Arithmetic, :Fl
 # the trait. The name enters with the trait; a call at a type that is no member is the package check's to judge.
 const OPERATIONS = [:iterate, :length, :getindex, :firstindex, :setindex!, :push!, :resize!, :haskey, :get, :keytype,
                     :valtype, :eltype, :+, :-, :*, :isless, :<=, :one, :zero, :oftype, :/, :isnan, :eps, :typemin,
-                    :typemax]
+                    :typemax, :<, :abs, :sqrt, :max, :min, :clamp, :abs2, :^]
 
 for n in DECLARED
     Core.eval(TraitBase, Expr(:import, Expr(:(:), Expr(:., :Base), Expr(:., n))))
