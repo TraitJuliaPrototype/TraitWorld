@@ -177,7 +177,9 @@ function _laws_additive(@nospecialize(X), a, out)
     _law!(out, X, a, _same(a - z, a), "a - zero(a) == a", string(a - z))
 end
 function _laws_additive2(@nospecialize(X), a, b, out)
-    _law!(out, X, a, _same(a + b, b + a), "+ is commutative", string(a, " + ", b))
+    p = try a + b catch; return out end                   # (an overflow may raise: the laws hold where it returns)
+    q = try b + a catch; return out end
+    _law!(out, X, a, _same(p, q), "+ is commutative", string(a, " + ", b))
     if _exact_arithmetic(typeof(a))
         r = try (a + b) - b catch; return out end         # (an overflow may raise: the law holds where it returns)
         _law!(out, X, a, _same(r, a), "(a + b) - b == a, where + is exact", string("with b = ", b, ": ", r))
@@ -251,7 +253,10 @@ function _laws_integerlike(@nospecialize(X), a, out)
         r = try oftype(a, n) catch; continue end          # (it may raise `InexactError`)
         Int(r) == n || push!(out, LawFailure(X, a, "Int(oftype(a, n)) == n where it returns", string(n, " became ", r)))
     end
-    _law!(out, X, a, a + 1 == a + one(a), "a + 1 == a + one(a) (mixed with an Int through promotion)", string(a + 1))
+    # (mixed with an `Int` through promotion: the same value where `a + one(a)` does not wrap)
+    s1 = try a + one(a) catch; nothing end
+    (s1 === nothing || !isless(a, s1)) ||
+        _law!(out, X, a, a + 1 == s1, "a + 1 == a + one(a) where it does not wrap (mixed with an Int through promotion)", string(a + 1))
     # `+` wraps at a member's width, or raises: at a bounded member, typemax(a) + one(a) is typemin(a) or a raise
     if a isa Bounded
         hi = typemax(a)
