@@ -1059,6 +1059,21 @@ function _declaration_settles(@nospecialize(tt), root::Module)
     return any(e -> tt <: (e::Core.SimpleVector)[1], _entries_at(FT))
 end
 
+# Whether a call at `tt` is an operation of the set a stand-in in it is declared under (traits §14.1): an entry of the set
+# for the function applies at the call's types, `Self` positions included (compiler §7.1). The member's own method serves
+# it, so it needs no method at the stand-in (`isless(a, b)` at `T <: Ordered`, a declared function too).
+function _standin_operation(@nospecialize(tt))
+    u = Base.unwrap_unionall(tt)
+    (u isa DataType && !isempty(u.parameters)) || return false
+    FT = u.parameters[1]
+    es = Any[]
+    for i in 2:length(u.parameters)
+        X = CC.standin_set(u.parameters[i])
+        X === nothing || CC.operation_entries!(es, FT, X, 0)
+    end
+    return any(e -> (try CC.operation_entry_result(e::Core.SimpleVector, tt) !== nothing catch; false end), es)
+end
+
 function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt), own::Bool, loc, root::Module,
                          rd::_WalkReadings, world::UInt, k::Int)
     disp = Base.isdispatchtuple(tt)
@@ -1071,7 +1086,7 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
         # ... where a method takes it: a declaration types a call's result, it makes no method. In the module's own code
         # a declared call at an open value that no method takes at the stand-in only raises there (§14.1), whatever its
         # declaration: a declared signature takes an unbounded variable only where a method covers every type (§14.3)
-        if own && got isa Vector && isempty(got) && mentions_standin(tt)
+        if own && got isa Vector && isempty(got) && mentions_standin(tt) && !_standin_operation(tt)
             push!(iw.faults, (k, :needs_method, string(_callform(tt), " has no method at the open value: its declaration ",
                 "types the result, no method covers the variable; bound it by a trait whose contract has the function, in ", loc)))
             return
