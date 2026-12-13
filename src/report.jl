@@ -55,7 +55,9 @@ end
 function Base.show(io::IO, r::PirateReport)
     m = r.method
     what = m isa PirateMembership ?
-        "the membership of `$(_short(m.member, 40))` in `$(_short(m.trait, 40))`, declared by $(_owner_name(r.definer)), which owns neither the trait nor the type" :
+        "the membership of `$(_short(m.member, 40))` in `$(_short(m.trait, 40))`" *
+        (m.written === nothing ? "" : ", made by `@implement $(_short(m.written, 40))` (a set it joins)") *
+        ", declared by $(_owner_name(r.definer)), which owns neither the trait nor the type" :
         "`$(_callform(m.sig))`, defined by $(_owner_name(r.definer)) in $(m.module), " * _pirate_why(m, r.definer)
     print(io, "a pirate ended code compiled by facts that only a stakeholder's change or a pirate can end: ", what,
           r.sig === nothing ? "" : ", wins at `$(_callform(r.sig))`",
@@ -128,9 +130,7 @@ function _report_endings!(es::Vector{Any})
     for key in order
         m = key::Method
         r = if _is_membership_method(m)
-            b = Base.unwrap_unionall(m.sig)::DataType
-            PirateReport(PirateMembership(_sig_arg(b.parameters[2]), _sig_arg(b.parameters[3]), m.module),
-                         owner(m.module), nothing, byc[key])
+            PirateReport(_membership_method_pm(m), owner(m.module), nothing, byc[key])
         else
             PirateReport(m, owner(m.module), get(sigs, m, nothing), byc[key])
         end

@@ -449,6 +449,20 @@ function _membership_method_pirate(m::Method)
     return !isempty(_pirate_joined_pairs(m.module, X, _image_membership(m)[1], pw - 1))
 end
 
+# The pirate's pair a membership's method makes, as `PirateMembership` names it: the pair written, or the first pair made
+# through a set its set joins (traits §12.1), its holding asked in the world before the method's
+function _membership_method_pm(m::Method)
+    b = Base.unwrap_unionall(m.sig)::DataType
+    X = _sig_arg(b.parameters[2]); S = _sig_arg(b.parameters[3])
+    definer = owner(m.module)
+    pw = m.primary_world
+    if (owns(definer, _type_owner(bare(X))) || owns(definer, _type_owner(S))) && pw != typemax(UInt) && pw > 1
+        jp = _pirate_joined_pairs(m.module, bare(X), _image_membership(m)[1], pw - 1)
+        isempty(jp) || return PirateMembership(jp[1][2], jp[1][1], m.module, bare(X))
+    end
+    return PirateMembership(X, S, m.module)
+end
+
 "Strict mode's part of the definition hook: before the method is visible, the walk; after, the log."
 function _strict_on_definition(m::Method, after::Bool)
     STRICT[] || return nothing
