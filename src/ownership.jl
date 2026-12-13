@@ -398,7 +398,10 @@ end
 # The sets a declaration in the set `X` puts its member in: `X` and every set whose type name `X`'s type name reaches by
 # the set-in-set entries in force (its supertraits, transitively; compiler §4.5's reachability), by type names, `X`'s
 # own first.
-function _sets_joined(@nospecialize(X))
+# (it reads the entries of a type name, values of any type: reached through a run-time site by intent, as the library's
+# code that handles values of any type by its purpose is, W-167)
+_sets_joined(@nospecialize(X)) = _runtime_site(_sets_joined_body, X)::Vector{Any}
+function _sets_joined_body(@nospecialize(X))
     w = Base.get_world_counter()
     X0 = bare(X)
     out = Any[X0]
