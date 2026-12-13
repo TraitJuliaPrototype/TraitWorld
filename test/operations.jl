@@ -143,9 +143,13 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
         f = TraitWorld.operations(1.5)
         # (a float is a member of Base's `Equatable` too, a set whose contract is the declared signatures that name it)
         # (and of Base's `ConvertsTo`: a float converts to the integers, raising where it is no integer, traits §10.6)
-        @test [g.trait for g in f.traits] == Any[BoundedText, ConvertsTo, Base.Equatable]
-        @test texts(f.traits[1].operations) == ["textbound(x::BoundedText)::Int"]
-        @test f.traits[1].via == "as Number"
+        # (and of Base's numeric hierarchy and order, traits §10.6: `FloatLike`, through it `Arithmetic`, `Additive`,
+        # `Ordered`)
+        @test [g.trait for g in f.traits] == Any[Additive, Arithmetic, BoundedText, ConvertsTo, Base.Equatable, FloatLike, Ordered]
+        bt = f.traits[findfirst(g -> g.trait === BoundedText, f.traits)]
+        @test texts(bt.operations) == ["textbound(x::BoundedText)::Int"]
+        @test bt.via == "as Number"
+        @test texts(f.traits[1].operations) == ["+(a::Additive, b::Self)::Self", "-(a::Additive, b::Self)::Self", "zero(a::Additive)::Self"]
         @test length(f.other) == 12 && f.more > 0                       # the bound, with the count of the rest
         @test length(TraitWorld.operations(1.5; limit = 3).other) == 3
         v = TraitWorld.operations([1.0, 2.0])
