@@ -171,13 +171,14 @@ mutable struct _SigBuild
 end
 _SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members)
 
-# Whether the trait instance `X` (or an intersection), or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
+# Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
 # result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
 # read from the marks of the compiler's entries (compiler §7.1).
 function _same_type_trait(@nospecialize(X))
     u = Base.unwrap_unionall(X)
-    # (a trait instance, or an intersection of them, `All{IntegerLike, Bounded}`: its components' entries)
-    (u isa DataType && isabstracttype(u) && !_has_free(X) && (istrait(u) || u.name === Base.unwrap_unionall(Core.All).name)) || return false
+    # (a trait instance; an intersection keeps its box, traits T-200: a stand-in declared under `All{X, Y}` is no subtype
+    # of its components)
+    (u isa DataType && isabstracttype(u) && !_has_free(X) && istrait(u)) || return false
     return CC.same_type_set(X)
 end
 
