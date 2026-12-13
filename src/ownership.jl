@@ -335,17 +335,20 @@ end
 
 _owner_name(@nospecialize(o)) = o === :Julia ? "Julia" : string(o)
 
-# A membership is declared by the trait's owner or the type's owner (traits §12.1); one in a package
-# extension names each of its triggers. Returns whether the membership is a pirate's (traits §12.2):
-# one by neither owner. It behaves as a pirate's method: refused in a scope that declares `no_pirates`,
-# followed elsewhere with a warning, and under strict mode refused where it would change code compiled
-# by facts (`_declare_pirate!`).
+# A membership is declared by the trait's owner or the type's owner (traits §12.1), for every pair it makes: the member
+# in the set written and in each set that set joins, and, for a trait declared a member, each of its members in those
+# sets; a pair other than the one written may hold already. One in a package extension names each of its triggers.
+# Returns whether the membership is a pirate's (traits §12.2): a pair made by neither owner. It behaves as a pirate's
+# method: refused in a scope that declares `no_pirates`, followed elsewhere with a warning, and under strict mode refused
+# where it would change code compiled by facts (`_declare_pirate!`).
 function _check_membership_owner(mod::Module, @nospecialize(X), @nospecialize(member))
     definer = owner(mod)
     to = _type_owner(bare(X))
     mo = _type_owner(member)
-    if !(owns(definer, to) || owns(definer, mo))
+    written = !(owns(definer, to) || owns(definer, mo))
+    if written || !isempty(_pirate_joined_pairs(mod, X, member))
         what = _pirate_membership_text(mod, X, member)
+        _log_pirate_pair(written ? "written" : "joined", what)
         _no_pirates(mod) && throw(OwnershipError(what * ": a pirate's membership, and the scope declares `no_pirates`. " *
             "The trait's owner or the type's owner declares it, a foreign pair in the trait owner's package extension"))
         STRICT[] || _warn_pirate_membership(what)
@@ -362,10 +365,92 @@ function _check_membership_owner(mod::Module, @nospecialize(X), @nospecialize(me
     return false
 end
 
-function _pirate_membership_text(mod::Module, @nospecialize(X), @nospecialize(member))
-    return "@implement $(bare(X)) $member in $mod: $(_owner_name(owner(mod))) owns neither the trait " *
-        "(owned by $(_owner_name(_type_owner(bare(X))))) nor the type (owned by $(_owner_name(_type_owner(member))))"
+# The pair log (a tool for counting what the rule on pairs refuses, traits §12.1): with `JULIA_TW_PAIR_LOG=<file>`, one
+# line per pirate's membership declared, in a session or while an image is written: its kind (`written`: the pair
+# written; `joined`: a pair through a set the trait joins) and its text.
+function _log_pirate_pair(kind::String, what::String)
+    f = get(ENV, "JULIA_TW_PAIR_LOG", "")
+    isempty(f) && return nothing
+    _runtime_site() do
+        open(f, "a") do io
+            println(io, kind, "\t", replace(what, '\n' => ' '))
+        end
+    end
+    return nothing
 end
+
+function _pirate_membership_text(mod::Module, @nospecialize(X), @nospecialize(member))
+    definer = owner(mod)
+    owns(definer, _type_owner(bare(X))) || owns(definer, _type_owner(member)) ||
+        return "@implement $(bare(X)) $member in $mod: $(_owner_name(definer)) owns neither the trait " *
+            "(owned by $(_owner_name(_type_owner(bare(X))))) nor the type (owned by $(_owner_name(_type_owner(member))))"
+    # the pair written is owned; a pair it makes through a set the trait joins is not (traits §12.1)
+    parts = String[]
+    for (M, S) in _pirate_joined_pairs(mod, X, member)
+        push!(parts, "$M a member of $S (owned by $(_owner_name(_type_owner(S)))), and $M is owned by " *
+            "$(_owner_name(_type_owner(M)))")
+    end
+    return "@implement $(bare(X)) $member in $mod makes " * join(parts, "; ") * ": $(_owner_name(definer)) owns " *
+        "neither side of " * (length(parts) == 1 ? "that pair" : "those pairs") * " (a declaration makes a pair for the " *
+        "set written and for each set it joins)"
+end
+
+# The sets a declaration in the set `X` puts its member in: `X` and every set whose type name `X`'s type name reaches by
+# the set-in-set entries in force (its supertraits, transitively; compiler §4.5's reachability), by type names, `X`'s
+# own first.
+function _sets_joined(@nospecialize(X))
+    w = Base.get_world_counter()
+    X0 = bare(X)
+    out = Any[X0]
+    seen = Base.IdSet{Any}()
+    push!(seen, (Base.unwrap_unionall(X0)::DataType).name)
+    i = 1
+    while i <= length(out)
+        tn = (Base.unwrap_unionall(out[i])::DataType).name
+        i += 1
+        for en in tn.memberships
+            (getfield(en, :min_world) <= w <= getfield(en, :max_world)) || continue
+            sn = getfield(en, :set)
+            sn isa Core.TypeName || continue
+            sn in seen && continue
+            push!(seen, sn)
+            push!(out, sn.wrapper)
+        end
+    end
+    return out
+end
+
+# The pairs (member, set) a declaration of `member` in `X` by `mod` makes beyond the one written, that `mod`'s owner
+# owns neither side of and that do not hold already (traits §12.1): the member in each set `X` joins; for a trait as the
+# member (traits §5.9), each of its declared members in `X` and in each set `X` joins.
+function _pirate_joined_pairs(mod::Module, @nospecialize(X), @nospecialize(member), before::UInt = typemax(UInt))
+    definer = owner(mod)
+    out = Tuple{Any,Any}[]
+    sets = _sets_joined(X)
+    for k in 2:length(sets)
+        S = sets[k]
+        owns(definer, _type_owner(S)) && continue
+        owns(definer, _type_owner(member)) && continue
+        _holds_already(member, S, before) && continue
+        push!(out, (member, S))
+    end
+    if istrait(member)
+        for M in members_of(member)
+            owns(definer, _type_owner(M)) && continue
+            for S in sets
+                owns(definer, _type_owner(S)) && continue
+                _holds_already(M, S, before) && continue
+                push!(out, (M, S))
+            end
+        end
+    end
+    return out
+end
+
+# whether `M` is a member of the set `S` (at some instance) before the declaration: in the latest world, asked before it,
+# or in the world `before` (the world before a membership's method began, asked after it)
+_holds_already(@nospecialize(M), @nospecialize(S), before::UInt = typemax(UInt)) =
+    (before == typemax(UInt) ? Base.invokelatest(<:, M, S) : Base.invoke_in_world(before, <:, M, S))::Bool
 function _warn_pirate_membership(what::String)
     _runtime_site() do
         @warn what * ": a pirate's membership. It is followed; code that relied on its absence is compiled again. " *

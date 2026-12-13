@@ -90,3 +90,49 @@ end
         kindname(T) = :Int8
     end))
 end
+
+# A declaration makes a pair (member, set) for the set written and for each set it joins; each pair is declared by the
+# owner of its member or of its set, or holds already (traits §12.1; the Fable review of the architecture §4.1, probe 1)
+@eval Main module PairOwner
+using TraitWorld
+@trait OldY
+d(::OldY) = :set
+d(::Any) = 0
+struct Owned end
+end
+@eval Main module PairSub
+using TraitWorld
+import ..PairOwner
+@trait N <: PairOwner.OldY
+struct Mine end
+end
+@eval Main module PairSubStrict
+using TraitWorld
+import ..PairOwner
+@trait_module
+@trait NS <: PairOwner.OldY
+end
+@eval Main module PairMember
+using TraitWorld
+@trait Y
+struct MY end
+end
+@testset "a pair through a set the trait joins" begin
+    # owning only the subtrait, a declaration for a foreign type makes the foreign pair (Int8, OldY): a pirate's
+    @test_logs (:warn, r"makes Int8 a member of Main.PairOwner.OldY .*a pirate's membership") Core.eval(Main.PairSub, :(@implement N Int8))
+    @test Base.invokelatest(<:, Int8, Main.PairOwner.OldY)
+    # refused in a scope that declares no_pirates (a trait module's default)
+    @test_throws OwnershipError Core.eval(Main.PairSubStrict, :(@implement NS Int16))
+    @test !Base.invokelatest(<:, Int16, Main.PairOwner.OldY)
+    # the member's owner makes every pair of its own type
+    @test_logs Core.eval(Main.PairSub, :(@implement N Mine))
+    @test Base.invokelatest(<:, Main.PairSub.Mine, Main.PairOwner.OldY)
+    # a pair that holds already is made by no one: Owned joins OldY by its owner first
+    Core.eval(Main.PairOwner, :(@implement OldY Owned))
+    @test_logs Core.eval(Main.PairSub, :(@implement N Main.PairOwner.Owned))
+    # a trait declared a member brings its members: (Int64, OldY) by PairMember, which owns neither; its own MY is its own
+    Core.eval(Main.PairMember, :(@implement Y MY; @implement Y Int64))
+    @test_logs (:warn, r"makes Int64 a member of Main.PairOwner.OldY") match_mode = :any Core.eval(Main.PairMember, :(import ..PairOwner; @implement PairOwner.OldY Y))
+    @test Base.invokelatest(<:, Main.PairMember.MY, Main.PairOwner.OldY)
+    @test TraitWorld._pirate_joined_pairs(Main.PairSub, Main.PairSub.N, Int32) == [(Int32, Main.PairOwner.OldY)]
+end
