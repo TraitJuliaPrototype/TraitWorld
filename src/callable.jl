@@ -102,6 +102,13 @@ function (::Type{D})(f::Function) where {Z <: Core.Callable, D <: Dynamic{Z}}
     return _new_box(D, f)
 end
 
+# a box of an intersection of `Callable` with `ConvertsTo`, made from a function: refused as Base refuses every box of
+# `ConvertsTo` where it is made (traits T-198), the joint method of the two constructors (rule 3)
+function (::Type{D})(f::Function) where {Z <: All{Core.Callable, Base.ConvertsTo}, D <: Dynamic{Z}}
+    throw(ArgumentError(LazyString("Dynamic{", Z, "}: `ConvertsTo{T}` has no kept forms, so no box holds a value ",
+                                   "known by it (traits T-198); pass the value as it is")))
+end
+
 # A callable type that is no `Function` joins `Callable` (traits §9; lowering §9): one entry whose instance,
 # `Callable` itself, leaves both inputs free, by the type's owner.
 function _implement_callable!(mod::Module, @nospecialize(member))
