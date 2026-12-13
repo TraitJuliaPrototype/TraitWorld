@@ -99,8 +99,10 @@ function _default_ctor(m::Method)
     args = u.parameters[2:end]
     n > 0 && all(a -> a === Any, args) && return :untyped
     ft = Base.unwrap_unionall(T.name.wrapper)
-    all(i -> args[i] == fieldtype(ft, i) || args[i] isa TypeVar, 1:n) && return :typed
-    return :none
+    for i in 1:n
+        (args[i] == fieldtype(ft, i) || args[i] isa TypeVar) || return :none
+    end
+    return :typed
 end
 
 # the library's machinery: methods `@trait` and `@implement` define (an operation's forwarders at the kept forms,
@@ -145,7 +147,7 @@ function _package_methods(M::Module)
         end
         o = _owner_module(f)
         kind = o === nothing ? :internal : !_within_module(o, M) ? :foreign :
-               haskey(public, f) || (f isa Type && any(y -> y isa Type && _same_type(y, f), keys(public))) ? :public : :internal
+               haskey(public, f) || (f isa Type && _same_type_in(keys(public), f)) ? :public : :internal
         kind === :public && _default_ctor(m) === :untyped && (kind = :default)
         push!(out, (m, kind))
     end
@@ -154,6 +156,13 @@ function _package_methods(M::Module)
 end
 _same_type(@nospecialize(a), @nospecialize(b)) = (ua = Base.unwrap_unionall(a); ub = Base.unwrap_unionall(b);
     ua isa DataType && ub isa DataType && ua.name === ub.name)
+# whether a type among `ts` is the same type as `f` (a loop: a closure capturing `f` would be compiled for each type)
+function _same_type_in(ts, @nospecialize(f))
+    for y in ts
+        (y isa Type && _same_type(y, f)) && return true
+    end
+    return false
+end
 
 _where(m::Method) = string(m.file, ":", m.line)
 

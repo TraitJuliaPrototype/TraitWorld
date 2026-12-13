@@ -563,7 +563,10 @@ end
 # whether the kept forms' methods of the equation's function `f` are defined already (`_kept_equation`)
 function _kept_answers(@nospecialize(f))
     sig = Tuple{typeof(f), Type{Dynamic{Z}}} where Z
-    return any(m -> m.sig == sig, methods(f))
+    for m in methods(f)       # (a loop: a closure capturing `sig` would be compiled for each function)
+        m.sig == sig && return true
+    end
+    return false
 end
 
 # `_equation_value(f, X)` and `NoEquation` are Base's (`base/declared.jl`), since Base's own sets with an equation
