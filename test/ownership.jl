@@ -139,8 +139,17 @@ end
 
 # the pairs at the instance, a trait's members by its entries, holding by the declarer's dependencies (the Opus review of
 # FT-A1, H1 to H3)
+@eval Main module PairAbs
+abstract type AbsZ end
+struct CZ end
+struct FamZ{T} end
+struct FZ <: AbsZ end
+struct C2 end
+struct C3 end
+end
 @eval Main module PairZ
 using TraitWorld
+import ..PairAbs
 @trait Z
 @trait Z2 <: Z
 end
@@ -171,27 +180,31 @@ import ..PairOwner
 end
 @testset "the pairs at the instance, a trait's members, holding by dependencies" begin
     # H1: a trait declared a member brings each member by its entries: a subtrait's, a family, a closed abstract type
-    Core.eval(Main.PairZ, :(@implement Z2 Int32; @implement Z Vector{T} where {T}; @implement Z AbstractFloat))
+    # (the members' types are a third module's, so that no other file's types change)
+    Core.eval(Main.PairZ, :(@implement Z2 PairAbs.CZ; @implement Z PairAbs.FamZ{T} where {T}; @implement Z PairAbs.AbsZ))
     jp = TraitWorld._pirate_joined_pairs(Main.PairZ, Main.PairOwner.OldY, Main.PairZ.Z)
     ms = Any[p[1] for p in jp]
-    @test any(M -> M === Int32, ms)
-    @test any(M -> M == (Vector{T} where T), ms)
-    @test any(M -> M === AbstractFloat, ms)
+    @test any(M -> M === Main.PairAbs.CZ, ms)
+    @test any(M -> M == (Main.PairAbs.FamZ{T} where T), ms)
+    @test any(M -> M === Main.PairAbs.AbsZ, ms)
     @test all(p -> p[2] === Main.PairOwner.OldY, jp)
     @test !any(M -> M === Main.PairZ.Z2, ms)               # its own subtrait: owned
-    @test_logs (:warn, r"Int32 a member of Main.PairOwner.OldY") match_mode = :any Core.eval(Main.PairZ, :(import ..PairOwner; @implement PairOwner.OldY Z))
+    @test_logs (:warn, r"CZ a member of Main.PairOwner.OldY") match_mode = :any Core.eval(Main.PairZ, :(import ..PairOwner; @implement PairOwner.OldY Z))
+    @test Base.invokelatest(<:, Main.PairAbs.FZ, Main.PairOwner.OldY)
     # H2: at the instance: NI{:a} <: OldI{:a}, and Int8 is under OldI at another instance only
-    Core.eval(Main.PairIA, :(@implement OldI{:b} Int8))
-    @test TraitWorld._pirate_joined_pairs(Main.PairIB, Main.PairIB.NI{:a}, Int8) == [(Int8, Main.PairIA.OldI{:a})]
-    @test isempty(TraitWorld._pirate_joined_pairs(Main.PairIB, Main.PairIB.NI{:b}, Int8))   # holds already, by PairIA
+    C2 = Main.PairAbs.C2
+    Core.eval(Main.PairIA, :(@implement OldI{:b} $C2))
+    @test TraitWorld._pirate_joined_pairs(Main.PairIB, Main.PairIB.NI{:a}, C2) == [(C2, Main.PairIA.OldI{:a})]
+    @test isempty(TraitWorld._pirate_joined_pairs(Main.PairIB, Main.PairIB.NI{:b}, C2))   # holds already, by PairIA
     # H2: a set joined at another instance only is no set this declaration joins
     Core.eval(Main.PairNames, :(@implement PairOwner.OldY NN{:x}))
     @test isempty(TraitWorld._pirate_joined_pairs(Main.PairNames, Main.PairNames.NN{:y}, Int64))
     @test TraitWorld._pirate_joined_pairs(Main.PairNames, Main.PairNames.NN{:x}, UInt16) == [(UInt16, Main.PairOwner.OldY)]
     # H3: a pair holds already only by a declaration in the declarer's dependency closure: PairThird's (a pirate's) is not
-    @test_logs (:warn, r"UInt8 a member of Main.PairOwner.OldY") match_mode = :any Core.eval(Main.PairThird, :(@implement N3 UInt8))
-    @test Base.invokelatest(<:, UInt8, Main.PairOwner.OldY)
-    @test TraitWorld._pirate_joined_pairs(Main.PairSub, Main.PairSub.N, UInt8) == [(UInt8, Main.PairOwner.OldY)]
+    C3 = Main.PairAbs.C3
+    @test_logs (:warn, r"C3 a member of Main.PairOwner.OldY") match_mode = :any Core.eval(Main.PairThird, :(@implement N3 $C3))
+    @test Base.invokelatest(<:, C3, Main.PairOwner.OldY)
+    @test TraitWorld._pirate_joined_pairs(Main.PairSub, Main.PairSub.N, C3) == [(C3, Main.PairOwner.OldY)]
     @test TraitWorld._dep_closure(Main.PairSub) == Any[:Julia, Main.PairSub, TraitWorld, Main.PairOwner] ||
           Main.PairOwner in TraitWorld._dep_closure(Main.PairSub)
     @test !(Main.PairThird in TraitWorld._dep_closure(Main.PairSub))
