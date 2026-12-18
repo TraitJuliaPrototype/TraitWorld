@@ -81,9 +81,11 @@ function _shadow_reader5(keep, st::_BoundaryState, world::UInt)
                          CC.declared_open_argument(interp, p)), 2:length(args))
                 _boundary_at!(st2, r.mi, m, line, f, args)
             end
+            # (the second hook is asked at the lookup, at the lookup's types where they are not the call's: `!==`'s)
+            la = row.lookup === nothing ? args : row.lookup::Vector{Any}
             if (row.flags & CC.CRF_COVERING) != 0 &&
-               any(i -> (a = args[i]; !CC.isvarargtype(a) && CC.closed_abstract_argument(interp, CC.widenconst(a))), 2:length(args))
-                _boundary_abstract_at!(st2, r.mi, m, line, f, args)
+               any(i -> (a = la[i]; !CC.isvarargtype(a) && CC.closed_abstract_argument(interp, CC.widenconst(a))), 2:length(la))
+                _boundary_abstract_at!(st2, r.mi, m, line, f, la)
             end
         end
     end
