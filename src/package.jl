@@ -167,6 +167,13 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     mi = sv.linfo
     m = mi.def
     m isa Method || return
+    return _boundary_at!(st, mi, m, sv, f, argtypes)
+end
+# the frame's line of the call: read from the frame being inferred, or given (the record's replay, W-192 FT-A3's probe E-596)
+_line_at(sv::CC.InferenceState, m::Method) = _line(sv, m)
+_line_at(line::Int, ::Method) = line
+# the boundary pass at one call of the method `m`'s instance `mi`, `at` the frame being inferred or the call's line
+function _boundary_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), argtypes::Vector{Any})
     # the module's own code (the owner rule, traits §14.1): Base's and other packages' code is theirs
     _within_module(m.module, st.root) || return
     (_is_trait_method(m) || _is_forwarder(m)) && return
@@ -182,7 +189,7 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     f === Base.kwerr && return                         # a keyword method's sorter reporting an unknown keyword
     classes = Symbol[_open_class(args[k]) for k in 2:length(args)]
     all(c -> c === :none, classes) && return
-    line = _line(sv, m)
+    line = _line_at(at, m)
     key = (m, line, f, Any[CC.widenconst(a) for a in args[2:end] if !(a isa Core.TypeofVararg)])
     key in st.seen && return
     push!(st.seen, key)
@@ -272,6 +279,9 @@ function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argty
     mi = sv.linfo
     m = mi.def
     m isa Method || return
+    return _boundary_abstract_at!(st, mi, m, sv, f, argtypes)
+end
+function _boundary_abstract_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), argtypes::Vector{Any})
     _within_module(m.module, st.root) || return
     (_is_trait_method(m) || _is_forwarder(m)) && return
     args = argtypes
@@ -293,7 +303,7 @@ function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argty
     _within_module(owner, st.root) && return
     (_is_operation_fn(F) || _has_declared(_callee_type(f))) && return
     CC.is_owner_only(f isa Type ? Type{f} : F) && return
-    line = _line(sv, m)
+    line = _line_at(at, m)
     key = (m, line, f, wts, :abstract)
     key in st.seen && return
     push!(st.seen, key)
@@ -499,6 +509,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     base = _build_base()
     # (its frames' typed code as written is kept for the walk: one inference answers both, GT-39 (a))
     keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[] && _MODULAR_CC[], root = rootmod)
+    # (W-192 FT-A3's probe, E-596: the record's replay of the boundary pass is compared with this one)
+    _BOUNDARY_TAP[] isa Vector{Any} && push!(_BOUNDARY_TAP[]::Vector{Any}, (keep, st))
     mis = Any[]
     entry_of = IdDict{Any,Int}()
     for (j, sig) in enumerate(sigs)
@@ -744,6 +756,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
 end
 # the walk's readings from the check's own inference, and those read apart (GT-39 (a); `JULIA_TW_PACKAGE_CHECK` prints them)
 const _WALK_STATS = [0, 0]
+# W-192 FT-A3's probe (E-596): where a vector, each package check's closed check and boundary state are pushed to it
+const _BOUNDARY_TAP = Ref{Any}(nothing)
 
 # The key under which a check notes that it reached a function, or nothing where a later method cannot change a verdict
 # through it: the package's own functions and constructors (by their type's name), not a declared function (rule 10
