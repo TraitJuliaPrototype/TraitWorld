@@ -162,6 +162,7 @@ const _ONDEMAND = Dict{Symbol,Int}()
 # on demand and checked against that code (B10)
 function _shadow_record_of(@nospecialize(t), world::UInt)
     t isa CC.CallRecord && return t
+    t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
     mi = t isa Core.CodeInstance ? CC.get_ci_mi(t) : t
     mi isa Core.MethodInstance || return nothing
     ci = CC.record_code_of(mi, nothing, true)
