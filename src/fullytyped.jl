@@ -131,6 +131,8 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     _build_base()                                   # (read before the world is taken)
     world === nothing && (world = Base.get_world_counter())
     w = _walk(sig, world)
+    # the record of each inferred call in shadow (W-192 FT-A3 step (a)): the walk's sites against the record's
+    _shadow_on() && _shadow_reader12(sig, w, world)
     got = _build_sites(sig, world, w.sites; package)
     got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates,
                                                String[], w.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])

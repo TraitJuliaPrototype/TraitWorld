@@ -169,7 +169,7 @@ function _boundary!(st::_BoundaryState, interp, @nospecialize(f), argtypes::Vect
     m isa Method || return
     return _boundary_at!(st, mi, m, sv, f, argtypes)
 end
-# the frame's line of the call: read from the frame being inferred, or given (the record's replay, W-192 FT-A3's probe E-596)
+# the frame's line of the call: read from the frame being inferred, or given (the record's replay in shadow, W-192 FT-A3)
 _line_at(sv::CC.InferenceState, m::Method) = _line(sv, m)
 _line_at(line::Int, ::Method) = line
 # the boundary pass at one call of the method `m`'s instance `mi`, `at` the frame being inferred or the call's line
@@ -509,8 +509,6 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     base = _build_base()
     # (its frames' typed code as written is kept for the walk: one inference answers both, GT-39 (a))
     keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[] && _MODULAR_CC[], root = rootmod)
-    # (W-192 FT-A3's probe, E-596: the record's replay of the boundary pass is compared with this one)
-    _BOUNDARY_TAP[] isa Vector{Any} && push!(_BOUNDARY_TAP[]::Vector{Any}, (keep, st))
     mis = Any[]
     entry_of = IdDict{Any,Int}()
     for (j, sig) in enumerate(sigs)
@@ -527,6 +525,8 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     try
         errors, parents = isempty(mis) ? (Any[], nothing) :
             _with_build_settings(() -> CC.closed_check(mis, world, base; keep))[1:2]
+        # the record of each inferred call in shadow (W-192 FT-A3 step (a)): the boundary pass replayed from it
+        isempty(mis) || !_shadow_on() || _shadow_reader5(keep, st, world)
         byMI, reach_ = _check_reach(keep, mis)
         entries_of(mi) = [entry_of[mis[r]] for r in get(reach_, mi, Int[])]
         # the functions each entry's check reached (a method added to one later checks the entry again, traits §14.3)
@@ -756,8 +756,6 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
 end
 # the walk's readings from the check's own inference, and those read apart (GT-39 (a); `JULIA_TW_PACKAGE_CHECK` prints them)
 const _WALK_STATS = [0, 0]
-# W-192 FT-A3's probe (E-596): where a vector, each package check's closed check and boundary state are pushed to it
-const _BOUNDARY_TAP = Ref{Any}(nothing)
 
 # The key under which a check notes that it reached a function, or nothing where a later method cannot change a verdict
 # through it: the package's own functions and constructors (by their type's name), not a declared function (rule 10
