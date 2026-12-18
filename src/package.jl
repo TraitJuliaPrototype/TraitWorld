@@ -34,7 +34,7 @@ mutable struct _BoundaryState
     seen::Set{Any}
 end
 
-# the hook the compiler calls at each known call that takes an open value (`ClosedCheck.hook`, compiler §2.7)
+# the hook the compiler calls at each known call that takes an open value (the check mode's `hook`, `CompileMode`; compiler §2.7)
 struct _BoundaryHook
     st::_BoundaryState
 end
