@@ -871,6 +871,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             interp = BoundsInterp(native, st, BoundsMT(CC.method_table(native), st), owner)
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
+            PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
             nb = length(st.barrier)
             rt = try
                 fr = CC.typeinf_frame(interp, mi, false)
@@ -957,6 +958,7 @@ end
 
 # The switch at a module's end: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`
 const ENGINE = Ref(false)
+const PROGRESS = Ref(get(ENV, "FTA2_PROGRESS", "") == "1")
 bounds_engine!(on::Bool) = (ENGINE[] = on; nothing)
 use_bounds() = ENGINE[] || get(ENV, "JULIA_TW_ENGINE", "") == "bounds"
 
