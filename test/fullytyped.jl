@@ -271,10 +271,12 @@ end
     @test CycleTyped71.f(Any[1], 3) == 1
     r = fully_typed(CycleTyped71.f, (Vector{Any}, Int))
     @test isfullytyped(r) && !isfullytyped(r; session = true)
-    # each session site in the cycle's code, `f`'s or `g`'s
-    @test !isempty(r.session_sites) &&
-          all(s -> s.code.def in (only(methods(CycleTyped71.f)), only(methods(CyclePlain71.g))), r.session_sites)
-    @test all(s -> !any(c -> occursin("of a value of type Module", c), s.cause), r.session_sites)
+    # the session's site is `f`'s call of `CyclePlain71.g`, a value its code, inferred in the cycle, types `Any` (open
+    # issue 293: a fresh inference by facts settles it; fixed, the site is `g`'s `+(::Int64, ::Any)`, and this flips)
+    s = only(r.session_sites)
+    @test s.kind === :callee && s.code.def === only(methods(CycleTyped71.f)) &&
+          occursin("(::Any)(::Vector{Any}, ::Int64)", s.call)
+    @test !any(c -> occursin("of a value of type Module", c), s.cause)
 end
 
 # The record's query cut at its bound says so, with the records it did not read; the verdict stays the build's (open
