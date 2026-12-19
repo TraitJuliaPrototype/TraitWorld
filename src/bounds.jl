@@ -37,6 +37,7 @@ struct Msg
     parts::Tuple
 end
 Msg(xs...) = Msg(xs)
+Msg(s::AbstractString) = Msg((s,))     # (the struct's own constructor would take one part as the tuple, and convert it)
 Base.string(m::Msg) = string(m.parts...)
 Base.print(io::IO, m::Msg) = foreach(x -> print(io, x), m.parts)
 Base.:(==)(a::Msg, b::Msg) = a.parts == b.parts
@@ -88,7 +89,7 @@ mutable struct State
     world::UInt
     bound::IdDict{Any,Any}          # stand-in => its bound
     memo::IdDict{Any,Bool}          # a type => whether it holds a stand-in
-    gmemo::Dict{Any,Any}            # a call's type => the lookup under the bound
+    gmemo::IdDict{Any,Any}          # a call's type => the lookup under the bound (keyed by the type's identity)
     notes::IdDict{Any,FrameNotes}   # a method instance => what its frame noted
     barrier::Vector{Any}            # (method, signature) to check at its own check signature
     sv::Any
@@ -100,7 +101,7 @@ const OWNER = Dict{UInt,Any}()
 function cache_of(world::UInt)
     get!(CACHE, world) do
         (notes = IdDict{Any,FrameNotes}(), verdicts = Dict{Tuple{Method,Any},BoundsVerdict}(),
-         bound = IdDict{Any,Any}(), gmemo = Dict{Any,Any}(), rt = Dict{Any,Any}())
+         bound = IdDict{Any,Any}(), gmemo = IdDict{Any,Any}(), rt = Dict{Any,Any}())
     end
 end
 
@@ -239,21 +240,45 @@ CC.closed_modular_result(i::BoundsInterp, @nospecialize(atype), @nospecialize(rt
 CC.isoverlayed(t::BoundsMT) = CC.isoverlayed(t.inner)
 CC.findsup(@nospecialize(sig::Type), t::BoundsMT) = CC.findsup(sig, t.inner)
 
-# Julia's lookup, kept with the range of worlds it holds in (Julia's own answer): reused in every world of the range
-# (a lookup with an ambiguity starts with this marker: no case settles it)
+# Julia's lookup, kept across worlds as Julia keeps its own code: keyed by the signature's identity (egal, as Julia's
+# type caches are), valid from the world it was made in until the method table invalidates it. Its validity is an
+# instance of the check's own (a `CodeInstance` under the owner `LOOKUP_OWNER`, in no cache) with the lookup's edges:
+# the signature at the method table (a method added that may take the call, or a membership replayed, ends it) and each
+# matched method's instance (a method deleted ends it); its `max_world` is what Julia's invalidation sets.
+# (A lookup with an ambiguity starts with the marker `AMBIGUOUS`: no case settles it.)
 const AMBIGUOUS = :ambiguous
-const LOOKUPS = Dict{Tuple{Any,Int,Bool},Tuple{Any,UInt,UInt}}()
+const LOOKUP_OWNER = :bounds_check_lookup
+const LOOKUPS = Dict{Tuple{Int,Bool},IdDict{Any,Tuple{Any,UInt,Core.CodeInstance}}}()
+_anchor() = nothing
+const ANCHOR = Ref{Any}(nothing)
+anchor_mi() = (a = ANCHOR[]; a === nothing ? (ANCHOR[] = CC.specialize_method(only(methods(_anchor)), Tuple{typeof(_anchor)}, Core.svec())) : a)::Core.MethodInstance
+function validity(@nospecialize(sig), ms, world::UInt)
+    ci = Core.CodeInstance(anchor_mi(), LOOKUP_OWNER, Any, Any, nothing, nothing, Int32(0), world, typemax(UInt),
+                           UInt32(0), nothing, nothing, Core.svec())
+    ccall(:jl_method_table_add_backedge, Cvoid, (Any, Any), sig, ci)
+    if ms isa Vector
+        for mm in ms
+            mm isa Core.MethodMatch || continue
+            ccall(:jl_method_instance_add_backedge, Cvoid, (Any, Any, Any), CC.specialize_method(mm), nothing, ci)
+        end
+    end
+    return ci
+end
+valid_in(ci::Core.CodeInstance, w0::UInt, world::UInt) = w0 <= world <= (@atomic :acquire ci.max_world)
 function lookup(@nospecialize(sig), lim::Int, world::UInt; couldmode::Bool = false)
-    k = (sig, lim, couldmode)
-    hit = get(LOOKUPS, k, nothing)
-    hit !== nothing && hit[2] == world && return hit[1]
+    tab = get!(() -> IdDict{Any,Tuple{Any,UInt,Core.CodeInstance}}(), LOOKUPS, (lim, couldmode))
+    hit = get(tab, sig, nothing)
+    hit !== nothing && valid_in(hit[3], hit[2], world) && return hit[1]
     lo = Ref{UInt}(typemin(UInt)); hi = Ref{UInt}(typemax(UInt))
     amb = Ref{Int32}(0)
     ms = could(() -> Base._methods_by_ftype(sig, nothing, lim, world, true, lo, hi, amb), couldmode)
     amb[] != 0 && ms isa Vector && (ms = Any[AMBIGUOUS; ms])
-    LOOKUPS[k] = (ms, world, world)
+    # (a lookup made in an older world than the latest is not kept: methods added since are not in its edges' reach)
+    world == Base.get_world_counter() && (tab[sig] = (ms, world, validity(sig, ms, world)))
     return ms
 end
+lookup_valid_from(@nospecialize(sig), lim::Int, couldmode::Bool = false) =
+    (h = get(get(LOOKUPS, (lim, couldmode), Dict()), sig, nothing); h === nothing ? nothing : h)
 
 could(f, on::Bool) = on ? (old = ccall(:jl_set_membership_could, Cint, (Cint,), 1);
                           try f() finally ccall(:jl_set_membership_could, Cint, (Cint,), old) end) : f()
@@ -285,12 +310,14 @@ function _gen(st::State, @nospecialize(T), vars, depth)
     return T
 end
 # the methods that may take a call for some type under the bound (`nothing`: too many)
+# (the generalized type per call type, kept: a stand-in's bound is its own; the lookup is kept as `lookup` keeps it)
+const GENERALIZED = IdDict{Any,Tuple{Any,Any,Bool}}()
 function under_bound(st::State, @nospecialize(sig))
-    get!(st.gmemo, sig) do
+    gen, vars, cm = get!(GENERALIZED, sig) do
         gen, vars = generalize(st, sig)
-        ms = lookup(gen, 60, st.world; couldmode = any(v -> has_open(v.ub), values(vars)))
-        (gen, vars, ms)
+        (gen, vars, any(v -> has_open(v.ub), values(vars)))
     end
+    return (gen, vars, lookup(gen, 60, st.world; couldmode = cm))
 end
 covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.fully_covers, ms)
 ambiguous(ms) = ms isa Vector && !isempty(ms) && ms[1] === AMBIGUOUS
@@ -360,6 +387,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         return MethodLookupResult(Any[], CC.WorldRange(), false, nothing)
     end
     # the module's own function at an open value: every method under the bound, each arm narrowed
+    TRACE[] && trace(:lookup, sig)
     res = CC.findall(sig, t.inner; limit)
     gen, vars, G = under_bound(st, sig)
     if !(G isa Vector)
@@ -418,31 +446,61 @@ function settled(st::State, @nospecialize(sig))
     return true
 end
 
-# Julia's own result of a call it infers (plain, in the session's cache): the check never reads the callee
-const JRT = Dict{Any,Tuple{Any,UInt,UInt}}()
-function julia_rt(st::State, @nospecialize(sig))
+# whether the methods Julia's lookup finds take every call of the type: a call no method takes raises (a fault in the
+# module's own code, traits §14.1), and Julia types it as `Union{}`, which no later rule sees
+function covered(st::State, @nospecialize(atype))
+    ms = matches(lookup(atype, 60, st.world))
+    ms isa Vector || return true                 # (more than 60 methods: left to `settled`'s rule)
+    isempty(ms) && return false
+    any(mm -> (mm::Core.MethodMatch).fully_covers, ms) && return true
+    return atype <: Union{Any[(mm::Core.MethodMatch).method.sig for mm in ms]...}
+end
+
+# Julia's own result of a call it infers (plain, in the session's cache): the check never reads the callee. Typed as Julia
+# types the call: where more methods may take it than Julia's limit for the call (`max_methods`, the function's or the
+# module's override, else the interpreter's), Julia's answer is `Any` and no method is inferred; else each method at the
+# call's types, its result read from Julia's code cache where it is there. Kept as the lookup it rests on is kept.
+# (the result and the code instances it was read from, with the lookup's validity: kept while each is valid)
+const JRT = IdDict{Any,Tuple{Any,UInt,Any,Vector{Core.CodeInstance}}}()
+function julia_rt(st::State, @nospecialize(sig), maxm::Int)
+    w = st.world
+    ms = matches(lookup(sig, 60, w))
+    (ms isa Vector && length(ms) > maxm) && return Any
     hit = get(JRT, sig, nothing)
-    hit !== nothing && hit[2] == st.world && return hit[1]
-    lookup(sig, 60, st.world)
-    lk = LOOKUPS[(sig, 60, false)]
-    r = _julia_rt(st, sig)
-    JRT[sig] = (r, lk[2], lk[3])
+    if hit !== nothing && (hit[3] === nothing ? hit[2] == w : valid_in(hit[3]::Core.CodeInstance, hit[2], w)) &&
+       all(ci -> valid_in(ci, (@atomic :acquire ci.min_world), w), hit[4])
+        return hit[1]
+    end
+    cis = Core.CodeInstance[]
+    r, cached = _julia_rt(st, sig, cis)
+    lk = lookup_valid_from(sig, 60)
+    # kept across worlds only where every result was Julia's cached code; else for this world
+    JRT[sig] = (r, w, cached && lk !== nothing && lk[2] == w ? lk[3] : nothing, cis)
     return r
 end
-function _julia_rt(st::State, @nospecialize(sig))
-    let
-        ms = matches(lookup(sig, 60, st.world))
-        ms isa Vector || return Any
-        isempty(ms) && return Union{}
-        nat = NativeInterpreter(st.world)
-        rt = Union{}
-        for mm in ms
-            r = try CC.typeinf_type(nat, CC.specialize_method(mm::Core.MethodMatch)) catch; nothing end
-            r === nothing && return Any
-            rt = CC.tmerge(rt, r)
+function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance})
+    ms = matches(lookup(sig, 60, st.world))
+    ms isa Vector || return Any, false
+    isempty(ms) && return Union{}, true
+    nat = NativeInterpreter(st.world)
+    rt = Union{}
+    cached = true
+    for mm in ms
+        mi = CC.specialize_method(mm::Core.MethodMatch)
+        # Julia's code cache first (its own result where it inferred the method), else Julia's inference of it
+        ci = CC.infers_other_policy(nat, mi) ? nothing :
+             (try CC.typeinf_ext(nat, mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end)
+        if ci isa Core.CodeInstance
+            push!(cis, ci)
+            r = ci.rettype
+        else
+            cached = false
+            r = try CC.typeinf_type(nat, mi) catch; nothing end
         end
-        rt
+        r === nothing && return Any, false
+        rt = CC.tmerge(rt, r)
     end
+    return rt, cached
 end
 done(@nospecialize(rt)) = CC.Future(CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo()))
 
@@ -472,10 +530,15 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     kft = ft === typeof(Core.kwcall) && length(u.parameters) >= 3 ? u.parameters[3] : ft
     fm = fn_module(kft)
     open = holds_standin(st, atype)
+    TRACE[] && trace(:call, (CC.frame_instance(sv).def, atype))
     # the module's own function: read (its lookup under the bound in `findall`); the library's machinery (the box's API,
     # the trait's functions) is read as the compiler's own rules are
     if within(fm, st.root)
         row!(st, sv, :own, atype)
+        # at concrete types a call no method takes raises; at an open value the lookup under the bound asks (`findall`)
+        # (a set's value other than its box is one a program's build branches over the members at: not asked here)
+        open || any(a -> !(a isa Core.TypeofVararg) && known_by_set(st, a) && !is_box(a), argtypes[2:end]) ||
+            covered(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
         return dflt()
     end
     if within(fm, TW) && !within(fm, TW.BaseTraits)
@@ -487,17 +550,25 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         fault!(st, sv, :bymethods, fm, Msg("a test by methods, ", kft, ", at an open value"))
         return done(Bool)
     end
-    # a call the library's machinery takes (a box's forwarder of an operation): read, as the compiler's rules are
-    lm = matches(lookup(atype, 4, st.world))
+    # an operation's call at a value typed by its set is typed by the contract (the box forwards it, lowering §2; a
+    # stand-in under the trait is a member): asked before the box's forwarder, which is never read for it
+    traitish = open || any(a -> is_box(a) || known_by_set(st, a), argtypes[2:end])
+    isop = traitish && (try CC.declared_operation_result(interp, argtypes, atype, sv) catch; nothing end) !== nothing
+    # a call the library's machinery takes (a box's forwarder that is no operation's call here): read, as the
+    # compiler's rules are
+    lm = isop ? nothing : matches(lookup(atype, 4, st.world))
     if lm isa Vector && !isempty(lm) && all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) || at_box(x.sig)), lm)
         row!(st, sv, :library, atype)
         return dflt()
     end
     # a function with a contract or declarations, at an open value or a value known by its trait: the compiler's own
     # typing (the contract's or the declaration's result; never the callee); a call it does not settle reaches `findall`
-    traitish = open || any(a -> is_box(a) || known_by_set(st, a), argtypes[2:end])
-    isop = traitish && (try CC.declared_operation_result(interp, argtypes, atype, sv) catch; nothing end) !== nothing
-    if traitish && (isop || has_contract_fn(kft))
+    # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
+    # it, so it is the function's undeclared call, below: rule 14's residual where the function is Julia's, a fault
+    # where it is another package's)
+    declared_here = isop || (has_contract_fn(kft) &&
+        (!open || (try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing end) !== nothing))
+    if traitish && declared_here
         if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
@@ -508,6 +579,13 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             _, _, G = under_bound(st, atype)
             G isa Vector && !covers_bound(G) &&
                 fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes for some type under the bound: ", atype))
+        end
+        # at a box, the contract's result holds only where the box forwards the operation (lowering §2): a box whose
+        # trait has no kept forms forwards nothing (`ConvertsTo{T}`, T-198), and no method takes the call there
+        if !open && any(a -> is_box(a), argtypes[2:end]) && !covered(st, atype)
+            fault!(st, sv, :nomethod, fm, Msg("no method takes the call at the box: ", atype))
+            row!(st, sv, :fault, atype)
+            return done(Union{})
         end
         row!(st, sv, :declared, atype)
         return dflt()
@@ -528,7 +606,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         ms isa Vector && !covers_bound(ms) &&
             fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes: ", atype))
         if !isconcretetype(drt) && Base.isdispatchtuple(atype)
-            m = typeintersect(drt, julia_rt(st, atype))
+            m = typeintersect(drt, julia_rt(st, atype, max_methods))
             m === Union{} || (drt = m)
         end
         row!(st, sv, :declared, atype)
@@ -561,7 +639,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         fault!(st, sv, :residual, fm, Msg("rests on ", fm, "'s undeclared ", kft, " at ", atype); residual = true)
         row!(st, sv, :residual, atype)
         gen, _, _ = under_bound(st, atype)
-        rt = julia_rt(st, gen)
+        rt = julia_rt(st, gen, max_methods)
         # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
         isconcretetype(rt) || rt === Union{} ||
             fault!(st, sv, :notyet, fm, Msg("not yet: Julia's undeclared ", kft, " at an open value, its result at the bound ", rt, " (no declaration states it in the variable's terms)"))
@@ -586,7 +664,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     end
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
-    return done(julia_rt(st, atype))
+    return done(julia_rt(st, atype, max_methods))
 end
 
 # a branch needs a `Bool` (traits §14.1): in the module's own code, a condition typed by anything wider is a fault
@@ -608,14 +686,36 @@ function branch_needs_bool!(me::CC.InferenceState, st::State)
 end
 const _MI = Core.MethodInstance
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
+    TRACE[] && trace(:frame, CC.frame_instance(me).specTypes)
     branch_needs_bool!(me, interp.st)
     return @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
 end
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance},
                          cycle_results::IdDict{_MI,CC.InferenceResult})
+    TRACE[] && trace(:frame, CC.frame_instance(me).specTypes)
     branch_needs_bool!(me, interp.st)
     return @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int,
                                    opt_cache::IdDict{_MI,Core.CodeInstance}, cycle_results::IdDict{_MI,CC.InferenceResult})
+end
+
+# The frame a lookup is made for: every known call sets it, not only the generic function's (`applicable`, `invoke`
+# and the tests by methods reach the method table through `abstract_call_known`'s own branches)
+function CC.abstract_call_known(interp::BoundsInterp, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                                sv::AbsIntState, max_methods::Int)
+    interp.st.sv = sv
+    return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+end
+
+# a test by methods at an open value is a fault (traits §14.1): `applicable` is typed by Julia before the table of
+# builtins, by its own lookup at the stand-in, which finds no method there and folds the branch
+function CC.abstract_applicable(interp::BoundsInterp, argtypes::Vector{Any}, sv::AbsIntState)
+    st = interp.st
+    if any(a -> holds_standin_lat(st, a), argtypes)
+        fault!(st, sv, :bymethods, Core, Msg("a test by methods, ", applicable, ", at an open value"))
+        row!(st, sv, :fault, CC.argtypes_to_type(argtypes))
+        return done(Bool)
+    end
+    return @invoke CC.abstract_applicable(interp::AbstractInterpreter, argtypes, sv)
 end
 
 function CC._hasmethod_tfunc(interp::BoundsInterp, argtypes::Vector{Any}, sv::AbsIntState)
@@ -801,6 +901,14 @@ function register_all!(st::State, @nospecialize(T), d::Int = 0)
     end
 end
 
+# The places of a check signature typed by a trait with an open parameter (`_open_places`, a function of the type alone),
+# kept per signature: the seeds are made only where there is a place
+const PLACES = IdDict{Any,Bool}()
+function place_seeds(@nospecialize(sig))
+    get!(() -> !isempty(TW._open_places(sig)), PLACES, sig) || return Tuple{Any,Any}[], TW.StandInVar[]
+    return TW._place_seeds(sig, 2)
+end
+
 # the frames an entry reaches through the module's own calls and barriers, and what they noted
 function collect_notes(st::State, roots::Vector{Any})
     seen = IdSet{Any}(); out = FrameNotes()
@@ -857,7 +965,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             if hit !== nothing
                 push!(out, hit); continue
             end
-            seeds, pvars = TW._place_seeds(sig, 2)
+            seeds, pvars = place_seeds(sig)
             register!(st, cs.vars); register!(st, pvars); register_all!(st, sig)
             assumed = Any[Mx => X for (X, Mx) in seeds]
             cc = CC.ClosedCheck(base; package = true, hook = nothing, assumed, unopt = false, modular = true, root)
@@ -959,6 +1067,14 @@ end
 # The switch at a module's end: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`
 const ENGINE = Ref(false)
 const PROGRESS = Ref(get(ENV, "FTA2_PROGRESS", "") == "1")
+# a line per frame and per lookup under the bound (the first 400 of each, then every 1000th): where a pass does not end
+const TRACE = Ref(get(ENV, "FTA2_TRACE", "") == "1")
+const TRACE_N = Dict{Symbol,Int}()
+function trace(kind::Symbol, @nospecialize(x))
+    n = TRACE_N[kind] = get(TRACE_N, kind, 0) + 1
+    (n <= 400 || n % 1000 == 0) && (println(stderr, "[", kind, " ", n, "] ", first(string(x), 400)); flush(stderr))
+    return nothing
+end
 bounds_engine!(on::Bool) = (ENGINE[] = on; nothing)
 use_bounds() = ENGINE[] || get(ENV, "JULIA_TW_ENGINE", "") == "bounds"
 
