@@ -383,6 +383,14 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         # another owner's function at an open value that the compiler did not settle by a contract or a declaration: it is
         # never read at a stand-in
         within(fm, TW) && !within(fm, TW.BaseTraits) && return CC.findall(sig, t.inner; limit)
+        # (a box's forwarder at an open value: the library's machinery, read as the compiler's rules are, as at a
+        # concrete box in `abstract_call_gf_by_type`; the kept forms' method of an operation, which forwards it
+        # (lowering §2), is that machinery whichever module defines the trait)
+        lm = matches(lookup(sig, 4, st.world))
+        lm isa Vector && !isempty(lm) &&
+            all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) ||
+                       (takes_box(x.sig) && TW._is_operation_fn(ft))), lm) &&
+            return CC.findall(sig, t.inner; limit)
         fault!(st, sv, :openvalue, fm, Msg("outside every declared signature of ", ft, ": ", sig))
         return MethodLookupResult(Any[], CC.WorldRange(), false, nothing)
     end
@@ -446,14 +454,12 @@ function settled(st::State, @nospecialize(sig))
     return true
 end
 
-# whether the methods Julia's lookup finds take every call of the type: a call no method takes raises (a fault in the
-# module's own code, traits §14.1), and Julia types it as `Union{}`, which no later rule sees
-function covered(st::State, @nospecialize(atype))
+# whether some method takes the call: a call no method takes raises at every value (a fault in the module's own code,
+# traits §14.1), and Julia types it as `Union{}`, which no later rule sees. (A call some methods take for some of its
+# values is the record's rule on calls left to dispatch, not this one.)
+function some_method(st::State, @nospecialize(atype))
     ms = matches(lookup(atype, 60, st.world))
-    ms isa Vector || return true                 # (more than 60 methods: left to `settled`'s rule)
-    isempty(ms) && return false
-    any(mm -> (mm::Core.MethodMatch).fully_covers, ms) && return true
-    return atype <: Union{Any[(mm::Core.MethodMatch).method.sig for mm in ms]...}
+    return !(ms isa Vector && isempty(ms))
 end
 
 # Julia's own result of a call it infers (plain, in the session's cache): the check never reads the callee. Typed as Julia
@@ -514,6 +520,23 @@ isfn(@nospecialize(ft), fns) = ft isa DataType && isdefined(ft, :instance) && an
 has_contract_fn(@nospecialize(ft)) = TW._is_operation_fn(ft) ||
     (tn = CC.declared_typename(ft); tn !== nothing && isdefined(tn, :declared))
 at_box(@nospecialize(sig)) = (u = Base.unwrap_unionall(sig); u isa DataType && any(p -> (q = Base.unwrap_unionall(p); q isa DataType && q.name === (Base.unwrap_unionall(Core.Dynamic)::DataType).name), u.parameters[2:end]))
+# whether a method's signature takes a box at a place (a method defined at a trait's kept forms, `Union{Compiled{…},
+# Dynamic{…}}` included): there an argument is a box at run time
+function takes_box(@nospecialize(sig))
+    u = Base.unwrap_unionall(sig)
+    u isa DataType || return false
+    D = (Base.unwrap_unionall(Core.Dynamic)::DataType).name
+    for p in u.parameters[2:end]
+        for q in Base.uniontypes(Base.unwrap_unionall(p))
+            q = Base.unwrap_unionall(q)
+            q isa DataType && q.name === D && return true
+        end
+    end
+    return false
+end
+# a call the library's machinery takes: every method Julia's lookup finds is the library's, a box's forwarder, or at a box
+library_call(ms) = ms isa Vector && !isempty(ms) &&
+    all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) || at_box(x.sig)), ms)
 is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t isa DataType && t.name === (Base.unwrap_unionall(Core.Dynamic)::DataType).name)
 
 function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
@@ -538,7 +561,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         # at concrete types a call no method takes raises; at an open value the lookup under the bound asks (`findall`)
         # (a set's value other than its box is one a program's build branches over the members at: not asked here)
         open || any(a -> !(a isa Core.TypeofVararg) && known_by_set(st, a) && !is_box(a), argtypes[2:end]) ||
-            covered(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
+            some_method(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
         return dflt()
     end
     if within(fm, TW) && !within(fm, TW.BaseTraits)
@@ -557,7 +580,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # a call the library's machinery takes (a box's forwarder that is no operation's call here): read, as the
     # compiler's rules are
     lm = isop ? nothing : matches(lookup(atype, 4, st.world))
-    if lm isa Vector && !isempty(lm) && all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) || at_box(x.sig)), lm)
+    if library_call(lm)
         row!(st, sv, :library, atype)
         return dflt()
     end
@@ -568,6 +591,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # where it is another package's)
     declared_here = isop || (has_contract_fn(kft) &&
         (!open || (try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing end) !== nothing))
+    TRACE[] && trace(:class, (atype, open, traitish, isop, declared_here))
     if traitish && declared_here
         if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
@@ -580,9 +604,12 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             G isa Vector && !covers_bound(G) &&
                 fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes for some type under the bound: ", atype))
         end
-        # at a box, the contract's result holds only where the box forwards the operation (lowering §2): a box whose
-        # trait has no kept forms forwards nothing (`ConvertsTo{T}`, T-198), and no method takes the call there
-        if !open && any(a -> is_box(a), argtypes[2:end]) && !covered(st, atype)
+        # in a method defined at a trait's kept forms, an argument is a box at run time: there the contract's result
+        # holds only where the box forwards the operation (lowering §2); a box whose trait has no kept forms forwards
+        # nothing (`ConvertsTo{T}`, T-198), and no method takes the call there. (Elsewhere a box is the check's own
+        # stand-in for a member, which the contract covers.)
+        fmeth = frame_method(sv)
+        if !open && fmeth !== nothing && takes_box(fmeth.sig) && any(a -> is_box(a), argtypes[2:end]) && !some_method(st, atype)
             fault!(st, sv, :nomethod, fm, Msg("no method takes the call at the box: ", atype))
             row!(st, sv, :fault, atype)
             return done(Union{})
@@ -698,18 +725,14 @@ function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::I
                                    opt_cache::IdDict{_MI,Core.CodeInstance}, cycle_results::IdDict{_MI,CC.InferenceResult})
 end
 
-# The frame a lookup is made for: every known call sets it, not only the generic function's (`applicable`, `invoke`
-# and the tests by methods reach the method table through `abstract_call_known`'s own branches)
-function CC.abstract_call_known(interp::BoundsInterp, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
-                                sv::AbsIntState, max_methods::Int)
-    interp.st.sv = sv
-    return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
-end
+# (The frame a lookup is made for, `st.sv`, is set by every transfer function of Julia's that reaches the method table:
+# the generic function's call, `applicable`, `hasmethod`, `invoke`; `audit_mt.sh` in experiments' `ne2` lists them.)
 
 # a test by methods at an open value is a fault (traits §14.1): `applicable` is typed by Julia before the table of
 # builtins, by its own lookup at the stand-in, which finds no method there and folds the branch
 function CC.abstract_applicable(interp::BoundsInterp, argtypes::Vector{Any}, sv::AbsIntState)
     st = interp.st
+    st.sv = sv
     if any(a -> holds_standin_lat(st, a), argtypes)
         fault!(st, sv, :bymethods, Core, Msg("a test by methods, ", applicable, ", at an open value"))
         row!(st, sv, :fault, CC.argtypes_to_type(argtypes))
@@ -720,6 +743,7 @@ end
 
 function CC._hasmethod_tfunc(interp::BoundsInterp, argtypes::Vector{Any}, sv::AbsIntState)
     st = interp.st
+    st.sv = sv
     if any(a -> holds_standin_lat(st, a), argtypes)
         fault!(st, sv, :bymethods, Core, Msg("a test by methods, hasmethod, at an open value"))
         return CC.CallMeta(Bool, Any, CC.Effects(), CC.NoCallInfo())
@@ -730,6 +754,7 @@ end
 # `invoke` at an open value: not yet
 function CC.abstract_invoke(interp::BoundsInterp, arginfo::CC.ArgInfo, si::CC.StmtInfo, sv::AbsIntState)
     st = interp.st
+    st.sv = sv
     if any(a -> holds_standin_lat(st, a), arginfo.argtypes)
         fault!(st, sv, :notyet, nothing, "not yet: invoke at an open value")
         return done(Any)
@@ -901,11 +926,13 @@ function register_all!(st::State, @nospecialize(T), d::Int = 0)
     end
 end
 
-# The places of a check signature typed by a trait with an open parameter (`_open_places`, a function of the type alone),
-# kept per signature: the seeds are made only where there is a place
+# The places of a check signature typed by a trait with an open parameter (`_open_places`, a function of the argument
+# types alone), kept per argument type: the seeds are made only where there is a place
 const PLACES = IdDict{Any,Bool}()
 function place_seeds(@nospecialize(sig))
-    get!(() -> !isempty(TW._open_places(sig)), PLACES, sig) || return Tuple{Any,Any}[], TW.StandInVar[]
+    u = sig::DataType
+    any(p -> get!(() -> !isempty(TW._open_places(Tuple{Nothing,p})), PLACES, p), u.parameters[2:end]) ||
+        return Tuple{Any,Any}[], TW.StandInVar[]
     return TW._place_seeds(sig, 2)
 end
 
