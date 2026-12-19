@@ -268,3 +268,31 @@ end
     @test_throws ImplementError LenType.nextlen(UInt(1):UInt(3))
     @test LenType.intlen(Base.OneTo(3)) === 4          # an `Int` range passes
 end
+
+## Base's sets whose contract is the declared signatures that name them (traits §10.4): the member check reads that
+## contract at a family's member's first use (Base's `Rational` and `Complex`, §5.10) and at a member of a trait under
+## the set (§4.5), as `@implement Base.Equatable T` reads it (open issue 314)
+module EqFam
+using TraitWorld
+@trait Key <: Base.Equatable
+struct Exact; x::Int; end
+Base.:(==)(a::Exact, b::Exact) = a.x == b.x
+struct Fuzzy; x::Float64; end
+Base.:(==)(a::Fuzzy, b::Fuzzy) = isnan(a.x) ? missing : a.x == b.x
+struct KFam{T}; x::T; end
+Base.:(==)(a::KFam, b::KFam) = a.x === b.x ? true : missing
+eqself(x::Base.Equatable) = x == x
+keyself(x::Key) = x == x
+end
+@testset "Equatable's members: a family's at its first use, a supertrait's at the declaration" begin
+    @test EqFam.eqself(1 // 2) === true && EqFam.eqself(big(1) // 3) === true
+    @test EqFam.eqself(1 + 2im) === true && EqFam.eqself(Complex(1 // 2, 1 // 3)) === true
+    Core.eval(EqFam, :(@implement Key Exact))
+    @test EqFam.Exact <: Base.Equatable && EqFam.keyself(EqFam.Exact(1)) === true
+    e = try Core.eval(EqFam, :(@implement Key Fuzzy)); nothing catch err; err end
+    @test e isa ImplementError && occursin("`==`", sprint(showerror, e))
+    @test !(EqFam.Fuzzy <: Base.Equatable)
+    Core.eval(EqFam, :(@implement Key KFam{T} where T))
+    e = try EqFam.keyself(EqFam.KFam(1)); nothing catch err; err end
+    @test e isa ImplementError && occursin("`==`", sprint(showerror, e))
+end
