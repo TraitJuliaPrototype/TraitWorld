@@ -292,8 +292,8 @@ end
 
 """
 The calls of the build's check's code that select a pirate's method (facts §11.3's lint; traits §14): each dispatch edge
-of each code instance the check made, valid in `world`, whose method is neither owned nor Julia's and whose definer
-holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
+of each code instance the check made, valid in `world`, whose method is neither owned nor Julia's, nor a membership's
+method, and whose definer holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
 line where the caller's record reaches the edge, else at the caller's method; one per method and line.
 """
 function _pirate_sites(keep, world::UInt)
@@ -307,6 +307,9 @@ function _pirate_sites(keep, world::UInt)
             e isa Core.MethodInstance || continue          # (a binding, a method table's edge)
             m = e.def
             m isa Method || continue
+            # (a membership's method, `Core.implements`, is the edge of a membership answer the code folded, which no
+            # call selects (compiler §5.6); who may declare the membership is the membership's own rule, traits §12.1)
+            _is_membership_method(m) && continue
             T = sigx isa CC.CallSigBackedge ? sigx.sig : sigx isa Type ? sigx : e.specTypes
             _owned_or_julia(m) && continue
             definer = owner(m.module)
