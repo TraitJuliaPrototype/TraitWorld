@@ -4,9 +4,10 @@
 #
 # Reader 5, the boundary pass (traits §14.3): the uses the hook recorded during a package's check, against the same pass
 # replayed from the rows at an open value of every record the check made (each round's, each constant's frame).
-# Reader 12, the session walk for root causes (`_walk`): its sites and the class of each site's first root cause,
-# against the record's query of step (b): from the entry's record, the rows not settled on a path that returns, down the
-# settled rows whose `below` says a fault lies below; a site's root cause the reaching definition of its argument.
+# Reader 12, the session walk for root causes (`_walk`): its sites and their root causes, against the record's query
+# the report switches to at step (b) (`_record_sites`: from the entry's record, the rows not settled on a path that
+# returns, down the settled rows whose `below` says a fault lies below; a site's root cause the reaching definition of
+# its argument, through a call's result into the callee's record).
 
 _shadow_on() = isdefined(CC, :record_shadow_path) && CC.record_shadow_path() !== nothing
 const _SV = isdefined(CC, :TrimVerifier) ? CC.TrimVerifier : nothing
@@ -128,66 +129,15 @@ function _shadow_site_class(x::RuntimeSite)
     end
     return :none
 end
-function _shadow_origin_class(o)
-    o isa Tuple || return :value
-    h = o[1]
-    h === :row && return o[3]::Symbol
-    return h::Symbol
-end
-# the kind of site a row not settled is, as the walk names it (`_site_kind`)
-function _shadow_row_site(row)
-    f = row.callee
-    f === nothing && return :callee
-    f === Core._apply_iterate && return :splat
-    (f === Core._call_latest || f === Core.invoke_in_world) && return :latest
-    return :dispatch
-end
-function _shadow_row_class(row, kind::Symbol)
-    o = row.origin
-    o === nothing && return :none
-    if kind === :callee
-        return _shadow_origin_class(o[1])
-    elseif kind === :dispatch && row.argtypes !== nothing
-        args = row.argtypes::Vector{Any}
-        for k in 2:min(length(args), length(o))
-            ft_abstract(CC.widenconst(args[k])) || continue
-            return _shadow_origin_class(o[k])
-        end
-    end
-    return :none
-end
-_shadow_innermost(frames) = (r = (nothing, 0); for (d, pc) in frames; m = d isa Core.MethodInstance ? d : nothing;
-                                                   m === nothing || (r = (m, pc)); end; r)
-
-const _ONDEMAND = Dict{Symbol,Int}()
-# a frame's record for the walk's question: the session's code's (of the policy the walk reads, facts), else one made
-# on demand and checked against that code (B10)
-function _shadow_record_of(@nospecialize(t), world::UInt)
-    t isa CC.CallRecord && return t
-    t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
-    mi = t isa Core.CodeInstance ? CC.get_ci_mi(t) : t
-    mi isa Core.MethodInstance || return nothing
-    ci = CC.record_code_of(mi, nothing, true)
-    if ci !== nothing
-        r = CC.call_record(ci)
-        r === nothing || ((r::CC.CallRecord).facts && return r)
-    end
-    rec, how = CC.call_record_on_demand(mi, world, true)
-    _ONDEMAND[how] = get(_ONDEMAND, how, 0) + 1
-    how === :differs && return nothing
-    return rec
-end
-
 """
-Reader 12 in shadow: the walk's sites of `sig` and their root causes' classes, against the record's query.
+Reader 12 in shadow (W-192 FT-A3 step (b)): the walk's sites of `sig` and their root causes against the record's query
+the report switches to (`_record_sites`), keyed by the call's place in the code as written (instance, statement): the
+sites each names alone, and of the sites both name the kind and the root cause, each compared whole and by its first
+class.
 """
 function _shadow_reader12(@nospecialize(sig), w, world::UInt)
     interp = CC.NativeInterpreter(world; facts = true)
-    # the walk's sites, keyed by the frame and statement of the code as written where the call is, and the callee
-    wk = Dict{Any,Symbol}(); wl = Dict{Any,Symbol}()
-    for x in w.sites
-        wl[(x.file, x.line, x.kind)] = _shadow_site_class(x)
-    end
+    wk = Dict{Any,Any}()
     for T in w.seen
         got = _ircode(T, interp, world)
         got === nothing && continue
@@ -204,63 +154,48 @@ function _shadow_reader12(@nospecialize(sig), w, world::UInt)
             kind = _site_kind(info, f, ft)
             (kind === :none || kind === :resolved) && continue
             _wrapper_targets!(Any[], Any[], ir, stmt, f) && continue
-            fmi, fpc = _shadow_innermost(CC.TrimVerifier.shadow_written_frames(ir.debuginfo, i))
-            s = _site(kind, ir, mi, i, stmt, interp, world)
-            wk[(fmi, fpc, f, kind)] = _shadow_site_class(s)
+            fr = _written_frames(ir.debuginfo, i)
+            fmi, fpc = isempty(fr) ? (nothing, 0) : fr[end]
+            wk[(fmi, fpc)] = _site(kind, ir, mi, i, stmt, interp, world)
         end
     end
-    # the record's sites: the entry's record, down the settled rows whose `below` says a fault lies below
-    rk = Dict{Any,Symbol}(); rl = Dict{Any,Symbol}()
-    ms = Base._methods_by_ftype(sig, 1, world)
-    nrec = 0
-    if ms isa Vector && length(ms) == 1
-        mi0 = CC.specialize_method(ms[1]::Core.MethodMatch)
-        r0 = _shadow_record_of(mi0, world)
-        work = r0 === nothing ? Any[] : Any[r0]
-        seen = IdSet{Any}()
-        while !isempty(work) && nrec < 2000
-            r = popfirst!(work)
-            r in seen && continue
-            push!(seen, r); nrec += 1
-            m = r.mi.def
-            (m isa Method && Base.moduleroot(m.module) === TraitWorld) && continue
-            for row in r.rows
-                (row.flags & CC.CRF_NESTED) == 0 || continue
-                ((row.flags & CC.CRF_RETURNS) != 0 && (row.flags & CC.CRF_RAISES) == 0) || continue
-                if row.kind === CC.CR_RTSITE || row.kind === CC.CR_DYNAMIC
-                    kind = _shadow_row_site(row)
-                    cls = _shadow_row_class(row, kind)
-                    rk[(r.mi, Int(row.pc), row.callee, kind)] = cls
-                    if m isa Method
-                        rl[(Symbol(m.file), _shadow_row_line(m, row), kind)] = cls
-                    end
-                elseif CC.cr_settled(row.kind) && row.below != 0
-                    for t in row.targets
-                        tr = _shadow_record_of(t, world)
-                        tr === nothing || tr in seen || push!(work, tr)
-                    end
-                end
-            end
-        end
+    q = _SessionRecords(world)
+    rs = _record_sites(sig, world; bound = 2000, q)
+    rk = Dict{Any,Any}()
+    for (key, k) in rs.at
+        rk[key] = rs.sites[k]
     end
     both = intersect(keys(wk), keys(rk))
-    agree = count(k -> wk[k] === rk[k], both)
-    lboth = intersect(keys(wl), keys(rl))
     entry = string(sig)
+    one(x::RuntimeSite) = string(x.kind, " ", x.file, ":", x.line, " ", x.call, " | ", join(x.cause, " <- "))
     for k in setdiff(keys(wk), keys(rk))
-        _shadow_line("reader12", entry, "walk-only", k[1], k[2], _SV.shadow_callee_name(k[3]), k[4], wk[k])
+        x = wk[k]
+        _shadow_line("reader12", entry, "walk-only", k[1], k[2], x.kind, _shadow_site_class(x), one(x))
     end
     for k in setdiff(keys(rk), keys(wk))
-        _shadow_line("reader12", entry, "record-only", k[1], k[2], _SV.shadow_callee_name(k[3]), k[4], rk[k])
+        x = rk[k]
+        _shadow_line("reader12", entry, "record-only", k[1], k[2], x.kind, _shadow_site_class(x), one(x))
     end
+    kinds = 0; causes = 0; classes = 0
     for k in both
-        wk[k] === rk[k] || _shadow_line("reader12", entry, "cause differs", k[1], k[2], _SV.shadow_callee_name(k[3]), k[4],
-                                        "walk ", wk[k], ", record ", rk[k])
+        a, b = wk[k], rk[k]
+        a.kind === b.kind && (kinds += 1)
+        _shadow_site_class(a) === _shadow_site_class(b) && (classes += 1)
+        if a.cause == b.cause && a.call == b.call
+            causes += 1
+        else
+            _shadow_line("reader12", entry, "cause differs", k[1], k[2], "walk: ", one(a), " || record: ", one(b))
+        end
     end
-    _shadow_line("reader12-entry", entry, "walk", length(wk), "record", length(rk), "both", length(both), "causes alike", agree,
-                 "by line", length(wl), length(rl), length(lboth), "records read", nrec, "signatures walked", length(w.seen),
-                 "on demand", sprint(show, _ONDEMAND))
-    _shadow_total!("reader 12", length(wk), length(rk), length(both), agree, length(wl), length(rl), length(lboth))
+    _shadow_line("reader12-entry", entry, "walk", length(wk), "record", length(rk), "both", length(both), "causes alike",
+                 causes, "classes alike", classes, "kinds alike", kinds, "records read", rs.read, "complete", rs.complete,
+                 "signatures walked", length(w.seen), "on demand", sprint(show, q.ondemand),
+                 "result cause", rs.result_cause == w.result_cause ? "alike" : "differs")
+    rs.result_cause == w.result_cause ||
+        _shadow_line("reader12", entry, "result cause differs", "walk: ", join(w.result_cause, " <- "), " || record: ",
+                     join(rs.result_cause, " <- "))
+    _shadow_total!("reader 12", length(wk), length(rk), length(both), causes, classes, kinds,
+                   rs.result_cause == w.result_cause ? 1 : 0, 1)
     CC.TrimVerifier.shadow_flush()
     return nothing
 end

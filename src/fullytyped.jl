@@ -324,6 +324,251 @@ function _nomethod_sites!(lists, seen, e, parents, program::Module = Core)
     return lists
 end
 
+# --- the record's query: a session's sites and their root causes (compiler §3.4, §2.7; traits §14) ----------------
+
+# How many records the query reads at most (the report's `complete`, `unread`)
+const _QUERY_BOUND = 400
+
+"""
+The session's reading of a frame (traits §14, fully typed in a session; compiler §3.4): the record of the frame's code
+compiled by facts, else one made on demand and used only where the code it describes has the same result and effects;
+`nothing` where there is none (a constant's frame inferred without a record, `FrameBits`, has its code's bits only).
+Memoized per query by instance.
+"""
+struct _SessionRecords
+    world::UInt
+    recs::IdDict{Any,Any}
+    ondemand::Dict{Symbol,Int}
+end
+_SessionRecords(world::UInt) = _SessionRecords(world, IdDict{Any,Any}(), Dict{Symbol,Int}())
+function (q::_SessionRecords)(@nospecialize(t))
+    t isa CC.CallRecord && return t
+    t isa CC.FrameBits && return nothing
+    t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
+    mi = t isa Core.CodeInstance ? CC.get_ci_mi(t) : t
+    mi isa Core.MethodInstance || return nothing
+    return get!(q.recs, mi) do
+        ci = CC.record_code_of(mi, nothing, true)
+        if ci !== nothing
+            r = CC.call_record(ci)
+            (r !== nothing && (r::CC.CallRecord).facts) && return r
+        end
+        rec, how = CC.call_record_on_demand(mi, q.world, true)
+        q.ondemand[how] = get(q.ondemand, how, 0) + 1
+        how === :differs ? nothing : rec
+    end
+end
+
+"""
+    _record_sites(sig, world; bound) -> (; sites, at, result, result_cause, complete, unread, read)
+
+The calls a session leaves to run time from `sig` (traits §14), each with its root cause, read from the record of each
+inferred call (compiler §3.4): from the entry's record, down the settled calls whose `below` says a fault lies in the
+code they reach, to each call left to run time on a path that returns; its root cause is each argument's reaching
+definition in the code as written, followed through a call's result into the callee's record. `at` maps a site's place
+in the code as written, `(instance, statement)`, to its index. The entry's result, and its root cause where it is
+abstract. At most `bound` records are read.
+"""
+function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUND, q::_SessionRecords = _SessionRecords(world))
+    sites = RuntimeSite[]
+    at = Dict{Any,Int}()
+    result, result_cause = Any, String[]
+    complete, unread, nread = true, 0, 0
+    ms = Base._methods_by_ftype(sig, 1, world)
+    (ms isa Vector && length(ms) == 1) || return (; sites, at, result, result_cause, complete, unread, read = nread)
+    mi0 = CC.specialize_method(ms[1]::Core.MethodMatch)
+    result = try CC.typeinf_type(CC.NativeInterpreter(world; facts = true), mi0) catch; nothing end
+    result === nothing && (result = Any)
+    r0 = q(mi0)
+    r0 === nothing && return (; sites, at, result, result_cause, complete, unread, read = nread)
+    ft_abstract(result) && (result_cause = _result_cause(r0, q, 0))
+    work = Any[r0]
+    seen = IdSet{Any}()
+    while !isempty(work)
+        r = popfirst!(work)
+        r in seen && continue
+        if nread >= bound
+            complete = false
+            unread = 1 + count(x -> !(x in seen) && x !== r, unique(work))
+            break
+        end
+        push!(seen, r)
+        nread += 1
+        m = r.mi.def
+        (m isa Method && Base.moduleroot(m.module) === (@__MODULE__)) && continue     # the library's own machinery
+        for row in r.rows
+            (row.flags & CC.CRF_NESTED) == 0 || continue
+            ((row.flags & CC.CRF_RETURNS) != 0 && (row.flags & CC.CRF_RAISES) == 0) || continue
+            if row.kind === CC.CR_RTSITE || row.kind === CC.CR_DYNAMIC
+                key = (r.mi, Int(row.pc))
+                haskey(at, key) && continue
+                push!(sites, _row_site(r, row, q))
+                at[key] = length(sites)
+            elseif CC.cr_settled(row.kind) && row.below != 0
+                for t in row.targets
+                    tr = q(t)
+                    (tr === nothing || tr in seen) || push!(work, tr)
+                end
+            end
+        end
+    end
+    return (; sites, at, result, result_cause, complete, unread, read = nread)
+end
+
+# the file and line of a row: a generated function's kept with the row; else read from the method's code as written
+const _WRITTEN_SRC = IdDict{Any,Any}()
+function _row_place(r, row)
+    m = r.mi.def
+    m isa Method || return (Symbol("?"), 0)
+    row.line != 0 && return (m.file, Int(row.line))
+    src = get!(_WRITTEN_SRC, m) do
+        try Base.uncompressed_ast(m) catch; nothing end
+    end
+    src === nothing && return (m.file, Int(m.line))
+    nodes = try Base.IRShow.buildLineInfoNode((src::Core.CodeInfo).debuginfo, nothing, Int(row.pc)) catch; Any[] end
+    isempty(nodes) && return (m.file, Int(m.line))
+    n = last(nodes)
+    return (Symbol(n.file), Int(n.line))
+end
+
+# a call left to run time as a site of the report: its kind, its place, the call at the types inference knew, its root cause
+function _row_site(r, row, q)
+    file, line = _row_place(r, row)
+    f = row.callee
+    args = row.argtypes === nothing ? Any[Any] : Any[CC.widenconst(a) for a in row.argtypes::Vector{Any}]
+    kind = f === nothing ? :callee : f === Core._apply_iterate ? :splat :
+           (f === Core._call_latest || f === Core.invoke_in_world) ? :latest : :dispatch
+    fname = f === nothing ? "(::" * _tstr(args[1]) * ")" : sprint(show, f)
+    call = fname * "(" * join(("::" * _tstr(t) for t in args[2:end]), ", ") * ")"
+    o = row.origin
+    cause = String[]
+    if kind === :callee
+        push!(cause, "the function called is a value of type " * _tstr(args[1]) * ", not known when compiled")
+        o === nothing || append!(cause, _origin_text(r, o[1], args[1], q, 0))
+    elseif kind === :splat
+        push!(cause, "a splat of a collection whose length is not known when compiled")
+    elseif kind === :latest
+        push!(cause, "a call in the latest world, which is not known when compiled")
+    else
+        for k in 2:length(args)
+            ft_abstract(args[k]) || continue
+            push!(cause, "argument $(k - 1) is " * _tstr(args[k]))
+            (o !== nothing && k <= length(o)) && append!(cause, _origin_text(r, o[k], args[k], q, 0))
+            break
+        end
+    end
+    isempty(cause) && push!(cause, "its argument types are not known when compiled")
+    return RuntimeSite(kind, r.mi, file, line, call, cause)
+end
+
+# the type of a frame's argument `n` at its instance
+function _argument_type(mi::Core.MethodInstance, n::Int)
+    st = Base.unwrap_unionall(mi.specTypes)
+    st isa DataType || return Any
+    ps = st.parameters
+    isempty(ps) && return Any
+    n <= length(ps) || (n = length(ps))
+    p = ps[n]
+    p isa Core.TypeofVararg && (p = Base.unwrapva(p))
+    return p
+end
+
+# the instance a frame's statement `pc` calls, where it reaches one
+function _row_target_at(r, pc::Int)
+    for row in r.rows
+        (row.pc == pc && (row.flags & CC.CRF_NESTED) == 0) || continue
+        length(row.targets) == 1 || return nothing
+        t = row.targets[1]
+        t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
+        t isa Core.CodeInstance && return CC.get_ci_mi(t)
+        (t isa CC.CallRecord || t isa CC.FrameBits) && return t.mi
+        t isa Core.MethodInstance && return t
+        return nothing
+    end
+    return nothing
+end
+
+"""
+Where a value of a frame comes from, in the code's own terms (traits §14): its reaching definition in the code as
+written (the record's origin, compiler §3.4), through a call's result into the callee's record.
+"""
+function _origin_text(r, @nospecialize(o), @nospecialize(T), q, depth::Int)
+    out = String[]
+    (depth > 6 || !(o isa Tuple) || isempty(o)) && return out
+    h = o[1]
+    if h === :argument
+        m = r.mi.def
+        names = m isa Method ? Base.method_argnames(m) : Symbol[]
+        n = o[2]::Int
+        nm = n <= length(names) ? names[n] : Symbol("#", n)
+        push!(out, "the argument `$nm` is " * _tstr(_argument_type(r.mi, n)))
+    elseif h === :global
+        g = o[2]::GlobalRef
+        push!(out, isconst(g.mod, g.name) ? "the global `$(g.mod).$(g.name)`" :
+                   "the global `$(g.mod).$(g.name)`, which is not constant")
+    elseif h === :phi
+        ts = length(o) >= 3 ? o[3]::Vector{Any} : Any[T]
+        push!(out, "a variable whose type differs between paths: " * join(map(_tstr, ts), ", "))
+    elseif h === :field
+        O, name = o[3], o[4]
+        push!(out, name isa Symbol ? _field_cause(O, name, T) :
+                   "a field of " * _tstr(O) * ", read by a name not known when compiled")
+    elseif h === :element
+        A = o[3]
+        push!(out, "an element of " * _tstr(A) * ", whose element type is " * _tstr(eltype(A)))
+    elseif h === :row
+        how = o[3]
+        f = length(o) >= 4 ? o[4] : nothing
+        fs = f === nothing ? "?" : string(f)
+        if how === :operation
+            push!(out, "the result of `$(fs)`, an operation declared to return " * _tstr(T))
+        elseif how === :dispatched
+            push!(out, "the result of a call dispatched when it runs: `$(fs)(…)` is " * _tstr(T))
+        else
+            callee = _row_target_at(r, o[2]::Int)
+            push!(out, "`$(fs)` returns " * _tstr(T) * (callee === nothing ? "" : " at " * _callform(callee.specTypes)))   # a call, never the tuple type (traits §11.3)
+            if callee !== nothing && depth < 3
+                cr = q(callee)
+                cr === nothing || append!(out, _result_cause(cr, q, depth + 1))
+            end
+        end
+    elseif h === :new
+        push!(out, "a new " * _tstr(T))
+    else
+        push!(out, "a value of type " * _tstr(T))
+    end
+    return out
+end
+
+# the root cause of a frame's abstract result: the first value it returns of an abstract type (the record's `result`)
+function _result_cause(r, q, depth::Int)
+    res = r.result
+    res === nothing && return String[]
+    for x in res::Vector{Any}
+        (_, T, o) = x
+        ft_abstract(T) || continue
+        return _origin_text(r, o, T, q, depth)
+    end
+    return String[]
+end
+
+# the frames of a statement of optimized code, from the outermost: `(instance, its statement in its code as written)`
+function _written_frames(di, pc::Int)
+    out = Tuple{Any,Int}[]
+    depth = 0
+    while di !== nothing && depth < 64
+        depth += 1
+        loc = CC.getdebugidx(di, pc)
+        d = di.def
+        mi = d isa Core.MethodInstance ? d : d isa Core.CodeInstance ? CC.get_ci_mi(d) : nothing
+        push!(out, (mi, Int(loc[1])))
+        loc[2] == 0 && break
+        di = di.edges[Int(loc[2])]
+        pc = Int(loc[3])
+    end
+    return out
+end
+
 # the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal
 # paths, inferred by facts, its run-time sites, and the targets beyond the calls it resolves
 function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
