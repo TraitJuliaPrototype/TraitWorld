@@ -388,7 +388,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         # (lowering §2), is that machinery whichever module defines the trait)
         lm = matches(lookup(sig, 4, st.world))
         lm isa Vector && !isempty(lm) &&
-            all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) ||
+            all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || is_forwarder(x) ||
                        (takes_box(x.sig) && TW._is_operation_fn(ft))), lm) &&
             return CC.findall(sig, t.inner; limit)
         fault!(st, sv, :openvalue, fm, Msg("outside every declared signature of ", ft, ": ", sig))
@@ -480,8 +480,9 @@ function julia_rt(st::State, @nospecialize(sig), maxm::Int)
     cis = Core.CodeInstance[]
     r, cached = _julia_rt(st, sig, cis)
     lk = lookup_valid_from(sig, 60)
-    # kept across worlds only where every result was Julia's cached code; else for this world
-    JRT[sig] = (r, w, cached && lk !== nothing && lk[2] == w ? lk[3] : nothing, cis)
+    # kept across worlds while the lookup it rests on is valid and every result was Julia's cached code; else for
+    # this world
+    JRT[sig] = cached && lk !== nothing && valid_in(lk[3], lk[2], w) ? (r, lk[2], lk[3], cis) : (r, w, nothing, cis)
     return r
 end
 function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance})
@@ -519,13 +520,23 @@ const PASSED = IdDict{Module,Bool}()        # a module whose bounds check passed
 isfn(@nospecialize(ft), fns) = ft isa DataType && isdefined(ft, :instance) && any(x -> x === ft.instance, fns)
 has_contract_fn(@nospecialize(ft)) = TW._is_operation_fn(ft) ||
     (tn = CC.declared_typename(ft); tn !== nothing && isdefined(tn, :declared))
-at_box(@nospecialize(sig)) = (u = Base.unwrap_unionall(sig); u isa DataType && any(p -> (q = Base.unwrap_unionall(p); q isa DataType && q.name === (Base.unwrap_unionall(Core.Dynamic)::DataType).name), u.parameters[2:end]))
+const DYNAMIC = (Base.unwrap_unionall(Core.Dynamic)::DataType).name
+function at_box(@nospecialize(sig))
+    u = Base.unwrap_unionall(sig)
+    u isa DataType || return false
+    ps = u.parameters
+    for i in 2:length(ps)
+        q = Base.unwrap_unionall(ps[i])
+        q isa DataType && q.name === DYNAMIC && return true
+    end
+    return false
+end
 # whether a method's signature takes a box at a place (a method defined at a trait's kept forms, `Union{Compiled{…},
 # Dynamic{…}}` included): there an argument is a box at run time
 function takes_box(@nospecialize(sig))
     u = Base.unwrap_unionall(sig)
     u isa DataType || return false
-    D = (Base.unwrap_unionall(Core.Dynamic)::DataType).name
+    D = DYNAMIC
     for p in u.parameters[2:end]
         for q in Base.uniontypes(Base.unwrap_unionall(p))
             q = Base.unwrap_unionall(q)
@@ -536,8 +547,11 @@ function takes_box(@nospecialize(sig))
 end
 # a call the library's machinery takes: every method Julia's lookup finds is the library's, a box's forwarder, or at a box
 library_call(ms) = ms isa Vector && !isempty(ms) &&
-    all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || TW._is_forwarder(x) || at_box(x.sig)), ms)
-is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t isa DataType && t.name === (Base.unwrap_unionall(Core.Dynamic)::DataType).name)
+    all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || at_box(x.sig) || is_forwarder(x)), ms)
+# whether a method is a forwarder a definition made (its source read once: a property of the method, kept per method)
+const FORWARDER = IdDict{Method,Bool}()
+is_forwarder(m::Method) = get!(() -> TW._is_forwarder(m), FORWARDER, m)
+is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t isa DataType && t.name === DYNAMIC)
 
 function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                                      @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
@@ -930,10 +944,50 @@ end
 # types alone), kept per argument type: the seeds are made only where there is a place
 const PLACES = IdDict{Any,Bool}()
 function place_seeds(@nospecialize(sig))
-    u = sig::DataType
-    any(p -> get!(() -> !isempty(TW._open_places(Tuple{Nothing,p})), PLACES, p), u.parameters[2:end]) ||
-        return Tuple{Any,Any}[], TW.StandInVar[]
-    return TW._place_seeds(sig, 2)
+    ps = (sig::DataType).parameters
+    for i in 2:length(ps)
+        p = ps[i]
+        v = get(PLACES, p, nothing)
+        v === nothing && (v = PLACES[p] = !isempty(TW._open_places(Tuple{Nothing,p})))
+        v && return TW._place_seeds(sig, 2)
+    end
+    return Tuple{Any,Any}[], TW.StandInVar[]
+end
+
+# What the frames an entry reaches noted: the entry's frame, then each frame of the check's owner its code's edges reach
+# (a frame inferred for an earlier entry is read from Julia's cache under the owner, with what it noted then)
+function push_edges!(work::Vector{Any}, edges)
+    for e in edges
+        e isa Core.CodeInstance ? push!(work, CC.get_ci_mi(e)) : e isa Core.MethodInstance ? push!(work, e) : nothing
+    end
+end
+function owned_ci(mi::Core.MethodInstance, owner)
+    ci = isdefined(mi, :cache) ? mi.cache : nothing
+    while ci !== nothing
+        ci.owner === owner && return ci
+        ci = isdefined(ci, :next) ? ci.next : nothing
+    end
+    return nothing
+end
+function reach_notes(st::State, mi, fr, owner)
+    out = FrameNotes()
+    seen = IdSet{Any}()
+    work = Any[mi]
+    fr isa CC.InferenceState && push_edges!(work, fr.edges)
+    while !isempty(work)
+        x = pop!(work)
+        x in seen && continue
+        push!(seen, x)
+        nt = get(st.notes, x, nothing)
+        if nt !== nothing
+            append!(out.faults, nt.faults); append!(out.residuals, nt.residuals)
+            append!(out.obligations, nt.obligations); append!(out.record, nt.record)
+        end
+        x === mi && continue
+        ci = x isa Core.MethodInstance ? owned_ci(x, owner) : nothing
+        ci === nothing || push_edges!(work, ci.edges)
+    end
+    return out
 end
 
 # the frames an entry reaches through the module's own calls and barriers, and what they noted
@@ -1000,14 +1054,19 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             for a in assumed
                 CC.note_used_type!(a.first, a.second)
             end
-            st.notes = IdDict{Any,FrameNotes}()
-            owner = Ref(world)
+            # one owner per world: the module's own frames are kept across entries, as Julia keeps its code; what each
+            # frame noted is kept with it (the world's notes), and an entry's verdict is read from the frames it reaches
+            st.notes = C.notes
+            owner = get!(() -> Ref(world), OWNER, world)
             native = NativeInterpreter(world; inf_params = CC.InferenceParams(; force_enable_inference = true), closed = cc)
             interp = BoundsInterp(native, st, BoundsMT(CC.method_table(native), st), owner)
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
             nb = length(st.barrier)
+            # (the entry's own frame: its notes start empty, as the frame is inferred again)
+            haskey(st.notes, mi) && delete!(st.notes, mi)
+            fr = nothing
             rt = try
                 fr = CC.typeinf_frame(interp, mi, false)
                 fr === nothing ? Any : widenconst(fr.result.result)
@@ -1016,12 +1075,8 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
                       BoundsFault(:notyet, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200)), m.module, m.file, Int(m.line)))
                 Any
             end
-            # every frame of the entry was inferred in its own check: what each noted is the entry's
-            n = FrameNotes()
-            for (_, x) in st.notes
-                append!(n.faults, x.faults); append!(n.residuals, x.residuals)
-                append!(n.obligations, x.obligations); append!(n.record, x.record)
-            end
+            # what the frames the entry reaches noted, through the code's edges
+            n = reach_notes(st, mi, fr, owner)
             # rule 10: the result within the declaration
             drt = try CC.declared_function_result(Base.unwrap_unionall(sig).parameters[1], sig) catch; nothing end
             if drt !== nothing && rt !== Union{} && !(rt <: drt)
