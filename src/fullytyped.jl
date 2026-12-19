@@ -1,9 +1,9 @@
 # Concreteness and fully typed mode (traits §14; lowering §14; compiler §2.7).
 #
 # Fully typed code: every call in it, and in what it calls, has known argument types, so code
-# compiled by facts infers it as plain code does. `fully_typed(f, argtypes)` walks the code, inferred
-# by facts at each signature it reaches, and reports each call dispatched when it runs on a normal
-# path, with its root cause. The modes `@warn_not_fully_typed` and `@enforce_fully_typed` are the
+# compiled by facts infers it as plain code does. `fully_typed(f, argtypes)` reports the calls the closed build's own
+# check refuses, and the calls a session leaves to run time on a path that returns, read from the record of each
+# inferred call (compiler §3.4), each with its root cause. The modes `@warn_not_fully_typed` and `@enforce_fully_typed` are the
 # compiler's (compiler §2.7): code that fails them starts with a check that calls this library's hook.
 
 const CC = Base.Compiler
@@ -54,11 +54,11 @@ struct FullyTypedReport
     sites::Vector{RuntimeSite}
     result::Any
     result_cause::Vector{String}
-    complete::Bool          # false where the walk stopped at its bound
+    complete::Bool          # false where the record's query stopped at its bound
     session_sites::Vector{RuntimeSite}
     pirates::Vector{RuntimeSite}
     refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
-    unread::Int               # the signatures the walk had queued and did not read, where it stopped at its bound
+    unread::Int               # the records the query had queued and did not read, where it stopped at its bound
     nomethods::Vector{NoMethodSite}            # refused: the calls no method takes at the types they know, or that are ambiguous there
     package::Bool             # the check of a package (`fully_typed(…; package = true)`), not of a program
     nomethods_reported::Vector{NoMethodSite}   # in code in `@warn_not_fully_typed`
@@ -130,17 +130,18 @@ const _VERIFY_BOUND = 100_000
 function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false)
     _build_base()                                   # (read before the world is taken)
     world === nothing && (world = Base.get_world_counter())
-    w = _walk(sig, world)
-    # the record of each inferred call in shadow (W-192 FT-A3 step (a)): the walk's sites against the record's
-    _shadow_on() && _shadow_reader12(sig, w, world)
-    got = _build_sites(sig, world, w.sites; package)
-    got === nothing && return FullyTypedReport(sig, w.sites, w.result, w.result_cause, w.complete, RuntimeSite[], w.pirates,
-                                               String[], w.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])
-    sites, used, refusals, nm, asserted = got
+    # the session's calls left to run time and their root causes, from the record of each inferred call (compiler §3.4)
+    q = _record_sites(sig, world)
+    # (the walk beside the record while the shadow log is on, until the walk is removed: W-192 FT-A3 step (b))
+    _shadow_on() && _shadow_reader12(sig, _walk(sig, world), world)
+    got = _build_sites(sig, world, q; package)
+    got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
+                                               String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])
+    sites, used, refusals, nm, asserted, pirates = got
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
-    session = RuntimeSite[w.sites[k] for k in eachindex(w.sites) if !(k in used)]
-    # the verdict is the build's own check, whole; the walk's sites and causes are cut where it stopped (open issue 259)
-    return FullyTypedReport(sig, sites, w.result, w.result_cause, w.complete, session, w.pirates, refusals, w.unread,
+    session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
+    # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
+    return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
                             nm[1], package, nm[2], nm[3], asserted)
 end
 
@@ -157,15 +158,16 @@ const _BUILD_KINDS = (
 """
 The calls a closed build from `sig` refuses (traits §14, §16; compiler §2.7): the build's own check,
 run in the session. Fully typed code is exactly the code with none. Each call is named as the build
-names it; where the session's walk found the same call or a call above it (`known`), the site and its
-root cause are the walk's.
+names it; where the session's record names the same call or a call above it as left to run time (`q`, by the
+call's place in the code as written: its instance and statement), the site and its root cause are the session's.
 A call that no method takes at the types it knows (the verifier's "no method", traits §14) is listed apart, with the
 calls that reach it, by who answers for it (rule 15): refused, reported, elsewhere.
-Returns the sites, the indices of the `known` sites they name, the refusals' texts and the "no method" sites' three
-lists;
+Returns the sites, the indices of the session's sites they name, the refusals' texts, the "no method" sites' three
+lists, the asserted results and the calls that select a pirate's method (the check's code, `_pirate_sites`);
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
-function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite}; package::Bool = false)
+function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
+    known = q.sites
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
@@ -220,26 +222,29 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
             push!(seen, (f18, l18, c18))
             cause = String[why, string(e.desc, ": ", replace(call, r"\s+" => " "), " at ", file, ":", line)]
             push!(sites, RuntimeSite(:instance, code, f18, l18, c18, cause))
-            # the walk's sites on the way are this one's
-            for f in frames, k in eachindex(known)
-                (known[k].file === Symbol(f.file) && known[k].line == Int(f.line)) && push!(used, k)
+            # the session's sites on the way are this one's
+            for (fmi, fpc) in _chain_places(e, parents)
+                k = get(q.at, (fmi, fpc), nothing)
+                k === nothing || push!(used, k)
             end
             continue
         end
-        # the walk's site for it: the same call, or the nearest call above it that the walk reported
-        # (the build compiles a callee the session leaves to run time, and refuses a call below it).
+        # the session's site for it: the same call, or the nearest call above it that the session leaves to run time
+        # (the build compiles a callee the session leaves to run time, and refuses a call below it), each by its place
+        # in the code as written: the frame of the statement's inlining scope and the statement's index there.
         # The report then names the call in the user's code, with its root cause
         # A call above counts only where the build did not know the callee's argument types either: where
         # it compiled the callee for concrete types (a member the session compiles once, compiler §7.6),
-        # the walk's cause there is the session's, not the build's
+        # the session's cause there is the session's, not the build's
         k = nothing
         ci, idx, callee = e.codeinst, e.stmtidx, nothing
         walked = IdSet{Any}()                  # a recursion's parents form a cycle: each frame once
         while !(ci in walked)
             push!(walked, ci)
             if callee === nothing || !Base.isdispatchtuple(CC.get_ci_mi(callee).specTypes)
-                for f in V.verify_create_stackframes(ci, idx, _NO_PARENTS)
-                    k = findfirst(x -> x.file === Symbol(f.file) && x.line == Int(f.line), known)
+                di = ci === e.codeinst ? e.codeinfo.debuginfo : ci.debuginfo
+                for (fmi, fpc) in Iterators.reverse(_written_frames(di, idx))
+                    k = get(q.at, (fmi, fpc), nothing)
                     k === nothing || break
                 end
                 k === nothing || break
@@ -268,7 +273,71 @@ function _build_sites(@nospecialize(sig), world::UInt, known::Vector{RuntimeSite
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites, used, refusals, nomethods, asserted
+    return sites, used, refusals, nomethods, asserted, _pirate_sites(keep, world)
+end
+
+# the places in the code as written of a fault's statement and of the calls that reach it (the build's callers): each
+# frame of each statement's inlining scope, the innermost first
+function _chain_places(e, parents)
+    out = Tuple{Any,Int}[]
+    ci, idx = e.codeinst, e.stmtidx
+    walked = IdSet{Any}()
+    while !(ci in walked)
+        push!(walked, ci)
+        di = ci === e.codeinst ? e.codeinfo.debuginfo : ci.debuginfo
+        append!(out, Iterators.reverse(_written_frames(di, idx)))
+        up = get(parents, ci, nothing)
+        up === nothing && break
+        ci, idx = up
+    end
+    return out
+end
+
+"""
+The calls of the build's check's code that select a pirate's method (facts §11.3's lint; traits §14): each dispatch edge
+of each code instance the check made, valid in `world`, whose method is neither owned nor Julia's and whose definer
+holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
+line where the caller's record reaches the edge, else at the caller's method; one per method and line.
+"""
+function _pirate_sites(keep, world::UInt)
+    pirates = RuntimeSite[]
+    for ci in keep.codes
+        ci isa Core.CodeInstance || continue
+        (ci.min_world <= world <= ci.max_world) || continue
+        isdefined(ci, :edges) || continue
+        caller = CC.get_ci_mi(ci)
+        for (sigx, e) in CC.ForwardToBackedgeIterator(ci.edges)
+            e isa Core.MethodInstance || continue          # (a binding, a method table's edge)
+            m = e.def
+            m isa Method || continue
+            T = sigx isa CC.CallSigBackedge ? sigx.sig : sigx isa Type ? sigx : e.specTypes
+            _owned_or_julia(m) && continue
+            definer = owner(m.module)
+            _stakeholder(definer, T) && continue
+            file, line = _edge_place(ci, caller, e)
+            any(p -> p.file === file && p.line == line, pirates) && continue
+            push!(pirates, RuntimeSite(:pirate, caller, file, line, _callform(T),
+                String["selects a pirate's method, defined by $(definer): $(m.name) at $(m.file):$(m.line)"]))
+        end
+    end
+    return pirates
+end
+# the line of the call through which a caller's code reaches an instance: its record's row whose targets name it, else
+# (a call inference folded to a constant reaches nothing) the caller's method's line
+function _edge_place(ci::Core.CodeInstance, caller::Core.MethodInstance, callee::Core.MethodInstance)
+    r = CC.call_record(ci)
+    if r !== nothing
+        for row in r.rows
+            for t in row.targets
+                t isa Core.CodeInstance && (t = CC.get_ci_mi(t))
+                t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
+                (t isa CC.CallRecord || t isa CC.FrameBits) && (t = t.mi)
+                t === callee && return _row_place(r, row)
+            end
+        end
+    end
+    m = caller.def
+    return m isa Method ? (m.file, Int(m.line)) : (Symbol("?"), 0)
 end
 
 # A "no method" (rule 15) as the report's sites: one at the statement's frame where that frame answers for it or no
@@ -1416,9 +1485,10 @@ function verify_main(@nospecialize(main), @nospecialize(argtypes::Tuple); entryp
     w = _walk(sig, world; bound)
     # an instance compiled at a set (a `Dynamic` argument) is a target too
     targets = entrypoints ? Any[T for T in w.seen if T isa DataType && !Base.has_free_typevars(T)] : Any[w.seen...]
-    got = _build_sites(sig, world, w.sites)
+    q = _record_sites(sig, world)
+    got = _build_sites(sig, world, q)
     return VerifyReport(sig, targets, Any[T for T in w.extra if T isa Core.MethodInstance || T in w.seen],
-                        got === nothing ? w.sites : got[1], w.complete, w.pirates)
+                        got === nothing ? q.sites : got[1], w.complete, w.pirates)
 end
 
 """
