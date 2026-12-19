@@ -16,7 +16,13 @@ instance at `S`, the receiver kind (`:self`, `:field`, `:none`) and the problems
 function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated = X), how::How = How(nothing))
     problems = String[]
     c = contract(X)
-    c === nothing && return (stated, :self, String["$X has no contract: it is not a trait"])
+    if c === nothing
+        # one of Base's sets whose contract is the declared signatures that name it (traits §10.4): its member checked
+        # as its declaration checks it, a family's member at its first use too (§5.10). (Base's functions inferred at
+        # the member: code outside the library's class, behind a run-time site)
+        _is_declared_set(X) && return (stated, :self, _runtime_site(_declared_set_problems, X, S)::Vector{String})
+        return (stated, :self, String["$X has no contract: it is not a trait"])
+    end
     env = _params_at(c, S, stated, how, problems)
     inst = _instance(c, env, stated)
     served_own = _check_contract!(problems, c, env, S, inst, how)
@@ -33,6 +39,11 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
             _check_concrete!(problems, sc, senv, S, how)
             _check_iteratorsize!(problems, sc, S, how)
             _check_iterstate!(problems, sc, S, how)
+        end
+        # a supertrait of Base's whose contract is the declared signatures that name it (`Equatable` under
+        # `IntegerLike`): checked at the member as its own membership is (§4.5)
+        for D in _declared_supersets(inst)
+            append!(problems, _runtime_site(_declared_set_problems, D, S)::Vector{String})
         end
     end
     receiver = how.by !== nothing ? :field : served_own ? :self : :none

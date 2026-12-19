@@ -982,13 +982,29 @@ end
     _implement_declared_set!(mod, X, member)
 
 `@implement Base.Equatable T` (traits §10.4): `member` joins `X`, one of Base's sets whose contract is the declared
-signatures that name it. Its owner or the set's declares it (as any membership, traits §12.2). The check, as a
-membership's check verifies a contract's results: at each declared signature that names `X`, the call at the member
-in each such position infers within the declared result (`==(::T, ::T)` a `Bool` for `Equatable`); otherwise
-`ImplementError`, naming the method.
+signatures that name it. Its owner or the set's declares it (as any membership, traits §12.2), checked by
+`_declared_set_problems`; otherwise `ImplementError`, naming the method.
 """
 function _implement_declared_set!(mod::Module, @nospecialize(X), @nospecialize(member))
     _check_membership_owner(mod, X, member)
+    problems = _declared_set_problems(X, member)
+    isempty(problems) || throw(ImplementError(X, member, problems))
+    _declare_checked!(member, X, mod, nothing, :self)
+    return nothing
+end
+
+"""
+    _declared_set_problems(X, member) -> Vector{String}
+
+The check of `member` at `X`, one of Base's sets whose contract is the declared signatures that name it (traits
+§10.4), as a membership's check verifies a contract's results (traits §5.10): at each declared signature that names
+`X`, the call at the member in each such position infers within the declared result (`==(::T, ::T)` a `Bool` for
+`Equatable`). The problems found, each naming the method. The same check at a declaration (`@implement`), at a
+family's member at its first use (Base's `Rational{S}` at `Equatable`) and at a member of a trait under `X`
+(`IntegerLike <: Equatable`, traits §4.5). A family itself has nothing to check here: each of its members is checked
+at its first use.
+"""
+function _declared_set_problems(@nospecialize(X), @nospecialize(member))
     tn = (Base.unwrap_unionall(X)::DataType).name
     problems = String[]
     world = Base.get_world_counter()
@@ -1009,9 +1025,24 @@ function _implement_declared_set!(mod::Module, @nospecialize(X), @nospecialize(m
             end
         end
     end
-    isempty(problems) || throw(ImplementError(X, member, problems))
-    _declare_checked!(member, X, mod, nothing, :self)
-    return nothing
+    return problems
+end
+
+# The sets of Base's whose contract is the declared signatures that name them among the supertraits of the trait
+# instance `inst` (traits §4.5): `Equatable` under `IntegerLike` and `FloatLike`. Each once, by its TypeName.
+function _declared_supersets(@nospecialize(inst))
+    out = Any[]
+    for (c, env) in _contracts_of(inst)
+        length(env) == length(c.params) || continue
+        for s in c.supers
+            D = try _eval_in(c, s, env, nothing) catch; nothing end
+            D isa Type || continue
+            _is_declared_set(D) || continue
+            Db = bare(D)
+            _in_by_identity(Db, out) || push!(out, Db)
+        end
+    end
+    return out
 end
 
 # The method as written, where `m` is a kept form an erasing method is made at (traits §7.4): each argument at a kept
