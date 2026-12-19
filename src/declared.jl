@@ -833,22 +833,43 @@ end
 const _DECLARED_HERE = IdDict{Any,Nothing}()
 _note_declared!(@nospecialize(f)) = (_DECLARED_HERE[f] = nothing; nothing)
 
-"Every function with declared signatures: those of this session, and those an image declared, by a walk of the methods."
+"""
+Every function with declared signatures: those of this session, and those an image declared, by a walk of the methods.
+The list a walk finds is kept while it holds: a declaration is made by `@declare` (this session's list grows) or comes
+with an image's methods (a new world), so the walk runs again only in a new world or after a `@declare`. A member's
+check at a set whose contract is the declared signatures that name it reads it at each first use (traits §10.4). The
+list is shared: callers do not change it.
+"""
 function _declared_functions()
-    seen = IdDict{Any,Nothing}()
-    for f in keys(_DECLARED_HERE)
-        seen[f] = nothing
+    w = Base.get_world_counter()
+    lock(_DECLARED_FNS_LOCK)
+    try
+        c = _DECLARED_FNS[]
+        if c !== nothing
+            c = c::Tuple{UInt,Int,Vector{Any}}
+            (c[1] == w && c[2] == length(_DECLARED_HERE)) && return c[3]
+        end
+        seen = IdDict{Any,Nothing}()
+        for f in keys(_DECLARED_HERE)
+            seen[f] = nothing
+        end
+        Base.visit(Core.methodtable) do m
+            m isa Method || return
+            u = Base.unwrap_unionall(m.sig)
+            (u isa DataType && !isempty(u.parameters)) || return
+            F = u.parameters[1]
+            (_callee_object(F) !== nothing && _has_declared(F)) || return
+            seen[_callee_object(F)] = nothing
+        end
+        out = collect(Any, keys(seen))
+        _DECLARED_FNS[] = (w, length(_DECLARED_HERE), out)
+        return out
+    finally
+        unlock(_DECLARED_FNS_LOCK)
     end
-    Base.visit(Core.methodtable) do m
-        m isa Method || return
-        u = Base.unwrap_unionall(m.sig)
-        (u isa DataType && !isempty(u.parameters)) || return
-        F = u.parameters[1]
-        (_callee_object(F) !== nothing && _has_declared(F)) || return
-        seen[_callee_object(F)] = nothing
-    end
-    return collect(keys(seen))
 end
+const _DECLARED_FNS = Ref{Any}(nothing)
+const _DECLARED_FNS_LOCK = ReentrantLock()
 
 """
     DeclaredReport
