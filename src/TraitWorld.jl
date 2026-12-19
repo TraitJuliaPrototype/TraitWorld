@@ -141,7 +141,7 @@ function __init__()
     # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
     ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
-    _callback_once!(_check_at_load!; first = true)
+    _callback_once!(_check_at_load!, true)
     # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
     _callback_once!(_residuals_load_hook!)
     _callback_once!(_ambiguities_load_hook!)
@@ -149,14 +149,22 @@ end
 
 # `__init__` installs: run again, it adds no second callback or hint. Julia runs it where a process loads the library
 # and again where an output that process writes starts (compiler §10.1, the library's module).
-function _callback_once!(f; first::Bool = false)
-    any(g -> g === f, Base.package_callbacks) && return nothing
-    first ? pushfirst!(Base.package_callbacks, f) : push!(Base.package_callbacks, f)
+function _callback_once!(f, first::Bool = false)
+    cbs = Base.package_callbacks
+    for i in 1:length(cbs)
+        cbs[i] === f && return nothing
+    end
+    first ? pushfirst!(cbs, f) : push!(cbs, f)
     return nothing
 end
-function _hint_once!(@nospecialize(f), @nospecialize(exct::Type))
+function _hint_once!(f, exct::Type)
     list = get(Base.Experimental._hint_handlers, Core.typename(exct), nothing)
-    list !== nothing && any(p -> p.first === exct && p.second === f, list) && return nothing
+    if list !== nothing
+        for i in 1:length(list)
+            p = list[i]
+            p.first === exct && p.second === f && return nothing
+        end
+    end
     _runtime_site(Base.Experimental.register_error_hint, f, exct)
     return nothing
 end
