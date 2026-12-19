@@ -65,6 +65,7 @@ include("surface.jl")
 include("package.jl")
 include("recordshadow.jl")
 include("composing.jl")
+include("bounds.jl")
 
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
