@@ -252,10 +252,11 @@ end
 end
 
 # A recursion cycle through plain code: the plain member passes a value typed `Any` to a function with one method that
-# specializes, a call only the optimizer leaves to dispatch in a session. A build resolves it: a call at an abstract
-# type that one method takes runs that method, compiled at the call's own types (compiler §7.6). So the code is fully
-# typed when closed and the mode does not raise; the report lists the call apart, as dispatched in a session
-# (traits §14, T-100's cycle part).
+# specializes, and adds the fully typed member's result. A build resolves the cycle: a call at an abstract type that one
+# method takes runs that method, compiled at the call's own types (compiler §7.6). So the code is fully typed when closed
+# and the mode does not raise; the report lists apart the calls the session's code leaves to run time, read from the
+# record of that code (traits §14, T-100's cycle part): here `f`'s code, inferred in the cycle, leaves its call of
+# `CyclePlain71.g` to run time, which a fresh inference by facts settles (open issue 293).
 module CyclePlain71
 const P = parentmodule(@__MODULE__)
 @noinline hh(x) = x
@@ -270,7 +271,10 @@ end
     @test CycleTyped71.f(Any[1], 3) == 1
     r = fully_typed(CycleTyped71.f, (Vector{Any}, Int))
     @test isfullytyped(r) && !isfullytyped(r; session = true)
-    @test any(s -> occursin("hh(::Any)", s.call), r.session_sites)
+    # each session site in the cycle's code, `f`'s or `g`'s
+    @test !isempty(r.session_sites) &&
+          all(s -> s.code.def in (only(methods(CycleTyped71.f)), only(methods(CyclePlain71.g))), r.session_sites)
+    @test all(s -> !any(c -> occursin("of a value of type Module", c), s.cause), r.session_sites)
 end
 
 # The record's query cut at its bound says so, with the records it did not read; the verdict stays the build's (open
