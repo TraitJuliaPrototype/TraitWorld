@@ -539,17 +539,20 @@ function _argument_type(mi::Core.MethodInstance, n::Int)
     return p
 end
 
-# the instance a frame's statement `pc` calls, where it reaches one
+# the instance a frame's statement `pc` calls, where it reaches one: every target names it (a call read at both its
+# instance and its constant's frame, compiler §3.4, reaches one instance)
 function _row_target_at(r, pc::Int)
     for row in r.rows
         (row.pc == pc && (row.flags & CC.CRF_NESTED) == 0) || continue
-        length(row.targets) == 1 || return nothing
-        t = row.targets[1]
-        t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
-        t isa Core.CodeInstance && return CC.get_ci_mi(t)
-        (t isa CC.CallRecord || t isa CC.FrameBits) && return t.mi
-        t isa Core.MethodInstance && return t
-        return nothing
+        mi = nothing
+        for t in row.targets
+            t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
+            m = t isa Core.CodeInstance ? CC.get_ci_mi(t) : (t isa CC.CallRecord || t isa CC.FrameBits) ? t.mi :
+                t isa Core.MethodInstance ? t : nothing
+            (m === nothing || (mi !== nothing && m !== mi)) && return nothing
+            mi = m
+        end
+        return mi
     end
     return nothing
 end
