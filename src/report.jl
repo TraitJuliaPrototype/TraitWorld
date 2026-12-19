@@ -148,7 +148,7 @@ function _report_init!()
     on = get(ENV, "JULIA_TW_PIRATES", "1") != "0"
     REPORT_PIRATES[] = on
     ccall(:jl_set_deep_endings, Cint, (Cint,), on)
-    pushfirst!(Base.package_callbacks, _report_at_load!)
+    _callback_once!(_report_at_load!; first = true)
     return nothing
 end
 _report_at_load!(_pkg = nothing) = (ccall(:jl_generating_output, Cint, ()) == 0 && _report_now!(); nothing)

@@ -128,11 +128,11 @@ function __init__()
     # fully typed mode's hook (compiler §2.7): code that fails it reports through the library
     ccall(:jl_set_fully_typed_hook, Cvoid, (Any,), _fully_typed_hook)
     # the hints on MethodError where a trait is involved (traits §11.4)
-    _runtime_site(Base.Experimental.register_error_hint, _method_error_hint, MethodError)
+    _hint_once!(_method_error_hint, MethodError)
     # and where a `Callable`'s result fails its check (traits §9)
-    _runtime_site(Base.Experimental.register_error_hint, _callable_result_hint, TypeError)
+    _hint_once!(_callable_result_hint, TypeError)
     # and where a declared result fails its check (traits §6.5)
-    _runtime_site(Base.Experimental.register_error_hint, _declared_result_hint, TypeError)
+    _hint_once!(_declared_result_hint, TypeError)
     # strict mode (traits §12.3): JULIA_TW_STRICT=1, the report after each package load
     _strict_init!()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load
@@ -141,16 +141,29 @@ function __init__()
     # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
     ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
-    pushfirst!(Base.package_callbacks, _check_at_load!)
+    _callback_once!(_check_at_load!; first = true)
     # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
-    push!(Base.package_callbacks, _residuals_load_hook!)
-    push!(Base.package_callbacks, _ambiguities_load_hook!)
+    _callback_once!(_residuals_load_hook!)
+    _callback_once!(_ambiguities_load_hook!)
 end
 
-# A trimmed build (traits §16; compiler §7.6) defines its program while it loads it, as a session does, but Julia
-# runs every package's `__init__` only when the binary starts (an output that is not incremental). The library's
-# hooks, which make a definition's methods (the kept forms, the forwarders) and check it, are installed at its load
-# there too.
-Base.JLOptions().trim != 0 && ccall(:jl_generating_output, Cint, ()) == 1 && __init__()
+# `__init__` installs: run again, it adds no second callback or hint. Julia runs it where a process loads the library
+# and again where an output that process writes starts (compiler §10.1, the library's module).
+function _callback_once!(f; first::Bool = false)
+    any(g -> g === f, Base.package_callbacks) && return nothing
+    first ? pushfirst!(Base.package_callbacks, f) : push!(Base.package_callbacks, f)
+    return nothing
+end
+function _hint_once!(@nospecialize(f), @nospecialize(exct::Type))
+    list = get(Base.Experimental._hint_handlers, Core.typename(exct), nothing)
+    list !== nothing && any(p -> p.first === exct && p.second === f, list) && return nothing
+    _runtime_site(Base.Experimental.register_error_hint, f, exct)
+    return nothing
+end
+
+# The library's module (compiler §10.1): Julia runs its `__init__`, which installs the hooks, wherever a process loads
+# the library, from its source or its image, also a process that writes an output that is not incremental (a trimmed
+# build, a system image), where it defers every other module's `__init__` to the output's start.
+ccall(:jl_set_library_module, Cvoid, (Any,), @__MODULE__)
 
 end # module
