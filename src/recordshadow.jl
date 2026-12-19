@@ -5,7 +5,6 @@
 # Reader 5, the boundary pass (traits §14.3): the uses the hook recorded during a package's check, against the same pass
 # replayed from the rows at an open value of every record the check made (each round's, each constant's frame).
 _shadow_on() = isdefined(CC, :record_shadow_path) && CC.record_shadow_path() !== nothing
-const _SV = isdefined(CC, :TrimVerifier) ? CC.TrimVerifier : nothing
 _shadow_line(xs...) = CC.TrimVerifier.shadow_line(xs...)
 _shadow_total!(k::String, v::Int...) = CC.TrimVerifier.shadow_total!(k, v...)
 
