@@ -331,7 +331,9 @@ function fresh_under!(st::State, @nospecialize(S))
     st.bound[T] = S
     return T
 end
-# one arm of the split at the module's own function: the call's stand-ins narrowed to what the method asks
+# one arm of the split at the module's own function: the call's stand-ins narrowed to what the method asks (kept per
+# generalized call and method: a function of the two, the stand-ins of a narrowing being one per type)
+const NARROWED = IdDict{Any,Tuple{Any,String}}()
 function narrowed_spec(st::State, @nospecialize(gen), vars, m::Method)
     ti = typeintersect(gen, m.sig)
     ti === Union{} && return nothing, ""
@@ -409,7 +411,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         mm = mm::Core.MethodMatch
         m = mm.method
         isdefined(m, :generator) && fault!(st, sv, :notyet, m.module, Msg("not yet: a generated function at an open value, ", m.name))
-        spec, why = sig <: m.sig ? (sig, "") : narrowed_spec(st, gen, vars, m)
+        spec, why = sig <: m.sig ? (sig, "") : get!(() -> narrowed_spec(st, gen, vars, m), NARROWED, (gen, m))
         if spec === nothing
             isempty(why) || fault!(st, sv, :notyet, fm, Msg("not yet: ", why, " (", m.name, ")"))
             continue
@@ -1060,7 +1062,10 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             st.notes = C.notes
             owner = get!(() -> Ref(world), OWNER, world)
             native = NativeInterpreter(world; inf_params = CC.InferenceParams(; force_enable_inference = true), closed = cc)
-            interp = BoundsInterp(native, st, BoundsMT(CC.method_table(native), st), owner)
+            # (Julia's lookups, kept per world as an inference session keeps them: one cached method table for every
+            # entry of the world, whose mode, the package check's with the build's replacements of Base, is the same)
+            mtv = get!(() -> CC.method_table(native), MTS, world)
+            interp = BoundsInterp(native, st, BoundsMT(mtv, st), owner)
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
@@ -1117,8 +1122,9 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
     return BoundsReport(M, out2, time() - t0)
 end
 const BARRIERS = IdDict{BoundsVerdict,Vector{Method}}()
+const MTS = Dict{UInt,Any}()
 "The verdict cache emptied, and the check's code with it (a fresh owner)."
-reset!() = (empty!(CACHE); empty!(OWNER); empty!(BARRIERS); nothing)
+reset!() = (empty!(CACHE); empty!(OWNER); empty!(BARRIERS); empty!(MTS); nothing)
 # an entry that meets a construct the engine does not handle yet is not decided: its other faults may follow from it
 verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notyet : :refused
 
