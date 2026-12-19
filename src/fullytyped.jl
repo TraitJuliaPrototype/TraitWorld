@@ -123,8 +123,7 @@ fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple); package::Bool = fa
 fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}); package::Bool = false) =
     fully_typed(f, Tuple(argtypes.parameters); package)
 
-const _WALK_BOUND = 400
-# `verify_main` walks a whole program
+# `verify_main` reads a whole program
 const _VERIFY_BOUND = 100_000
 
 function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false)
@@ -132,8 +131,6 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     world === nothing && (world = Base.get_world_counter())
     # the session's calls left to run time and their root causes, from the record of each inferred call (compiler §3.4)
     q = _record_sites(sig, world)
-    # (the walk beside the record while the shadow log is on, until the walk is removed: W-192 FT-A3 step (b))
-    _shadow_on() && _shadow_reader12(sig, _walk(sig, world), world)
     got = _build_sites(sig, world, q; package)
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
                                                String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])
@@ -638,40 +635,31 @@ function _written_frames(di, pc::Int)
     return out
 end
 
-# the walk shared by `fully_typed` and `verify_main`: every signature the code reaches on normal
-# paths, inferred by facts, its run-time sites, and the targets beyond the calls it resolves
-function _walk(@nospecialize(sig), world::UInt; bound::Int = _WALK_BOUND)
+# `verify_main`'s targets (traits §16): every signature the code reaches on normal paths, inferred by facts, and the
+# targets beyond the calls it resolves (the members of an operation's call on a value known by its trait, a wrapper's,
+# a `Callable`'s). Its sites and pirates are the build's check's (`_build_sites`), its root causes the record's.
+# (A second reading of the code, kept for `verify_main` alone: open issue 291.)
+function _verify_walk(@nospecialize(sig), world::UInt; bound::Int = _VERIFY_BOUND)
     interp = CC.NativeInterpreter(world; facts = true)
-    sites = RuntimeSite[]
-    pirates = RuntimeSite[]
     seen = Any[]
     queue = Any[sig]
     extra = Any[]
-    result, result_cause = Any, String[]
     complete = true
-    unread = 0
-    first = true
     while !isempty(queue)
         T = popfirst!(queue)
         T in seen && continue
         if length(seen) >= bound
             complete = false
-            unread = 1 + count(t -> !(t in seen) && t != T, unique(queue))
             break
         end
         push!(seen, T)
         got = _ircode(T, interp, world)
         got === nothing && continue
-        ir, rt, mi = got
-        if first
-            result = rt
-            ft_abstract(rt) && (result_cause = _return_cause(ir, mi, interp, world, 0))
-            first = false
-        end
+        ir, _, mi = got
         _module_of(mi) === (@__MODULE__) && continue        # the library's own machinery
-        _scan!(sites, queue, extra, ir, mi, interp, world, pirates)
+        _scan_targets!(queue, extra, ir)
     end
-    return (; sites, seen, extra, result, result_cause, complete, unread, pirates)
+    return (; seen, extra, complete)
 end
 
 function _ircode(@nospecialize(T), interp, world)
@@ -728,23 +716,14 @@ function _normal_blocks(ir)
     return ok
 end
 
-function _scan!(sites, queue, extra, ir, mi, interp, world, pirates = nothing)
+function _scan_targets!(queue, extra, ir)
     normal = _normal_blocks(ir)
     for i in 1:(length(ir.stmts)::Int)
         normal[CC.block_for_inst(ir.cfg, i)] || continue
         inst = ir.stmts[i]
         stmt = inst[:stmt]
         info = inst[:info]
-        if !Meta.isexpr(stmt, :call)
-            # a call inference folded (a constant in its place): its code does not run, but the answer rests on the
-            # method it selected, a pirate's too
-            if pirates !== nothing && !(info isa CC.NoCallInfo)
-                for T in _callee_sigs(info)
-                    _note_pirate!(pirates, T, ir, mi, i, world)
-                end
-            end
-            continue
-        end
+        Meta.isexpr(stmt, :call) || continue
         ft = CC.widenconst(CC.argextype(stmt.args[1], ir))
         f = CC.singleton_type(CC.argextype(stmt.args[1], ir))
         kind = _site_kind(info, f, ft)
@@ -753,31 +732,12 @@ function _scan!(sites, queue, extra, ir, mi, interp, world, pirates = nothing)
         elseif kind === :resolved
             for T in _callee_sigs(info)
                 push!(queue, T)
-                pirates === nothing || _note_pirate!(pirates, T, ir, mi, i, world)
             end
             _callable_targets!(extra, queue, info, ir, stmt)
         elseif kind === :none
             _operation_targets!(extra, queue, info, ir, stmt, f)
-        else
-            push!(sites, _site(kind, ir, mi, i, stmt, interp, world))
         end
     end
-end
-
-# A resolved call whose method is a pirate's at the call's signature (traits §12.2, §14; facts §11.3's lint): settled,
-# but a later change by the pirate ends the code, and strict mode would have refused the method defined after the
-# code. One entry per method and line.
-function _note_pirate!(pirates, @nospecialize(T), ir, mi, i, world)
-    mm = Base._which(T; world, raise = false)        # the method dispatch selects at the call
-    mm === nothing && return
-    m = mm.method
-    _owned_or_julia(m) && return
-    definer = owner(m.module)
-    _stakeholder(definer, T) && return
-    file, line = _lineof(ir, mi, i)
-    any(p -> p.file === file && p.line == line, pirates) && return
-    push!(pirates, RuntimeSite(:pirate, mi, file, line, _callform(T),
-        String["selects a pirate's method, defined by $(definer): $(m.name) at $(m.file):$(m.line)"]))
 end
 
 # the trait a value is known by where `a` is the wrapper of it, `compiled_for(x)` or `Compiled(x)` of a value known
@@ -915,13 +875,6 @@ function _callee_sigs(@nospecialize(info))
     return out
 end
 
-function _lineof(ir, mi, i)
-    lis = try Base.IRShow.buildLineInfoNode(ir.debuginfo, mi, i) catch; Any[] end
-    isempty(lis) && return (Symbol("?"), 0)
-    li = lis[end]
-    return (Symbol(li.file), Int(li.line))
-end
-
 # a type as its own module names it (`Holder`, not `Main.M.Holder`)
 _tstr(@nospecialize(T)) = sprint(show, T; context = :module => _home(T))
 function _home(@nospecialize(T))
@@ -929,101 +882,6 @@ function _home(@nospecialize(T))
     S isa DataType || return Main
     m = Base.moduleroot(S.name.module)
     return m === Core || m === Base ? Main : S.name.module
-end
-
-function _site(kind::Symbol, ir, mi, i, stmt, interp, world)
-    file, line = _lineof(ir, mi, i)
-    args = (stmt::Expr).args
-    types = Any[CC.widenconst(CC.argextype(a, ir)) for a in args]
-    fname = let f = CC.singleton_type(CC.argextype(args[1], ir))
-        f === nothing ? "(::" * _tstr(types[1]) * ")" : sprint(show, f)
-    end
-    call = fname * "(" * join(("::" * _tstr(t) for t in types[2:end]), ", ") * ")"
-    cause = String[]
-    if kind === :callee
-        push!(cause, "the function called is a value of type " * _tstr(types[1]) * ", not known when compiled")
-        append!(cause, _origin(ir, mi, args[1], interp, world, 0))
-    elseif kind === :splat
-        push!(cause, "a splat of a collection whose length is not known when compiled")
-    elseif kind === :latest
-        push!(cause, "a call in the latest world, which is not known when compiled")
-    end
-    for k in 2:length(args)
-        kind === :dispatch || break
-        ft_abstract(types[k]) || continue
-        push!(cause, "argument $(k - 1) is " * _tstr(types[k]))
-        append!(cause, _origin(ir, mi, args[k], interp, world, 0))
-        break
-    end
-    isempty(cause) && push!(cause, "its argument types are not known when compiled")
-    return RuntimeSite(kind, mi, file, line, call, cause)
-end
-
-# where a value of an abstract type comes from, in the code's own terms
-function _origin(ir, mi, @nospecialize(v), interp, world, depth::Int)
-    out = String[]
-    depth > 6 && return out
-    if v isa Core.Argument
-        m = mi.def
-        names = m isa Method ? Base.method_argnames(m) : Symbol[]
-        nm = v.n <= length(names) ? names[v.n] : Symbol("#", v.n)
-        push!(out, "the argument `$nm` is " * _tstr(CC.widenconst(CC.argextype(v, ir))))
-    elseif v isa GlobalRef
-        push!(out, isconst(v.mod, v.name) ? "the global `$(v.mod).$(v.name)`" :
-                   "the global `$(v.mod).$(v.name)`, which is not constant")
-    elseif v isa Core.SSAValue
-        inst = ir.stmts[v.id]
-        stmt = inst[:stmt]
-        T = CC.widenconst(inst[:type])
-        if stmt isa Core.PhiNode
-            ts = unique!(Any[CC.widenconst(CC.argextype(stmt.values[k], ir)) for k in 1:length(stmt.values) if isassigned(stmt.values, k)])
-            push!(out, "a variable whose type differs between paths: " * join(map(_tstr, ts), ", "))
-        elseif Meta.isexpr(stmt, :call)
-            f = CC.singleton_type(CC.argextype(stmt.args[1], ir))
-            info = inst[:info]
-            if (f === getfield || f === getproperty) && length(stmt.args) >= 3
-                O = CC.widenconst(CC.argextype(stmt.args[2], ir))
-                name = CC.argextype(stmt.args[3], ir)
-                name = name isa Core.Const ? name.val : nothing
-                if name isa Symbol
-                    push!(out, _field_cause(O, name, T))
-                else
-                    push!(out, "a field of " * _tstr(O) * ", read by a name not known when compiled")
-                end
-            elseif f === getindex && length(stmt.args) >= 2 &&
-                   CC.widenconst(CC.argextype(stmt.args[2], ir)) <: Union{AbstractArray, AbstractDict}
-                A = CC.widenconst(CC.argextype(stmt.args[2], ir))
-                push!(out, "an element of " * _tstr(A) * ", whose element type is " * _tstr(eltype(A)))
-            elseif info isa CC.DeclaredResultInfo || info isa CC.SplitCallInfo
-                push!(out, "the result of `$(f)`, an operation declared to return " * _tstr(T))
-            elseif info isa CC.NoCallInfo
-                push!(out, "the result of a call dispatched when it runs: `$(f === nothing ? "?" : f)(…)` is " * _tstr(T))
-            else
-                sigs = _callee_sigs(info)
-                push!(out, "`$(f === nothing ? "?" : f)` returns " * _tstr(T) * (length(sigs) == 1 ? " at " * _callform(sigs[1]) : ""))   # a call, never the tuple type (traits §11.3)
-                if length(sigs) == 1 && depth < 3
-                    got = _ircode(sigs[1], interp, world)
-                    got === nothing || append!(out, _return_cause(got[1], got[3], interp, world, depth + 1))
-                end
-            end
-        elseif Meta.isexpr(stmt, :new)
-            push!(out, "a new " * _tstr(T))
-        else
-            push!(out, "a value of type " * _tstr(T))
-        end
-    end
-    return out
-end
-
-# the root cause of an abstract result: the first returned value of an abstract type
-function _return_cause(ir, mi, interp, world, depth::Int)
-    for i in 1:(length(ir.stmts)::Int)
-        st = ir.stmts[i][:stmt]
-        st isa Core.ReturnNode && isdefined(st, :val) || continue
-        ft_abstract(CC.argextype(st.val, ir)) || continue
-        return _origin(ir, mi, st.val, interp, world, depth)
-    end
-    return String[]
 end
 
 function _field_cause(@nospecialize(O), name::Symbol, @nospecialize(T))
@@ -1158,7 +1016,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if !isempty(r.result_cause)
         print(io, "\n  the result is ", _tstr(r.result), ": ", join(r.result_cause, " ← "))
     end
-    r.complete || print(io, "\n  (the walk stopped after $(_WALK_BOUND) signatures, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
+    r.complete || print(io, "\n  (the record's query stopped after $(_QUERY_BOUND) records, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
 function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
     m = length(xs)
@@ -1482,13 +1340,14 @@ function verify_main(@nospecialize(main), @nospecialize(argtypes::Tuple); entryp
     _build_base()
     world === nothing && (world = Base.get_world_counter())
     sig = Base.signature_type(main, argtypes)
-    w = _walk(sig, world; bound)
+    w = _verify_walk(sig, world; bound)
     # an instance compiled at a set (a `Dynamic` argument) is a target too
     targets = entrypoints ? Any[T for T in w.seen if T isa DataType && !Base.has_free_typevars(T)] : Any[w.seen...]
+    # the holes and the pirates are the build's own check's, the holes' root causes the record's (traits §14)
     q = _record_sites(sig, world)
     got = _build_sites(sig, world, q)
     return VerifyReport(sig, targets, Any[T for T in w.extra if T isa Core.MethodInstance || T in w.seen],
-                        got === nothing ? q.sites : got[1], w.complete, w.pirates)
+                        got === nothing ? q.sites : got[1], w.complete, got === nothing ? RuntimeSite[] : got[6])
 end
 
 """

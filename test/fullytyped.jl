@@ -273,14 +273,19 @@ end
     @test any(s -> occursin("hh(::Any)", s.call), r.session_sites)
 end
 
-# A walk cut at its bound says so, with the signatures it did not read; the verdict stays the build's (open issue 259)
+# The record's query cut at its bound says so, with the records it did not read; the verdict stays the build's (open
+# issue 259). The query follows only the calls below which a fault lies: two records down here
 walkleaf1(x::Int) = x + 1
 walkleaf2(x::Int) = x * 2
 walkroot(x::Int) = walkleaf1(x) + walkleaf2(x)
-@testset "a walk cut at its bound" begin
-    w = TraitWorld._walk(Tuple{typeof(walkroot), Int}, Base.get_world_counter(); bound = 1)
-    @test !w.complete && w.unread >= 1
-    @test TraitWorld._walk(Tuple{typeof(walkroot), Int}, Base.get_world_counter()).complete
+qleaf(x::Int) = Any[x][1] + 1
+qmid(x::Int) = qleaf(x) * 2
+qroot(x::Int) = qmid(x) + 1
+@testset "the record's query cut at its bound" begin
+    q = TraitWorld._record_sites(Tuple{typeof(qroot), Int}, Base.get_world_counter(); bound = 1)
+    @test !q.complete && q.unread >= 1
+    q = TraitWorld._record_sites(Tuple{typeof(qroot), Int}, Base.get_world_counter())
+    @test q.complete && any(s -> s.code.def.name === :qmid, q.sites)
     r = fully_typed(walkroot, (Int,))
     @test isfullytyped(r) && r.complete && r.unread == 0
 end
