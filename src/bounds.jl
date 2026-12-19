@@ -640,7 +640,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
         end
-        if !is_julias(fm) && get(RESIDUALS, Base.moduleroot(fm), 0) > 0
+        if fm isa Module && !is_julias(fm) && get(RESIDUALS, Base.moduleroot(fm), 0) > 0
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function whose package rests on Julia's code (its residuals carried up): ", atype))
         end
         ms = lookup(atype, 8, st.world)
@@ -700,7 +700,8 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     if !settled(st, atype) && !any(p -> known_by_set(st, p) || is_box(p), u.parameters[2:end])
         fault!(st, sv, :dispatch, fm, Msg("left to dispatch: ", atype))
     end
-    if !is_julias(fm) && !get(PASSED, Base.moduleroot(fm), false)
+    # (a call at a function value of unknown type has no owner: left to dispatch, above)
+    if fm isa Module && !is_julias(fm) && !get(PASSED, Base.moduleroot(fm), false)
         fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
     end
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
