@@ -1191,9 +1191,30 @@ function drop_code!()
     return n
 end
 
+# (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
+# in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
+# its time, as `@trace_compile` does)
 function check_at_end(M::Module, mode::Int)
-    r = TW._outside_the_image(() -> check_bounds(M))
+    knob = haskey(ENV, "JULIA_TW_PACKAGE_CHECK")
+    trace = get(ENV, "JULIA_TW_TRACE_COMPILE", "") == "1"
+    knob && Base.cumulative_compile_timing(true)
+    c0 = knob ? Base.cumulative_compile_time_ns() : (UInt64(0), UInt64(0))
+    t0 = time()
+    trace && ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
+    r = try
+        TW._outside_the_image(() -> check_bounds(M))
+    finally
+        trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
+    end
+    t1 = time()
     ccall(:jl_generating_output, Cint, ()) == 0 || drop_code!()
+    if knob
+        c1 = Base.cumulative_compile_time_ns()
+        Base.cumulative_compile_timing(false)
+        println(stderr, "[package check] (bounds) ", M, ": ", length(r.verdicts), " methods in ", round(t1 - t0; digits = 2),
+                " s, of which compiling ", round((c1[1] - c0[1]) / 1e9; digits = 2), " s (recompiling ",
+                round((c1[2] - c0[2]) / 1e9; digits = 2), " s); the drop ", round(time() - t1; digits = 2), " s")
+    end
     passes(r) && return nothing
     mode == 2 && throw(BoundsCheckError(r))
     @warn sprint(showerror, BoundsCheckError(r))
