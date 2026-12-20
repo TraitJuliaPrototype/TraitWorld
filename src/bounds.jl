@@ -534,8 +534,14 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         # call is read (the module's own code), at any number of them
         own || return CC.findall(sig, t.inner; limit)
         res = CC.findall(sig, t.inner; limit)
-        res === nothing || return res
-        return CC.findall(sig, t.inner; limit = 60)
+        res === nothing && (res = CC.findall(sig, t.inner; limit = 60))
+        # a split of a call at an open value whose types hold no stand-in (`unbox` at `Union{String, Box{S}}`, split at
+        # `String`): a split no method takes raises there, as at concrete types (a value known by its set excepted)
+        if res !== nothing && isempty(res.matches) &&
+           !any(p -> p isa Type && (has_open(p) || (q = Base.unwrap_unionall(p); q isa DataType && q.name === DYNAMIC)), u.parameters[2:end])
+            fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", sig))
+        end
+        return res
     end
     if !own
         # another owner's function at an open value: reached only from a call the entry's rule classified as a declared
