@@ -882,45 +882,29 @@ function CC.concrete_eval_eligible(interp::BoundsInterp, @nospecialize(f), resul
     return @invoke CC.concrete_eval_eligible(interp::AbstractInterpreter, f, result, arginfo, sv)
 end
 
-# ------------------------------------------------------------------------- the fourth change: a refinement at a stand-in
+# ------------------------------------------------------------------------- transfer function 4: a refinement at a stand-in
 
 # Julia keeps a branch's refinement only where the tested type is below the slot's type (`conditional_change`); a
 # concrete stand-in has nothing below it. During a bounds check, a refinement of a stand-in to a type under its bound is
-# kept. (A change to Julia's compiler, made in this process at the first check; it reads `ACTIVE[]`, `nothing` outside a
-# check. What moves into the compiler: compiler §2.7's interpreter takes it as a hook of its own.)
-const ACTIVE = Ref{Any}(nothing)
-const INSTALLED = Ref(false)
-function narrow_ok(@nospecialize(oldtyp), @nospecialize(newtyp))
-    st = ACTIVE[]
-    st isa State || return false
+# kept. (Julia's transfer function for the interpreter, `conditional_change(interp, 𝕃ᵢ, …)`: its default is the lattice's
+# rule, unchanged; this method adds the stand-in's case for the check's interpreter only.)
+function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     (oldtyp isa Type && newtyp isa Type && isstandin(st, oldtyp)) || return false
     return newtyp <: st.bound[oldtyp]
 end
-function install!()
-    INSTALLED[] && return nothing
-    Core.eval(CC, quote
-        function conditional_change(𝕃ᵢ::AbstractLattice, currstate::VarTable, condt::Conditional, then_or_else::Bool)
-            vtype = currstate[condt.slot]
-            oldtyp = vtype.typ
-            newtyp = then_or_else ? condt.thentype : condt.elsetype
-            if iskindtype(newtyp)
-            elseif ⊑(𝕃ᵢ, ignorelimited(newtyp), ignorelimited(oldtyp))
-            elseif newtyp isa Type && set_type_place(newtyp)
-            elseif $(narrow_ok)(ignorelimited(oldtyp), ignorelimited(newtyp))
-            elseif condt.isdefined && then_or_else === :then && vtype.undef
-                return StateRefinement(condt.slot, oldtyp, false)
-            else
-                return nothing
-            end
-            if oldtyp isa LimitedAccuracy
-                newtyp = tmerge(𝕃ᵢ, newtyp, LimitedAccuracy(Bottom, oldtyp.causes))
-            end
-            newundef = condt.isdefined ? !then_or_else : vtype.undef
-            return StateUpdate(SlotNumber(condt.slot), VarState(newtyp, newundef), true)
-        end
-    end)
-    INSTALLED[] = true
-    return nothing
+function CC.conditional_change(interp::BoundsInterp, 𝕃ᵢ::CC.AbstractLattice, currstate::CC.VarTable,
+                               condt::CC.Conditional, then_or_else::Bool)
+    c = @invoke CC.conditional_change(interp::AbstractInterpreter, 𝕃ᵢ, currstate, condt, then_or_else)
+    c === nothing || return c
+    vtype = currstate[condt.slot]
+    oldtyp = vtype.typ
+    newtyp = then_or_else ? condt.thentype : condt.elsetype
+    narrow_ok(interp.st, CC.ignorelimited(oldtyp), CC.ignorelimited(newtyp)) || return nothing
+    if oldtyp isa CC.LimitedAccuracy
+        newtyp = CC.tmerge(𝕃ᵢ, newtyp, CC.LimitedAccuracy(Union{}, oldtyp.causes))
+    end
+    newundef = condt.isdefined ? !then_or_else : vtype.undef
+    return CC.StateUpdate(Core.SlotNumber(condt.slot), CC.VarState(newtyp, newundef), true)
 end
 
 # ------------------------------------------------------------------------------------------------------ the driver
@@ -1019,7 +1003,6 @@ its methods a barrier reaches. A verdict per method: `:pass`, `:refused`, or `:n
 engine does not handle yet). Verdicts are kept per world.
 """
 function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), root::Module = TW._package_root(M))
-    install!()
     t0 = time()
     world = Base.get_world_counter()
     C = cache_of(world)
@@ -1028,11 +1011,9 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
     out = BoundsVerdict[]
     queue = Any[m for m in ms]
     checked = IdSet{Method}()
-    lastst = ACTIVE[]
     active = CC.CLOSED_ACTIVE[]
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     try
-        ACTIVE[] = st
         while !isempty(queue)
             m = popfirst!(queue)::Method
             m in checked && continue
@@ -1094,7 +1075,6 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             push!(out, v)
         end
     finally
-        ACTIVE[] = lastst
         CC.CLOSED_ACTIVE[] = active
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
@@ -1178,8 +1158,42 @@ function Base.showerror(io::IO, e::BoundsCheckError)
         print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
     end
 end
+# The check leaves nothing in the world (traits §14.1), as the present check does (`_outside_the_image`,
+# `_drop_standin_code!`): while a package's image is written, the check's code is not recorded for the image, and at the
+# check's end every code instance under the check's owners is ended and taken out of its instance's cache, with any code
+# at a stand-in a reading left (one walk over the methods for both). The verdict cache reads its frames from those code
+# instances, so it goes with them.
+function drop_code!()
+    owners = IdSet{Any}(values(OWNER))
+    world = Base.get_world_counter()
+    n = 0
+    Base.visit(Core.methodtable) do m
+        m isa Method || return
+        for mi in Base.specializations(m)
+            (mi isa Core.MethodInstance && isdefined(mi, :cache)) || continue
+            ci = mi.cache
+            drop = nothing
+            standin = CC.has_standin(mi.specTypes)
+            while ci isa Core.CodeInstance
+                if ci.owner in owners || (standin && !(ci.owner isa CC.ClosedCheck))
+                    drop === nothing && (drop = Core.CodeInstance[])
+                    push!(drop, ci)
+                end
+                ci = isdefined(ci, :next) ? ci.next : nothing
+            end
+            drop === nothing && continue
+            for c in drop
+                CC.closed_end_code!(c, world); CC.closed_unlink_code!(c); n += 1
+            end
+        end
+    end
+    reset!()
+    return n
+end
+
 function check_at_end(M::Module, mode::Int)
-    r = check_bounds(M)
+    r = TW._outside_the_image(() -> check_bounds(M))
+    ccall(:jl_generating_output, Cint, ()) == 0 || drop_code!()
     passes(r) && return nothing
     mode == 2 && throw(BoundsCheckError(r))
     @warn sprint(showerror, BoundsCheckError(r))

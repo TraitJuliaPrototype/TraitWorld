@@ -176,4 +176,7 @@ end
 # build, a system image), where it defers every other module's `__init__` to the output's start.
 ccall(:jl_set_library_module, Cvoid, (Any,), @__MODULE__)
 
+# The bounds check's code compiled into the library's image: a workload, run where the library is precompiled (GT-39)
+include("bounds_workload.jl")
+
 end # module
