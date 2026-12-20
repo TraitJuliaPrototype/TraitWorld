@@ -114,9 +114,13 @@ mutable struct State
     sv::Any
     marks::IdDict{Any,Dict{Int,Symbol}}   # a frame => its statements typed by a rule of the engine, by the rule (the tripwire)
     allow_inner::Bool               # a declared call or the library's machinery: Julia's lookup at the call (`findall`)
+    claim::Any                      # the frame whose statement's outermost call has not reached the entry yet
+    claim_pc::Int
+    marking::Bool                   # the rule in progress answers a statement's outermost call (its marks count)
+    table_hits::Int                 # the table of builtins' answers (a builtin's call answered by the table)
 end
 State(root, world, bound, memo, gmemo, notes, tabs, sv) =
-    State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false)
+    State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0)
 
 # The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in
 const CACHE = Dict{UInt,WorldTables}()
@@ -212,8 +216,12 @@ own_frame(st::State, sv) = (m = frame_method(sv); m !== nothing && within(m.modu
 # the engine's rules hold in each, and each notes its faults
 engine_frame(st::State, sv) = own_frame(st, sv) || holds_standin(st, CC.frame_instance(sv).specTypes)
 # The tripwire's marks: the statement in progress typed by a rule of the engine (`rule`); `:nostandin` where the entry saw
-# no stand-in among its types (Julia's answer, which reads none)
-function mark!(st::State, sv, rule::Symbol)
+# no stand-in among its types (Julia's answer, which reads none). A call's mark counts only where the rule answers the
+# statement's outermost call (`st.marking`, set by the entry for the first call a statement's evaluation makes): a call
+# made inside another's answer (an iteration of `_apply_iterate`, the call `return_type` infers) marks nothing, so that
+# the outermost call's own answer is what the tripwire reads. An expression's rule marks its statement (`mark_stmt!`).
+mark!(st::State, sv, rule::Symbol) = st.marking ? mark_stmt!(st, sv, rule) : nothing
+function mark_stmt!(st::State, sv, rule::Symbol)
     sv isa CC.InferenceState || return nothing
     d = get!(() -> Dict{Int,Symbol}(), st.marks, sv)
     pc = sv.currpc
@@ -706,27 +714,55 @@ is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t i
 # inference never answers there. The two entries of a call are `abstract_call_known` (a callee known as a constant) and
 # `abstract_call_unknown` (any other callee); every call of Julia's inference, an iteration's of `_apply_iterate`
 # among them, reaches one of them. A call whose types hold no stand-in is Julia's (it reads none), marked so.
-# (the tripwire's control, `FTA2_ENTRY_OFF=1`: the entry routes no call to the engine's rules, every call is Julia's as at
-# ne4, unmarked; the tripwire must then find the review of ne4's rows)
-const ENTRY_OFF = Ref{Int8}(-1)     # (read from the process's environment at its first call, not the image's)
-entry_off() = (v = ENTRY_OFF[]; v < 0 ? (ENTRY_OFF[] = get(ENV, "FTA2_ENTRY_OFF", "") == "1" ? Int8(1) : Int8(0)) == 1 : v == 1)
+# (the tripwire's controls, `FTA2_CONTROL=<names>`: `entry`, the entry routes no call to the engine's rules; `return_type`,
+# Julia's `return_type` at a stand-in answered natively, as at ne4 (the review of ne4, A3); `library`, the library's
+# function at an open value read by Julia's lookup at the stand-in, as at ne4 (A1). The tripwire must then find them.)
+const CONTROL = Ref{Any}(nothing)   # (read from the process's environment at its first call, not the image's)
+control(x::Symbol) = (c = CONTROL[]; c === nothing && (c = CONTROL[] = Symbol.(split(get(ENV, "FTA2_CONTROL", ""), ','))); x in c)
+entry_off() = control(:entry)
 function CC.abstract_call_known(interp::BoundsInterp, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                                 sv::AbsIntState, max_methods::Int)
     st = interp.st
     entry_off() && return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
-    if !any(a -> holds(st, a), arginfo.argtypes)
-        mark!(st, sv, :nostandin)
-        return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+    outer = claim!(st, sv)
+    prev = st.marking
+    st.marking = outer
+    try
+        if !any(a -> holds(st, a), arginfo.argtypes)
+            mark!(st, sv, :nostandin)
+            st.marking = false
+            return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+        end
+        st.sv = sv
+        return call_at_standin(interp, st, f, arginfo, si, sv, max_methods)
+    finally
+        st.marking = prev
     end
-    st.sv = sv
-    return call_at_standin(interp, st, f, arginfo, si, sv, max_methods)
+end
+# the statement's outermost call: the first call its evaluation makes (`abstract_eval_statement_expr` sets the claim)
+function claim!(st::State, sv)
+    (st.claim === sv && sv isa CC.InferenceState && st.claim_pc == sv.currpc) || return false
+    st.claim = nothing
+    return true
 end
 function CC.abstract_call_unknown(interp::BoundsInterp, @nospecialize(ft), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                                   sv::AbsIntState, max_methods::Int)
     st = interp.st
     entry_off() && return @invoke CC.abstract_call_unknown(interp::AbstractInterpreter, ft, arginfo, si, sv, max_methods)
+    outer = claim!(st, sv)
+    prev = st.marking
+    st.marking = outer
+    try
+        return unknown_at(interp, st, ft, arginfo, si, sv, max_methods)
+    finally
+        st.marking = prev
+    end
+end
+function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                    sv::AbsIntState, max_methods::Int)
     if !any(a -> holds(st, a), arginfo.argtypes)
         mark!(st, sv, :nostandin)
+        st.marking = false
         return @invoke CC.abstract_call_unknown(interp::AbstractInterpreter, ft, arginfo, si, sv, max_methods)
     end
     st.sv = sv
@@ -782,6 +818,9 @@ function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), argi
         fault!(st, sv, :builtin, Core, Msg(f, " at ", CC.argtypes_to_type(argtypes), ": not the same at every type under the bound (default deny)"))
         return done(Any)
     end
+    # (the control `return_type`: Julia's own transfer function at the stand-in, as at ne4, unmarked)
+    CC.is_return_type(f) && control(:return_type) && (st.marking = false;
+        return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods))
     if CC.is_return_type(f)
         # (the review of ne4, A3: inference reflected at the stand-in's identity, then folded)
         mark!(st, sv, :deny)
@@ -793,16 +832,20 @@ function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), argi
             mark!(st, sv, :special)
             return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
         end
-        # every other builtin: the table of builtins (`abstract_call_builtin`, `builtin_tfunction`), which marks
-        return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+        # every other builtin: the table of builtins (`abstract_call_builtin`, `builtin_tfunction`); marked where the table
+        # answered it
+        h0 = st.table_hits
+        r = @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+        st.table_hits > h0 && mark!(st, sv, :builtin)
+        return r
     end
     if f === Core.:(!==) && la == 3
         mark!(st, sv, :test)
         return done(Bool)
     elseif f === Core.:(>:) && la == 3
-        # (Julia's `>:` is `<:` with its arguments swapped, called through the entry: the table's `<:`)
+        # (Julia's `>:` is `<:` with its arguments swapped: the table's `<:`)
         mark!(st, sv, :test)
-        return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+        return done(subtype_answer(st, argtypes[3], argtypes[2]))
     elseif f isa Core.OpaqueClosure
         mark!(st, sv, :notyet)
         fault!(st, sv, :notyet, nothing, Msg("not yet: an opaque closure called at a value whose type holds a stand-in"))
@@ -923,6 +966,11 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     fm = fn_module(kft)
     open = holds_standin(st, atype) || any(a -> holds(st, a), argtypes)
     TRACE[] && trace(:call, (CC.frame_instance(sv).def, atype))
+    # (the control `library`: the library's function at an open value read by Julia's lookup at the stand-in, as at ne4)
+    if open && control(:library) && within(fm, TW) && !within(fm, TW.BaseTraits)
+        st.allow_inner = true
+        try return dflt() finally st.allow_inner = false end
+    end
     # a callee that holds a stand-in and names no owner (the review of ne4, A1)
     if open && callee_unknown(st, kft)
         mark!(st, sv, :unknown)
@@ -1045,7 +1093,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # another owner's undeclared function (Julia's, the library's, another package's)
     if open
         mark!(st, sv, :residual)
-        return undeclared_open_call(st, sv, kft, fm, atype, argtypes, max_methods)
+        return undeclared_open_call(interp, st, sv, kft, fm, atype, argtypes, max_methods)
     end
     # concrete types: an obligation on the owner's code; a function of the module passed to it is not yet followed
     mark!(st, sv, :obligation)
@@ -1090,8 +1138,20 @@ machinery_call(ms) = ms isa Vector && !isempty(ms) &&
 # the bound by Julia's own inference: nothing is inferred at a stand-in), a fault where it is another package's; the
 # module's code given to it (a function, a closure or a callable struct of the module, at any depth of an argument) not yet,
 # as at concrete types (the review of ne4, A2)
-function undeclared_open_call(st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype), argtypes::Vector{Any},
-                              max_methods::Int)
+const DEFAULT_GETPROPERTY = Ref{Any}(nothing)
+default_getproperty() = (m = DEFAULT_GETPROPERTY[]; m === nothing ? (DEFAULT_GETPROPERTY[] = Base.which(getproperty, Tuple{Any, Symbol})) : m)
+function undeclared_open_call(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype),
+                              argtypes::Vector{Any}, max_methods::Int)
+    # Base's default `getproperty` the only method under the bound: its body, `getfield(x, f)`, the field read it is, typed
+    # by the table of builtins
+    if kft === typeof(getproperty) && length(argtypes) == 3
+        _, _, G0 = under_bound(st, atype)
+        ms0 = matches(G0)
+        if ms0 isa Vector && length(ms0) == 1 && (ms0[1]::Core.MethodMatch).method === default_getproperty()
+            row!(st, sv, :builtin, atype)
+            return done(CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv))
+        end
+    end
     if isfn(kft, NOT_YET_FNS)
         fault!(st, sv, :notyet, fm, Msg("not yet: ", kft, " at an open value"))
         row!(st, sv, :notyet, atype)
@@ -1212,10 +1272,11 @@ function tripwire!(me::CC.InferenceState, st::State)
         T = me.ssavaluetypes[pc]
         T isa CC.NotFound && continue           # (never reached)
         r = marks === nothing ? nothing : get(marks, pc, nothing)
-        exact = holds(st, T) || any(a -> operand_holds(st, me, a, false), x.args)
-        any_ = exact || (r === nothing && any(a -> operand_holds(st, me, a, true), x.args))
+        # (a call the entry saw at no stand-in is Julia's, which reads none, whatever its result: its operands decide)
+        ops = any(a -> operand_holds(st, me, a, false), x.args)
+        any_ = ops || holds(st, T) || (r === nothing && any(a -> operand_holds(st, me, a, true), x.args))
         any_ && (TRIP_STMTS[] += 1)
-        hit = r === nothing ? any_ : (r === :nostandin && exact)
+        hit = r === nothing ? any_ : (r === :nostandin && ops)
         hit || continue
         push!(TRIP, (mi.def, pc, x.head, r, first(sprint(show, x), 200)))
         n = get!(FrameNotes, st.notes, mi)
@@ -1347,7 +1408,7 @@ end
 
 function builtin_table(interp, st::State, @nospecialize(f), argtypes::Vector{Any}, sv)
     n = length(argtypes)
-    mark!(st, sv, :builtin)
+    st.table_hits += 1
     if f === isa && n == 2
         return test_answer(st, argtypes[1], argtypes[2])
     elseif f === (===) && n == 2
@@ -1436,7 +1497,7 @@ function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo
     (; fargs, argtypes) = arginfo
     any(a -> lat_holds(st, a), argtypes) || return @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
     if f === Core.ifelse && length(argtypes) == 4
-        mark!(st, sv, :builtin)
+        st.table_hits += 1
         return CC.tmerge(CC.typeinf_lattice(interp), argtypes[3], argtypes[4])
     end
     rt = CC.builtin_tfunction(interp, f, argtypes[2:end], sv)
@@ -1504,21 +1565,35 @@ const UNIFORM_HEADS = (:isdefined, :boundscheck, :gc_preserve_begin, :gc_preserv
                        :inbounds, :loopinfo, :code_coverage_effect, :latestworld)
 function CC.abstract_eval_statement_expr(interp::BoundsInterp, e::Expr, sstate::CC.StatementState, sv::AbsIntState)
     h = e.head
-    (h === :call || h === :foreigncall || h === :cfunction || h === :static_parameter) &&
-        return @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
     st = interp.st
+    if h === :call
+        # (the first call this statement's evaluation makes is its outermost: the entry claims it)
+        st.claim = sv; st.claim_pc = sv isa CC.InferenceState ? sv.currpc : 0
+        try
+            return @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
+        finally
+            st.claim = nothing
+        end
+    end
+    (h === :foreigncall || h === :cfunction) && return @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
+    if h === :static_parameter
+        r = @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
+        # (the stand-in's environment, the same at every type under the bound)
+        isready(r) && holds(st, r[].rt) && mark_stmt!(st, sv, :sparam)
+        return r
+    end
     ts = Any[]
     for a in e.args
         a isa Expr && continue
         push!(ts, try CC.abstract_eval_value(interp, a, sstate, sv) catch; Any end)
     end
     if !any(t -> holds(st, t), ts)
-        mark!(st, sv, :nostandin)
+        mark_stmt!(st, sv, :nostandin)
         return @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
     end
     st.sv = sv
     if h === :new || h === :splatnew
-        mark!(st, sv, :new)
+        mark_stmt!(st, sv, :new)
         T = ts[1]
         X = T isa Const ? T.val : (w = widenconst(T); w isa DataType && w.name === Type.body.name ? w.parameters[1] : nothing)
         ok = X isa DataType && !isstandin(st, X) && isconcretetype(X) && !(X <: Type)
@@ -1531,17 +1606,12 @@ function CC.abstract_eval_statement_expr(interp::BoundsInterp, e::Expr, sstate::
         end
         return r
     elseif h in UNIFORM_HEADS
-        mark!(st, sv, :uniform)
+        mark_stmt!(st, sv, :uniform)
         return @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
     end
-    mark!(st, sv, :notyet)
+    mark_stmt!(st, sv, :notyet)
     fault!(st, sv, :notyet, Core, Msg("not yet: a ", h, " expression whose types hold a stand-in"))
     return CC.Future(CC.RTEffects(Any, Any, CC.Effects()))
-end
-function CC.abstract_eval_static_parameter(interp::BoundsInterp, e::Expr, sv::AbsIntState)
-    r = @invoke CC.abstract_eval_static_parameter(interp::AbstractInterpreter, e, sv)
-    holds(interp.st, r.rt) && mark!(interp.st, sv, :sparam)
-    return r
 end
 # a foreign call or a C function whose declared types hold a stand-in: its layout (refused)
 function standin_in_declared(st::State, mi, ts, @nospecialize(rt), isret::Bool)
@@ -1551,7 +1621,7 @@ function standin_in_declared(st::State, mi, ts, @nospecialize(rt), isret::Bool)
 end
 function CC.abstract_eval_foreigncall(interp::BoundsInterp, e::Expr, sstate::CC.StatementState, sv::AbsIntState)
     st = interp.st
-    mark!(st, sv, :foreigncall)
+    mark_stmt!(st, sv, :foreigncall)
     if own_frame(st, sv) && length(e.args) >= 3 && standin_in_declared(st, CC.frame_instance(sv), e.args[3], e.args[2], true)
         fault!(st, sv, :builtin, Core, Msg("a foreign call whose declared types hold a stand-in: its layout is the stand-in's own"))
     end
@@ -1559,7 +1629,7 @@ function CC.abstract_eval_foreigncall(interp::BoundsInterp, e::Expr, sstate::CC.
 end
 function CC.abstract_eval_cfunction(interp::BoundsInterp, e::Expr, sstate::CC.StatementState, sv::AbsIntState)
     st = interp.st
-    mark!(st, sv, :foreigncall)
+    mark_stmt!(st, sv, :foreigncall)
     if own_frame(st, sv) && length(e.args) >= 4 && standin_in_declared(st, CC.frame_instance(sv), e.args[4], e.args[3], true)
         fault!(st, sv, :builtin, Core, Msg("a C function whose declared types hold a stand-in: its layout is the stand-in's own"))
     end
