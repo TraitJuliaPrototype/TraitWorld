@@ -719,6 +719,64 @@ function settled(st::State, @nospecialize(sig))
     return true
 end
 
+# The splits of a call (finding 349): the types its arguments may have at run time, where unions name them finitely: a
+# union's members; a tuple's elements' (a tuple's type at run time is its elements' types: `Tuple{Union{A, B}}` is
+# `Tuple{A}` or `Tuple{B}`); a named tuple's (a keyword call's keywords are its arguments, `NamedTuple{K, <:Tuple{…}}` at
+# each of its tuple's splits). Each split a call's type, rewrapped in the call's variables (at an open value, the
+# generalization's). `nothing` where the call has one split; `:many` past `SPLIT_MAX`. A type of no stand-in, kept by its
+# identity across worlds (it reads no method table).
+const SPLIT_MAX = 64
+const SPLITS = IdDict{Any,Any}()
+splits_of(@nospecialize(sig)) = get!(() -> _splits_of(sig), SPLITS, sig)
+function _splits_of(@nospecialize(sig))
+    u = Base.unwrap_unionall(sig)
+    u isa DataType || return nothing
+    ls = Any[]
+    n = 1
+    for p in u.parameters
+        l = _leaves(p)
+        l === nothing && return :many
+        push!(ls, l)
+        n *= length(l)
+        n > SPLIT_MAX && return :many
+    end
+    n == 1 && return nothing
+    return Any[Base.rewrap_unionall(Tuple{x...}, sig) for x in Iterators.product(ls...)]
+end
+# the members of a type at its unions, a tuple's elements' and a named tuple's (`nothing`: more than `SPLIT_MAX`)
+function _leaves(@nospecialize(p))
+    if p isa Union
+        out = Any[]
+        for x in Base.uniontypes(p)
+            l = _leaves(x)
+            l === nothing && return nothing
+            append!(out, l)
+            length(out) > SPLIT_MAX && return nothing
+        end
+        return out
+    elseif p isa DataType && p.name === Tuple.name && !isempty(p.parameters) && !any(x -> x isa Core.TypeofVararg, p.parameters)
+        ls = Any[]
+        n = 1
+        for x in p.parameters
+            l = _leaves(x)
+            l === nothing && return nothing
+            push!(ls, l)
+            n *= length(l)
+            n > SPLIT_MAX && return nothing
+        end
+        n == 1 && return Any[p]
+        return Any[Tuple{x...} for x in Iterators.product(ls...)]
+    elseif p isa UnionAll && (b = p.body; b isa DataType && b.name === NT_NAME && b.parameters[2] === p.var &&
+                              p.var.lb === Union{} && !(b.parameters[1] isa TypeVar))
+        # (a keyword call's named tuple: `NamedTuple{K, T} where T <: Tuple{…}`, at each split of its tuple's bound)
+        l = _leaves(p.var.ub)
+        (l === nothing || length(l) == 1) && return l === nothing ? nothing : Any[p]
+        return Any[NamedTuple{b.parameters[1], t} for t in l]
+    end
+    return Any[p]
+end
+const NT_NAME = (NamedTuple.body.body::DataType).name
+
 # whether some method takes the call: a call no method takes raises at every value (a fault in the module's own code,
 # traits §14.1), and Julia types it as `Union{}`, which no later rule sees. (A call some methods take for some of its
 # values is the record's rule on calls left to dispatch, not this one.)
@@ -793,7 +851,8 @@ done(@nospecialize(rt), @nospecialize(exct = Any)) = CC.Future(CC.CallMeta(rt, e
 # the call (`exct`) tells them apart where it names its exceptions: `MethodError` among them a fault, none a raise on
 # purpose. Where it is wider (`Any`, `Exception`: a message built with `string`, a field found by a `Symbol`), the callee's
 # raises are read from Julia's own inference of it (`raise_kind`); what that cannot classify is not yet.
-function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), @nospecialize(exct))
+function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), @nospecialize(exct);
+                     split::Bool = false)
     es = Base.uniontypes(exct)
     k = if any(E -> E isa Type && E !== Union{} && E <: MethodError, es)
         :method
@@ -802,14 +861,37 @@ function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @no
     else
         :purpose
     end
+    at = split ? Msg(" at its split ", sig, ": ", atype) : Msg(": ", atype)
     if k === :method
-        fault!(st, sv, :nomethod, fm, Msg("every run raises a MethodError (no method takes a call inside it): ", atype))
+        fault!(st, sv, :nomethod, fm, Msg("every run", split ? " of a split" : "", " raises a MethodError (no method takes a call inside it)", at))
     elseif k === :unknown
-        fault!(st, sv, :notyet, fm, Msg("not yet: every run raises, and neither Julia's exception type ", exct,
-                                        " nor its inference of the callee tells a no-method raise from one on purpose: ", atype))
+        fault!(st, sv, :notyet, fm, Msg("not yet: every run", split ? " of a split" : "", " raises, and neither Julia's exception type ", exct,
+                                        " nor its inference of the callee tells a no-method raise from one on purpose", at))
     end
     return nothing
 end
+# The raise rule at each split of a call (finding 349): where Julia types another owner's call over a union, its result is
+# Julia's over the union, which is `Union{}` only where every split raises. Each split's result is read as the obligation's
+# (Julia's own inference of the call at the split's types), and a split Julia types `Union{}` is read by the raise rule as a
+# call whose every run raises. The same at concrete types, at the library's function and at an open value (`sig`: the
+# generalization). Past `SPLIT_MAX` splits: not yet. (The call's own result stays Julia's over the union.)
+function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int)
+    ss = splits_of(sig)
+    ss === nothing && return nothing
+    if ss === :many
+        fault!(st, sv, :notyet, fm, Msg("not yet: a call over more than ", SPLIT_MAX, " splits of its unions: ", atype))
+        return nothing
+    end
+    SPLIT_N[] += 1
+    for s in ss
+        SPLIT_READ[] += 1
+        r, x = julia_rtx(st, s, max_methods)
+        r === Union{} && raise_rule!(st, sv, fm, atype, s, x; split = true)
+    end
+    return nothing
+end
+const SPLIT_N = Ref(0)          # (the calls read at their splits, and the splits read: counted for the stage's record)
+const SPLIT_READ = Ref(0)
 function raise_checked(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm),
                        @nospecialize(sig = atype))
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
@@ -844,7 +926,13 @@ function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     fr isa CC.InferenceState || return :unknown
     ks = Symbol[]
     for pc in eachindex(fr.src.code)
-        fr.ssavaluetypes[pc] === Union{} || continue
+        if fr.ssavaluetypes[pc] !== Union{}
+            # a call Julia split, typed by its splits' join: a split no method takes or covers, or one Julia types
+            # `Union{}` that raises a MethodError, raises one at every run of that split (finding 349's rule, the same
+            # wherever a call is split); a split that raises otherwise leaves the statement's reading to the rest
+            split_raise_kind(st, fr.stmt_info[pc], depth) === :method && (push!(ks, :method); break)
+            continue
+        end
         x = fr.src.code[pc]
         x isa Const && continue                  # (a statement never reached: Julia marks it so)
         x isa Expr && x.head === :(=) && (x = x.args[2])
@@ -854,6 +942,20 @@ function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     k = isempty(ks) ? :unknown : _combine_raises(ks)
     RAISE[key] = k
     return k
+end
+function split_raise_kind(st::State, @nospecialize(info), depth::Int)
+    info isa CC.ConstCallInfo && (info = info.call)
+    info isa CC.UnionSplitInfo || return :none
+    for i in info.split
+        (isempty(i.results.matches) || !i.fullmatch) && return :method
+        r, x = julia_rtx(st, i.atype, 60)
+        r === Union{} || continue
+        any(E -> E isa Type && E !== Union{} && E <: MethodError, Base.uniontypes(x)) && return :method
+        any(E -> E isa Type && MethodError <: E, Base.uniontypes(x)) || continue
+        _combine_raises(Symbol[raise_kind(st, CC.specialize_method(mm::Core.MethodMatch), depth + 1) for mm in i.results.matches]) === :method &&
+            return :method
+    end
+    return :none
 end
 function stmt_raise_kind(st::State, fr::CC.InferenceState, pc::Int, @nospecialize(x), depth::Int)
     (x isa Expr && x.head === :call) || return :unknown
@@ -1293,6 +1395,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         row!(st, sv, :library, atype)
         (Base.isdispatchtuple(atype) || any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end]) ||
          settled(st, atype)) || fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the library's function: ", atype))
+        split_raise_rule!(st, sv, fm, atype, atype, max_methods)
         return raise_checked(interp, st, sv, dflt(), atype, fm)
     end
     # a declared function at concrete types: its declaration where trusted, met with Julia's own result; never the callee
@@ -1355,6 +1458,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # its constant where Julia folds it; the obligation's rules above hold as at any concrete call)
     all(a -> a isa Const, argtypes) && return raise_checked(interp, st, sv, dflt(), atype, fm)
     rt, exct = julia_rtx(st, atype, max_methods)
+    split_raise_rule!(st, sv, fm, atype, atype, max_methods)
     return raise_checked(interp, st, sv, done(rt, exct), atype, fm)
 end
 
@@ -1429,6 +1533,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
                                       string(fm, "'s undeclared ", kft), " at ", atype); residual = true)
     row!(st, sv, :residual, atype)
     rt, exct = julia_rtx(st, gen, max_methods)
+    split_raise_rule!(st, sv, fm, atype, gen, max_methods)
     # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
     isconcretetype(rt) || rt === Union{} ||
         fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", fm === nothing ? "callee that holds a stand-in" : string("undeclared ", kft),
