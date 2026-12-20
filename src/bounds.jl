@@ -1,17 +1,20 @@
 # The bounds check (the architecture moves, move 2; the design `writeup/plans/2026-12-19-fta2-bounds-check.md`): a
 # package's method checked by one typing pass of its body at its check signature, with the stand-ins made opaque by the
-# transfer functions (form A, E-645). A clean-room engine beside the present check, behind a switch: `check_bounds(M)`,
-# and at a module's end where `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`.
+# transfer functions (form A, E-645). A clean-room engine beside the present check, compiled in where TraitWorld's
+# preference `bounds_engine = true` is set, and behind a switch: `check_bounds(M)`, and at a module's end and a later
+# edit where `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`.
 #
 # The pass reads only the module's own code. Its rules at a call:
 # - an operation, or a declared function: typed by the contract or the declaration; the callee is never read;
 # - the module's own function: read; at an open value, every method that may take the call for some type under the
-#   bound, each at the stand-in narrowed to what its signature asks (the lookup under the bound);
+#   bound, each arm at the stand-ins substituted by what its signature asks (a concrete type, or a fresh stand-in per
+#   variable under an abstract type); at an argument neither open nor concrete, settled (one covering method per split);
 # - another owner's undeclared function at concrete types: an obligation on that owner's code (signature and caller),
 #   typed by Julia's own inference of the call, never read by the check;
 # - another owner's undeclared function at an open value: rule 14's residual where it is Julia's or the library's (typed
 #   at the bound by Julia's own inference: nothing is inferred at a stand-in), a fault where it is another package's;
-# - a builtin: by a table; nothing is evaluated at a stand-in; a test's branch keeps its refinement at a stand-in.
+# - a builtin at an argument that holds a stand-in: by a table only (default deny: uniform at every type, a type test
+#   answered at the generalization, or refused); nothing is evaluated at a stand-in; a test's branch narrows a stand-in.
 # What the engine does not handle yet is refused, named "not yet: …", and counted: never accepted.
 
 module Bounds
@@ -50,7 +53,7 @@ end
 struct CallRow
     method::Method
     pc::Int
-    kind::Symbol      # :operation, :declared, :own, :own_split, :barrier, :obligation, :residual, :fault, :notyet
+    kind::Symbol      # :operation, :declared, :own, :own_split, :library, :obligation, :residual, :fault, :notyet
     sig::Any
 end
 "The verdict of one method at its check signature."
@@ -64,7 +67,7 @@ struct BoundsVerdict
     record::Vector{CallRow}
     rt::Any
 end
-"`check_bounds(M)`: the verdict of each entry, and of each method of the module reached through a function barrier."
+"`check_bounds(M)`: the verdict of each entry (a method behind a function barrier is read at the box in its caller's pass)."
 struct BoundsReport
     mod::Module
     verdicts::Vector{BoundsVerdict}
@@ -80,9 +83,24 @@ mutable struct FrameNotes
     residuals::Vector{BoundsFault}
     obligations::Vector{Obligation}
     record::Vector{CallRow}
-    callees::Vector{Any}      # the module's own method instances it reaches, and the barrier's (method, signature)
 end
-FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[])
+FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[])
+
+# The tables of one world (the review of the new engine, B): every table that holds a stand-in or reads one is kept per
+# world, with the verdicts, so that nothing a check in one world made is read in another
+struct WorldTables
+    notes::IdDict{Any,FrameNotes}                       # a method instance => what its frame noted
+    verdicts::Dict{Tuple{Method,Any},BoundsVerdict}     # (method, signature) => its verdict
+    bound::IdDict{Any,Any}                              # stand-in => its bound
+    gmemo::IdDict{Any,Any}
+    generalized::IdDict{Any,Tuple{Any,Any,Bool}}        # a call's type => its generalization and the lookup's mode
+    narrowed::IdDict{Any,Tuple{Any,String}}             # (call type, method) => the arm, or why it is not yet
+    fresh::Dict{Tuple{Any,Any},Any}                     # (a variable's stand-in, the type it is narrowed to) => the fresh stand-in
+    places::IdDict{Any,Bool}                            # an argument type => whether it has a place of an open parameter
+end
+WorldTables() = WorldTables(IdDict{Any,FrameNotes}(), Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
+                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String}}(),
+                            Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}())
 
 mutable struct State
     root::Module
@@ -91,19 +109,14 @@ mutable struct State
     memo::IdDict{Any,Bool}          # a type => whether it holds a stand-in
     gmemo::IdDict{Any,Any}          # a call's type => the lookup under the bound (keyed by the type's identity)
     notes::IdDict{Any,FrameNotes}   # a method instance => what its frame noted
-    barrier::Vector{Any}            # (method, signature) to check at its own check signature
+    tabs::WorldTables               # the world's tables
     sv::Any
 end
 
-# The verdict cache: per world, the frames' notes and the entries' verdicts (method, signature) => verdict
-const CACHE = Dict{UInt,Any}()
+# The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in
+const CACHE = Dict{UInt,WorldTables}()
 const OWNER = Dict{UInt,Any}()
-function cache_of(world::UInt)
-    get!(CACHE, world) do
-        (notes = IdDict{Any,FrameNotes}(), verdicts = Dict{Tuple{Method,Any},BoundsVerdict}(),
-         bound = IdDict{Any,Any}(), gmemo = IdDict{Any,Any}(), rt = Dict{Any,Any}())
-    end
-end
+cache_of(world::UInt) = get!(WorldTables, CACHE, world)
 
 isstandin(st::State, @nospecialize(T)) = haskey(st.bound, T)
 function holds_standin(st::State, @nospecialize(T), depth::Int = 0)
@@ -310,10 +323,10 @@ function _gen(st::State, @nospecialize(T), vars, depth)
     return T
 end
 # the methods that may take a call for some type under the bound (`nothing`: too many)
-# (the generalized type per call type, kept: a stand-in's bound is its own; the lookup is kept as `lookup` keeps it)
-const GENERALIZED = IdDict{Any,Tuple{Any,Any,Bool}}()
+# (the generalized type per call type, kept in the world's tables: a stand-in's bound is its own; the lookup is kept as
+# `lookup` keeps it)
 function under_bound(st::State, @nospecialize(sig))
-    gen, vars, cm = get!(GENERALIZED, sig) do
+    gen, vars, cm = get!(st.tabs.generalized, sig) do
         gen, vars = generalize(st, sig)
         (gen, vars, any(v -> has_open(v.ub), values(vars)))
     end
@@ -323,42 +336,80 @@ covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.full
 ambiguous(ms) = ms isa Vector && !isempty(ms) && ms[1] === AMBIGUOUS
 matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
 
-# one stand-in per abstract type narrowed to (a fresh one per narrowing would make the pass at a recursive call never end)
-const FRESH = IdDict{Any,Int}()
-function fresh_under!(st::State, @nospecialize(S))
-    T = TW.opaque_under(S, get!(TW._fresh_number, FRESH, S))
-    T === nothing && return nothing
-    st.bound[T] = S
+# A variable's stand-in narrowed to a type `I` under its bound (a test's branch, an assertion, an arm of the split): `I`
+# itself where concrete; a fresh stand-in under `I` where `I` is an abstract type, one per variable and type (one per
+# narrowing would make the pass at a recursive call never end; one per type alone would make two variables one); else
+# nothing (not yet). The fresh stand-in's bound is `I`, registered in the world's tables.
+function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
+    I === Union{} && return Union{}
+    isconcretetype(I) && return I
+    (I isa DataType && isabstracttype(I) && !Base.has_free_typevars(I)) || return nothing
+    haskey(st.bound, S) && st.bound[S] === I && return S
+    return get!(st.tabs.fresh, (S, I)) do
+        T = TW.opaque_under(I, TW._fresh_number())
+        T === nothing || (st.bound[T] = I)
+        T
+    end
+end
+
+# The type of a method at one place of its signature, its variables at their bounds (a place's own type, read alone)
+function place_type(m::Method, i::Int)
+    u = Base.unwrap_unionall(m.sig)::DataType
+    ps = u.parameters
+    i <= length(ps) || (ps[end] isa Core.TypeofVararg ? (return Base.rewrap_unionall(Base.unwrapva(ps[end]), m.sig)) : return Union{})
+    p = ps[i]
+    p isa Core.TypeofVararg && (p = Base.unwrapva(p))
+    return Base.rewrap_unionall(p, m.sig)
+end
+# the type `T` with each stand-in replaced as `sub` says, at any depth
+function substitute(@nospecialize(T), sub::IdDict{Any,Any}, depth::Int = 0)
+    depth > 12 && return T
+    T isa Type && haskey(sub, T) && return sub[T]
+    if T isa Union
+        return Union{substitute(T.a, sub, depth + 1), substitute(T.b, sub, depth + 1)}
+    elseif T isa Core.TypeofVararg
+        return isdefined(T, :N) ? Vararg{substitute(T.T, sub, depth + 1), T.N} : Vararg{substitute(T.T, sub, depth + 1)}
+    elseif T isa DataType && !isempty(T.parameters)
+        ps = Any[substitute(p, sub, depth + 1) for p in T.parameters]
+        all(i -> ps[i] === T.parameters[i], eachindex(ps)) && return T
+        return T.name.wrapper{ps...}
+    end
     return T
 end
-# one arm of the split at the module's own function: the call's stand-ins narrowed to what the method asks (kept per
-# generalized call and method: a function of the two, the stand-ins of a narrowing being one per type)
-const NARROWED = IdDict{Any,Tuple{Any,String}}()
-function narrowed_spec(st::State, @nospecialize(gen), vars, m::Method)
-    ti = typeintersect(gen, m.sig)
-    ti === Union{} && return nothing, ""
-    back = Dict{Symbol,Any}(v.name => S for (S, v) in vars)
-    subst = Pair{TypeVar,Any}[]
-    while ti isa UnionAll
-        v = ti.var
-        S = get(back, v.name, nothing)
-        val = if S !== nothing && (v.ub === st.bound[S] || v.ub === Any)
-            S
-        elseif isconcretetype(v.ub)
-            v.ub
-        elseif v.ub isa DataType && isabstracttype(v.ub) && !Base.has_free_typevars(v.ub) && v.ub !== Any
-            fresh_under!(st, v.ub)
-        else
-            nothing
+
+# One arm of the split at the module's own function, by substitution (the review of the new engine, A2): at each place of
+# the call that is a stand-in `S`, the arm's type is the bound of `S` met with the method's type at the place, a concrete
+# type as itself and an abstract one as a fresh stand-in under it (`narrow_to!`), the same for every place of `S`; a
+# stand-in at a nested place stays where the method takes every type under its bound there, else the arm is not yet. The
+# intersection's shape is never read: Julia simplifies a variable at one covariant place away. Kept in the world's tables.
+function narrowed_spec(st::State, @nospecialize(sig), m::Method)
+    u = Base.unwrap_unionall(sig)
+    u isa DataType || return nothing, "a call's type that is no tuple"
+    ps = u.parameters
+    meet = IdDict{Any,Any}()            # stand-in => its bound met with every place's type
+    for i in 2:length(ps)
+        p = ps[i]
+        p isa Core.TypeofVararg && return nothing, "a vararg call"
+        if p isa Type && isstandin(st, p)
+            I = typeintersect(get(meet, p, st.bound[p]), place_type(m, i))
+            meet[p] = I
+        elseif holds_standin(st, p)
+            # a stand-in at a nested place: the method takes every type under its bound there, or not yet
+            g = first(generalize(st, p))
+            g <: place_type(m, i) || return nothing, string("narrowing at a nested place, ", p, " to ", place_type(m, i))
         end
-        val === nothing && return nothing, string("narrowing to ", v.ub)
-        push!(subst, v => val)
-        ti = ti.body
     end
-    out = ti
-    for (v, val) in subst
-        out = try (UnionAll(v, out)){val} catch; return nothing, "narrowing" end
+    sub = IdDict{Any,Any}()
+    for (S, I) in meet
+        I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
+        st.bound[S] <: I && continue                # the method takes every type under the bound: the stand-in itself
+        v = narrow_to!(st, S, I)
+        v === nothing && return nothing, string("narrowing to ", I)
+        sub[S] = v
     end
+    isempty(sub) && return sig, ""
+    out = try substitute(sig, sub) catch; nothing end
+    out === nothing && return nothing, "narrowing"
     return out, ""
 end
 mkmatch(@nospecialize(spec), m::Method, covers::Bool) =
@@ -411,7 +462,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         mm = mm::Core.MethodMatch
         m = mm.method
         isdefined(m, :generator) && fault!(st, sv, :notyet, m.module, Msg("not yet: a generated function at an open value, ", m.name))
-        spec, why = sig <: m.sig ? (sig, "") : get!(() -> narrowed_spec(st, gen, vars, m), NARROWED, (gen, m))
+        spec, why = gen <: m.sig ? (sig, "") : get!(() -> narrowed_spec(st, sig, m), st.tabs.narrowed, (sig, m))
         if spec === nothing
             isempty(why) || fault!(st, sv, :notyet, fm, Msg("not yet: ", why, " (", m.name, ")"))
             continue
@@ -497,14 +548,17 @@ function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance}
     for mm in ms
         mi = CC.specialize_method(mm::Core.MethodMatch)
         # Julia's code cache first (its own result where it inferred the method), else Julia's inference of it
-        ci = CC.infers_other_policy(nat, mi) ? nothing :
-             (try CC.typeinf_ext(nat, mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end)
+        # (in the compiler's world, as the library's own calls of Julia's inference are: the library's load ends Julia's
+        # inference code compiled at an abstract interpreter, which a call from the latest world compiles again, open
+        # issue 322; E-659)
+        ci = Base.invoke_in_typeinf_world(CC.infers_other_policy, nat, mi) ? nothing :
+             (try Base.invoke_in_typeinf_world(CC.typeinf_ext, nat, mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end)
         if ci isa Core.CodeInstance
             push!(cis, ci)
             r = ci.rettype
         else
             cached = false
-            r = try CC.typeinf_type(nat, mi) catch; nothing end
+            r = try Base.invoke_in_typeinf_world(CC.typeinf_type, nat, mi) catch; nothing end
         end
         r === nothing && return Any, false
         rt = CC.tmerge(rt, r)
@@ -516,8 +570,6 @@ done(@nospecialize(rt)) = CC.Future(CC.CallMeta(rt, Any, CC.Effects(), CC.NoCall
 const NOT_YET_FNS = Any[Base.broadcasted, Base.materialize, Base.Broadcast.instantiate, Base.invokelatest,
                         Core._call_latest, Base.Threads.threading_run]
 const BY_METHODS_FNS = Any[applicable, hasmethod, Base.which, methods, Core._hasmethod]
-const RESIDUALS = IdDict{Module,Int}()
-const PASSED = IdDict{Module,Bool}()        # a module whose bounds check passed      # a module checked by this engine, with its residuals' number
 
 isfn(@nospecialize(ft), fns) = ft isa DataType && isdefined(ft, :instance) && any(x -> x === ft.instance, fns)
 has_contract_fn(@nospecialize(ft)) = TW._is_operation_fn(ft) ||
@@ -574,6 +626,15 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # the trait's functions) is read as the compiler's own rules are
     if within(fm, st.root)
         row!(st, sv, :own, atype)
+        # a call left to dispatch at the module's own function (the review of the new engine, B): at an argument that is
+        # neither open nor concrete (and no value known by its set, which a program's build branches over), Julia
+        # dispatches at run time among the methods that may take it; the call is settled only where each split of its
+        # unions has one method that covers it (the record's rules 4, 5), as at another owner's function
+        open || Base.isdispatchtuple(atype) ||
+            any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end]) ||
+            settled(st, atype) ||
+            fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the module's own function: ", atype,
+                                              " (one method that covers each split of its unions settles it)"))
         # at concrete types a call no method takes raises; at an open value the lookup under the bound asks (`findall`)
         # (a set's value other than its box is one a program's build branches over the members at: not asked here)
         open || any(a -> !(a isa Core.TypeofVararg) && known_by_set(st, a) && !is_box(a), argtypes[2:end]) ||
@@ -642,7 +703,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
         end
-        if fm isa Module && !is_julias(fm) && get(RESIDUALS, Base.moduleroot(fm), 0) > 0
+        if fm isa Module && !is_julias(fm) && residuals_of(fm) > 0
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function whose package rests on Julia's code (its residuals carried up): ", atype))
         end
         ms = lookup(atype, 8, st.world)
@@ -703,8 +764,11 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         fault!(st, sv, :dispatch, fm, Msg("left to dispatch: ", atype))
     end
     # (a call at a function value of unknown type has no owner: left to dispatch, above)
-    if fm isa Module && !is_julias(fm) && !get(PASSED, Base.moduleroot(fm), false)
-        fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
+    if fm isa Module && !is_julias(fm) && !passed(fm)
+        # (a package whose check refused it: the obligation fails; a package never checked: not yet)
+        refused_pkg = get(PASSED, TW._package_root(fm), true) === false
+        refused_pkg ? fault!(st, sv, :obligation, fm, Msg("an obligation on another package's code whose check refused it: ", atype)) :
+                      fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
     end
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
@@ -781,57 +845,95 @@ end
 
 # ------------------------------------------------------------------------- transfer function 2: the table of builtins
 
-const FIELD_BUILTINS = Any[getfield, setfield!, isdefined, nfields, Core.sizeof, swapfield!, modifyfield!, replacefield!,
-                           Core.setfieldonce!, Core.fieldtype]
+# Default deny (the Fable review of the architecture, §5.3; the review of the new engine, A1). At a call whose argument
+# types hold a stand-in, a builtin or an intrinsic is typed by this table only, never by Julia's transfer function at the
+# stand-in's identity. Its rows:
+# - uniform at every type: Julia's answer at the stand-ins is the answer at every type under the bound, in the
+#   variables' terms: `tuple`, `typeof`, `svec`, `ifelse`, `throw`, `apply_type`; a field of a value of a known struct
+#   (a type that holds a stand-in as a parameter, not one itself), `fieldtype` at such a struct's type. Where Julia's
+#   answer at the stand-in is `Union{}` and the generalization's is not, the call raises at the stand-in and may return
+#   under the bound: a fault, typed at the generalization;
+# - a type test (`isa`, `===`, `<:`, `typeassert`): answered at the generalization (each stand-in a variable under its
+#   bound), never folded at the stand-in; `===` between values whose types hold a stand-in is `Bool`; `typeassert`
+#   narrows (`narrow_to!`); a test's branch narrows in `abstract_call_builtin` below;
+# - a test by methods: a fault;
+# - refused, everything else: a field, the layout or the size of a stand-in, `fieldtype` at it, reflection on a type
+#   object that holds a stand-in, an intrinsic, any builtin not in the table. A fault, typed at the generalization.
+# (A fault is noted in the module's own frames; a frame of the library's machinery read at a stand-in gets the
+# generalization's answer, which holds at every type under the bound.)
+
+const UNIFORM = Any[tuple, typeof, Core.svec, Core.ifelse, throw, Core.throw_methoderror, Core.donotdelete,
+                    Core.compilerbarrier, Core.apply_type]
+const STRUCT_FIELDS = Any[getfield, setfield!, isdefined, nfields, swapfield!, modifyfield!, replacefield!,
+                          Core.setfieldonce!]
 const BY_METHODS = Any[Core._hasmethod, applicable]
 
 function CC.builtin_tfunction(interp::BoundsInterp, @nospecialize(f), argtypes::Vector{Any}, sv::Union{AbsIntState,Nothing})
     st = interp.st
-    if sv !== nothing && any(a -> holds_standin_lat(st, a), argtypes)
-        r = builtin_table(interp, st, f, argtypes, sv)
-        r === nothing || return r
-    end
+    any(a -> holds_standin_lat(st, a), argtypes) && return builtin_table(interp, st, f, argtypes, sv)
     return @invoke CC.builtin_tfunction(interp::AbstractInterpreter, f, argtypes, sv)
 end
+
+# a lattice element with each stand-in a variable under its bound (the generalization)
+gen_lat(st::State, @nospecialize(a)) =
+    (a isa Core.TypeofVararg || !holds_standin_lat(st, a)) ? a : first(generalize(st, widenconst(a)))
+gen_of(st::State, @nospecialize(a)) = a isa Core.TypeofVararg ? nothing : widenconst(gen_lat(st, a))
+julias(interp, @nospecialize(f), argtypes::Vector{Any}, sv) =
+    try @invoke CC.builtin_tfunction(interp::AbstractInterpreter, f, argtypes, sv) catch; Any end
+at_generalization(interp, st::State, @nospecialize(f), argtypes::Vector{Any}, sv) =
+    julias(interp, f, Any[gen_lat(st, a) for a in argtypes], sv)
+
+# a value of a known struct: every member of its type a struct that holds a stand-in as a parameter, not one itself, and
+# no type object (reflection on a variable is not uniform: at a type under the bound it may be a `Union`)
+function known_struct(st::State, @nospecialize(a))
+    a isa Core.TypeofVararg && return false
+    t = widenconst(a)
+    for c in Base.uniontypes(t)
+        c = Base.unwrap_unionall(c)
+        (c isa DataType && !isstandin(st, c) && c.name !== Type.body.name && !(c <: Type)) || return false
+    end
+    return true
+end
+# the type object of a known struct (`fieldtype(W{S}, 1)`): its type is `Type{X}` with `X` a struct that holds a stand-in
+function known_type_object(st::State, @nospecialize(a))
+    X = a isa Const ? a.val : (t = widenconst(a); t isa DataType && t.name === Type.body.name ? t.parameters[1] : nothing)
+    return X isa DataType && !isstandin(st, X) && X.name !== Type.body.name && !(X <: Type) && isconcretetype(X)
+end
+
 function builtin_table(interp, st::State, @nospecialize(f), argtypes::Vector{Any}, sv)
-    if any(x -> x === f, FIELD_BUILTINS) && !isempty(argtypes)
-        obj = argtypes[1]
-        if standin_value(st, obj) !== nothing
-            fault!(st, sv, :builtin, Core, Msg(f, " at the stand-in ", widenconst(obj), ": its fields and layout are its own"))
-            return Any
-        elseif standin_typeobj(st, obj) !== nothing
-            # the stand-in's type object read: typed, never folded
-            wide = Any[a isa Core.TypeofVararg ? a : widenconst(a) for a in argtypes]
-            return @invoke CC.builtin_tfunction(interp::AbstractInterpreter, f, wide, sv)
-        end
-        return nothing
+    n = length(argtypes)
+    if f === isa && n == 2
+        return test_answer(st, argtypes[1], argtypes[2])
+    elseif f === (===) && n == 2
+        return Bool
+    elseif f === (<:) && n == 2
+        return subtype_answer(st, argtypes[1], argtypes[2])
+    elseif f === typeassert && n == 2
+        return assert_answer(st, sv, argtypes[1], argtypes[2])
     elseif any(x -> x === f, BY_METHODS)
         fault!(st, sv, :bymethods, Core, Msg("a test by methods, ", f, ", at an open value"))
         return Bool
-    elseif f === isa && length(argtypes) == 2
-        return test_answer(st, argtypes[1], argtypes[2])
-    elseif f === (===) && length(argtypes) == 2
-        a, b = argtypes
-        a isa Const && b isa Const && return nothing
-        ga = gen_of(st, a); gb = gen_of(st, b)
-        (ga !== nothing && gb !== nothing && typeintersect(ga, gb) === Union{}) && return Const(false)
-        return Bool
-    elseif f === (<:) && length(argtypes) == 2
-        return Bool
-    elseif f isa Core.IntrinsicFunction
-        any(a -> standin_value(st, a) !== nothing, argtypes) &&
-            fault!(st, sv, :builtin, Core, Msg(f, " at the stand-in"))
-        return nothing
+    elseif any(x -> x === f, UNIFORM) || (f === Core.fieldtype && n >= 2 && known_type_object(st, argtypes[1])) ||
+           (n >= 1 && any(x -> x === f, STRUCT_FIELDS) && known_struct(st, argtypes[1]))
+        r = julias(interp, f, argtypes, sv)
+        r === Union{} || return r
+        g = at_generalization(interp, st, f, argtypes, sv)
+        g === Union{} && return r
+        fault!(st, sv, :builtin, Core, Msg(f, " raises at the stand-in and may return under the bound: ",
+                                           Tuple{Any[widenconst(a) for a in argtypes if !(a isa Core.TypeofVararg)]...}))
+        return g
     end
-    return nothing
+    # refused (default deny)
+    obj = n >= 1 ? argtypes[1] : nothing
+    why = f isa Core.IntrinsicFunction ? "an intrinsic reads the layout of a value whose type holds a stand-in" :
+          (obj !== nothing && standin_value(st, obj) !== nothing) ? string("its fields, layout and size are the stand-in's own, not the same at every type under the bound") :
+          (obj !== nothing && standin_typeobj(st, obj) !== nothing) ? "reflection on a type object that holds a stand-in (under the bound it may be any type, a Union among them)" :
+          "a builtin outside the table of builtins at a stand-in (default deny)"
+    fault!(st, sv, :builtin, Core, Msg(f, " at ", Tuple{Any[widenconst(a) for a in argtypes if !(a isa Core.TypeofVararg)]...}, ": ", why))
+    return at_generalization(interp, st, f, argtypes, sv)
 end
-function gen_of(st::State, @nospecialize(a))
-    a isa Core.TypeofVararg && return nothing
-    a isa Const && return Core.Typeof(a.val)
-    t = widenconst(a)
-    holds_standin(st, t) || return t
-    return first(generalize(st, t))
-end
+
+# `isa(x, T)`: decided at the generalization only
 function test_answer(st::State, @nospecialize(x), @nospecialize(T))
     T isa Const || return Bool
     T = T.val
@@ -842,37 +944,154 @@ function test_answer(st::State, @nospecialize(x), @nospecialize(T))
     typeintersect(g, T) === Union{} && return Const(false)
     return Bool
 end
+# `A <: B`: true where every type under the bound is below `B` (the generalization a subtype, a `UnionAll` reading ∀);
+# else `Bool`
+function subtype_answer(st::State, @nospecialize(a), @nospecialize(b))
+    (a isa Const && b isa Const && a.val isa Type && b.val isa Type && !holds_standin(st, b.val)) || return Bool
+    first(generalize(st, a.val)) <: b.val && return Const(true)
+    return Bool
+end
+# `x::T`: the value narrowed to `T` at the generalization (a stand-in to a concrete type or a fresh stand-in under the
+# type its bound meets `T` at); `Union{}` only where it raises at every type under the bound
+function assert_answer(st::State, sv, @nospecialize(x), @nospecialize(Tl))
+    (Tl isa Const && Tl.val isa Type) || return Any
+    T = Tl.val
+    xt = widenconst(x)
+    if holds_standin(st, T)
+        xt === T && return x
+        fault!(st, sv, :notyet, Core, Msg("not yet: an assertion at a type that holds a stand-in, ", T))
+        return Any
+    end
+    if isstandin(st, xt)
+        B = st.bound[xt]
+        B <: T && return x
+        I = typeintersect(B, T)
+        v = narrow_to!(st, xt, I)
+        v === nothing || return v
+        fault!(st, sv, :notyet, Core, Msg("not yet: narrowing to ", I))
+        return T
+    end
+    g = first(generalize(st, xt))
+    g <: T && return x
+    I = typeintersect(g, T)
+    (I === Union{} || isconcretetype(I)) && return I
+    fault!(st, sv, :notyet, Core, Msg("not yet: an assertion of ", xt, " at ", T))
+    return T
+end
 
-# a test's branch at a stand-in: the type the bound meets the tested type at
+# the types of a lattice element hold a stand-in (a `Conditional`'s by its branches' types)
+lat_holds(st::State, @nospecialize(a)) = a isa CC.Conditional ?
+    (holds_standin_lat(st, a.thentype) || holds_standin_lat(st, a.elsetype)) : holds_standin_lat(st, a)
+
+# A test's branch at a value whose type holds a stand-in: the `Conditional` is formed here, by the generalization, or not
+# at all (Julia's `isa_condition` and `egal_condition` meet the stand-in's identity: `Union{}` at a type that holds it);
+# `ifelse` joins its two values without meeting them with a branch's type
 function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo::CC.ArgInfo, sv::AbsIntState)
     st = interp.st
     (; fargs, argtypes) = arginfo
-    if (f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any}
-        S = standin_value(st, argtypes[2])
-        if S !== nothing
-            slot = CC.ssa_def_slot(fargs[2], sv)
-            if slot isa Core.SlotNumber
-                c = argtypes[3]
-                T = f === isa ? (c isa Const ? c.val : nothing) :
-                    (c isa Const && Base.issingletontype(typeof(c.val)) ? typeof(c.val) : nothing)
-                if T isa Type && !holds_standin(st, T)
-                    rt = f === isa ? test_answer(st, argtypes[2], c) : Bool
-                    rt isa Const && return rt
-                    I = typeintersect(st.bound[S], T)
-                    I === Union{} && return Const(false)
-                    then = isconcretetype(I) ? I :
-                           (I isa DataType && isabstracttype(I) && !Base.has_free_typevars(I)) ? fresh_under!(st, I) : nothing
-                    if then === nothing
-                        fault!(st, sv, :notyet, Core, Msg("not yet: narrowing to ", I))
-                        return Bool
-                    end
-                    return CC.Conditional(slot, then, S)
-                end
-            end
-        end
+    any(a -> lat_holds(st, a), argtypes) || return @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
+    if f === Core.ifelse && length(argtypes) == 4
+        return CC.tmerge(CC.typeinf_lattice(interp), argtypes[3], argtypes[4])
     end
-    return @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
+    rt = CC.builtin_tfunction(interp, f, argtypes[2:end], sv)
+    ((f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any} && !(rt isa Const)) || return rt
+    c = f === isa ? isa_branch(st, sv, fargs[2], argtypes[2], argtypes[3]) :
+        something(egal_branch(st, sv, fargs[2], argtypes[2], argtypes[3]), egal_branch(st, sv, fargs[3], argtypes[3], argtypes[2]), Some(nothing))
+    return c === nothing ? rt : c
 end
+function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c))
+    slot = CC.ssa_def_slot(farg, sv)
+    slot isa Core.SlotNumber || return nothing
+    (c isa Const && c.val isa Type && !holds_standin(st, c.val)) || return nothing
+    T = c.val
+    xt = widenconst(x)
+    if isstandin(st, xt)
+        I = typeintersect(st.bound[xt], T)
+        then = narrow_to!(st, xt, I)
+        if then === nothing
+            fault!(st, sv, :notyet, Core, Msg("not yet: narrowing to ", I))
+            return nothing
+        end
+        then === Union{} && return nothing
+        return CC.Conditional(slot, then, xt)
+    elseif holds_standin(st, xt)
+        I = typeintersect(first(generalize(st, xt)), T)
+        (I !== Union{} && isconcretetype(I)) || return nothing
+        return CC.Conditional(slot, I, xt)
+    end
+    return nothing
+end
+function egal_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c))
+    slot = CC.ssa_def_slot(farg, sv)
+    slot isa Core.SlotNumber || return nothing
+    xt = widenconst(x)
+    (isstandin(st, xt) && c isa Const && Base.issingletontype(typeof(c.val)) && typeof(c.val) <: st.bound[xt]) || return nothing
+    return CC.Conditional(slot, typeof(c.val), xt)
+end
+
+# A callee's answer about its arguments (`InterConditional`) is not carried to a caller whose argument types hold a
+# stand-in: Julia meets it with the caller's type there, `Union{}` at a stand-in
+function CC.from_interprocedural!(interp::BoundsInterp, @nospecialize(rt), sv::AbsIntState, arginfo::CC.ArgInfo,
+                                  @nospecialize(maybecondinfo))
+    any(a -> lat_holds(interp.st, a), arginfo.argtypes) &&
+        return @invoke CC.from_interprocedural!(interp::AbstractInterpreter, rt, sv, arginfo, nothing)
+    return @invoke CC.from_interprocedural!(interp::AbstractInterpreter, rt, sv, arginfo, maybecondinfo)
+end
+
+# The special cases of a known call that read a type object's identity (`typename`), make a type from a variable
+# (`TypeVar`, `UnionAll`), or write a global or a field through an operation of its own (`setglobal!` and the like,
+# `modifyfield!`): refused at an argument that holds a stand-in (default deny). The others reach the table, the lookup or
+# a transfer function of the check (`_apply_iterate` iterates by the generic function's call; `invoke`, `applicable`).
+const DENY_KNOWN = Any[Core.typename, TypeVar, UnionAll, Core.setglobal!, Core.swapglobal!, Core.setglobalonce!,
+                       Core.replaceglobal!, Core.modifyglobal!, modifyfield!, Core.memoryrefmodify!,
+                       Core.Intrinsics.atomic_pointermodify]
+function CC.abstract_call_known_impl(interp::BoundsInterp, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                                     sv::AbsIntState, max_methods::Int)
+    st = interp.st
+    if any(x -> x === f, DENY_KNOWN) && any(a -> lat_holds(st, a), arginfo.argtypes)
+        fault!(st, sv, :builtin, Core, Msg(f, " at ", CC.argtypes_to_type(arginfo.argtypes), ": not the same at every type under the bound (default deny)"))
+        return done(Any)
+    end
+    return @invoke CC.abstract_call_known_impl(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+end
+# an assignment to a global of the module: Julia meets the value's type with the binding's (`Union{}` at a stand-in)
+function CC.global_assignment_rt_exct(interp::BoundsInterp, sv::AbsIntState, saw_latestworld::Bool, g::GlobalRef,
+                                      @nospecialize(newty))
+    st = interp.st
+    holds_standin_lat(st, newty) || return @invoke CC.global_assignment_rt_exct(interp::AbstractInterpreter, sv, saw_latestworld, g, newty)
+    r = @invoke CC.global_assignment_rt_exct(interp::AbstractInterpreter, sv, saw_latestworld, g, newty)
+    rg = @invoke CC.global_assignment_rt_exct(interp::AbstractInterpreter, sv, saw_latestworld, g, gen_lat(st, newty))
+    if r.first === Union{} && rg.first !== Union{}
+        fault!(st, sv, :builtin, Core, Msg("an assignment to ", g, " raises at the stand-in and may return under the bound: ", widenconst(newty)))
+        return rg
+    end
+    return r
+end
+# a foreign call or a C function whose declared types hold a stand-in: its layout (refused)
+function standin_in_declared(st::State, mi, ts, @nospecialize(rt), isret::Bool)
+    holds_standin(st, try CC.sp_type_rewrap(rt, mi, isret) catch; Any end) && return true
+    ts isa Core.SimpleVector || return false
+    return any(t -> holds_standin(st, try CC.sp_type_rewrap(t, mi, false) catch; Any end), ts)
+end
+function CC.abstract_eval_foreigncall(interp::BoundsInterp, e::Expr, sstate::CC.StatementState, sv::AbsIntState)
+    st = interp.st
+    if own_frame(st, sv) && length(e.args) >= 3 && standin_in_declared(st, CC.frame_instance(sv), e.args[3], e.args[2], true)
+        fault!(st, sv, :builtin, Core, Msg("a foreign call whose declared types hold a stand-in: its layout is the stand-in's own"))
+    end
+    return @invoke CC.abstract_eval_foreigncall(interp::AbstractInterpreter, e, sstate, sv)
+end
+function CC.abstract_eval_cfunction(interp::BoundsInterp, e::Expr, sstate::CC.StatementState, sv::AbsIntState)
+    st = interp.st
+    if own_frame(st, sv) && length(e.args) >= 4 && standin_in_declared(st, CC.frame_instance(sv), e.args[4], e.args[3], true)
+        fault!(st, sv, :builtin, Core, Msg("a C function whose declared types hold a stand-in: its layout is the stand-in's own"))
+    end
+    return @invoke CC.abstract_eval_cfunction(interp::AbstractInterpreter, e, sstate, sv)
+end
+# every arm of a split in the module's own code is read: Julia stops reading a call's methods once its result is `Any`
+CC.bail_out_call(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.InferenceState) =
+    own_frame(interp.st, sv) ? false : @invoke(CC.bail_out_call(interp::AbstractInterpreter, state, sv))
+CC.bail_out_apply(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.InferenceState) =
+    own_frame(interp.st, sv) ? false : @invoke(CC.bail_out_apply(interp::AbstractInterpreter, state, sv))
 
 # ------------------------------------------------------------------------- transfer function 3: no evaluation at a stand-in
 
@@ -889,8 +1108,10 @@ end
 # kept. (Julia's transfer function for the interpreter, `conditional_change(interp, 𝕃ᵢ, …)`: its default is the lattice's
 # rule, unchanged; this method adds the stand-in's case for the check's interpreter only.)
 function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
-    (oldtyp isa Type && newtyp isa Type && isstandin(st, oldtyp)) || return false
-    return newtyp <: st.bound[oldtyp]
+    (oldtyp isa Type && newtyp isa Type) || return false
+    isstandin(st, oldtyp) && return newtyp <: st.bound[oldtyp]
+    # a type that holds a stand-in, narrowed to a type within its generalization (`v isa Vector{Int}` at `Vector{S}`)
+    return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && newtyp <: first(generalize(st, oldtyp))
 end
 function CC.conditional_change(interp::BoundsInterp, 𝕃ᵢ::CC.AbstractLattice, currstate::CC.VarTable,
                                condt::CC.Conditional, then_or_else::Bool)
@@ -929,13 +1150,12 @@ end
 
 # The places of a check signature typed by a trait with an open parameter (`_open_places`, a function of the argument
 # types alone), kept per argument type: the seeds are made only where there is a place
-const PLACES = IdDict{Any,Bool}()
-function place_seeds(@nospecialize(sig))
+function place_seeds(tabs::WorldTables, @nospecialize(sig))
     ps = (sig::DataType).parameters
     for i in 2:length(ps)
         p = ps[i]
-        v = get(PLACES, p, nothing)
-        v === nothing && (v = PLACES[p] = !isempty(TW._open_places(Tuple{Nothing,p})))
+        v = get(tabs.places, p, nothing)
+        v === nothing && (v = tabs.places[p] = !isempty(TW._open_places(Tuple{Nothing,p})))
         v && return TW._place_seeds(sig, 2)
     end
     return Tuple{Any,Any}[], TW.StandInVar[]
@@ -977,45 +1197,25 @@ function reach_notes(st::State, mi, fr, owner)
     return out
 end
 
-# the frames an entry reaches through the module's own calls and barriers, and what they noted
-function collect_notes(st::State, roots::Vector{Any})
-    seen = IdSet{Any}(); out = FrameNotes()
-    work = copy(roots)
-    while !isempty(work)
-        k = pop!(work)
-        k in seen && continue
-        push!(seen, k)
-        k isa Tuple && (push!(out.callees, k[2]); continue)
-        n = get(st.notes, k, nothing)
-        n === nothing && continue
-        append!(out.faults, n.faults); append!(out.residuals, n.residuals)
-        append!(out.obligations, n.obligations); append!(out.record, n.record)
-        append!(work, n.callees)
-    end
-    return out
-end
-
 """
-    check_bounds(M::Module; world) -> BoundsReport
+    check_bounds(M::Module; ms, root) -> BoundsReport
 
-The bounds check of the module's entries (traits §14.3's entries, at their check signatures, traits §14.1), and of each of
-its methods a barrier reaches. A verdict per method: `:pass`, `:refused`, or `:notyet` (refused: only constructs the
-engine does not handle yet). Verdicts are kept per world.
+The bounds check of the module's entries (traits §14.3's entries, at their check signatures, traits §14.1). A verdict
+per entry: `:pass`, `:refused`, or `:notyet` (refused: only constructs the engine does not handle yet). A method behind
+a function barrier is read at the box in its caller's pass. Verdicts are kept per world.
 """
 function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), root::Module = TW._package_root(M))
     t0 = time()
     world = Base.get_world_counter()
     C = cache_of(world)
-    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, C.notes, Any[], nothing)
+    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, C.notes, C, nothing)
     base = TW._build_base()
     out = BoundsVerdict[]
-    queue = Any[m for m in ms]
     checked = IdSet{Method}()
     active = CC.CLOSED_ACTIVE[]
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     try
-        while !isempty(queue)
-            m = popfirst!(queue)::Method
+        for m in ms
             m in checked && continue
             push!(checked, m)
             cs = TW._served_check_signature(m, TW.check_signature(m))
@@ -1030,7 +1230,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             if hit !== nothing
                 push!(out, hit); continue
             end
-            seeds, pvars = place_seeds(sig)
+            seeds, pvars = place_seeds(C, sig)
             register!(st, cs.vars); register!(st, pvars); register_all!(st, sig)
             assumed = Any[Mx => X for (X, Mx) in seeds]
             cc = CC.ClosedCheck(base; package = true, hook = nothing, assumed, unopt = false, modular = true, root)
@@ -1050,7 +1250,6 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
-            nb = length(st.barrier)
             # (the entry's own frame: its notes start empty, as the frame is inferred again)
             haskey(st.notes, mi) && delete!(st.notes, mi)
             fr = nothing
@@ -1071,67 +1270,28 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             end
             v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt)
             C.verdicts[(m, sig)] = v
-            BARRIERS[v] = Method[x for x in n.callees]
             push!(out, v)
         end
     finally
         CC.CLOSED_ACTIVE[] = active
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
-    # a method reached through a barrier answers for the methods that reach it
-    byk = Dict{Method,BoundsVerdict}(v.method => v for v in out)
-    out2 = BoundsVerdict[]
-    for v in out
-        fs = copy(v.faults)
-        seen = IdSet{Method}(); work = copy(get(BARRIERS, v, Method[]))
-        while !isempty(work)
-            bm = pop!(work)
-            (bm in seen || bm === v.method) && continue
-            push!(seen, bm)
-            bv = get(byk, bm, nothing)
-            bv === nothing && continue
-            for f in bv.faults
-                push!(fs, BoundsFault(f.kind, Msg(f.what, " (in ", bm.name, ", reached through a barrier)"), f.owner, f.file, f.line))
-            end
-            append!(work, get(BARRIERS, bv, Method[]))
-        end
-        push!(out2, BoundsVerdict(v.method, v.sig, verdict_of(fs), fs, v.residuals, v.obligations, v.record, v.rt))
-    end
-    RESIDUALS[Base.moduleroot(M)] = sum(v -> length(v.residuals), out2; init = 0)
-    PASSED[Base.moduleroot(M)] = all(v -> v.verdict === :pass, out2)
-    return BoundsReport(M, out2, time() - t0)
+    return BoundsReport(M, out, time() - t0)
 end
-const BARRIERS = IdDict{BoundsVerdict,Vector{Method}}()
 const MTS = Dict{UInt,Any}()
-"The verdict cache emptied, and the check's code with it (a fresh owner)."
-reset!() = (empty!(CACHE); empty!(OWNER); empty!(BARRIERS); empty!(MTS); nothing)
+"The verdict cache emptied, and the world's tables and the check's code with it (a fresh owner)."
+reset!() = (empty!(CACHE); empty!(OWNER); empty!(MTS); nothing)
 # an entry that meets a construct the engine does not handle yet is not decided: its other faults may follow from it
 verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notyet : :refused
 
-# the module's own method instances under the check's owner reached from `mi`, through the code's edges
-function link_callees!(st::State, mi, owner)
-    seen = IdSet{Any}()
-    work = Any[mi]
-    while !isempty(work)
-        x = pop!(work)
-        x in seen && continue
-        push!(seen, x)
-        ci = isdefined(x, :cache) ? x.cache : nothing
-        while ci !== nothing
-            if ci.owner === owner
-                n = get!(FrameNotes, st.notes, x)
-                for e in ci.edges
-                    c = e isa Core.CodeInstance ? CC.get_ci_mi(e) : e
-                    c isa Core.MethodInstance || continue
-                    c.def isa Method && within(c.def.module, st.root) || continue
-                    any(y -> y === c, n.callees) || push!(n.callees, c)
-                    push!(work, c)
-                end
-            end
-            ci = isdefined(ci, :next) ? ci.next : nothing
-        end
-    end
-end
+# A package whose check passed, and its residuals' number, keyed by the package checked (its root module, as the check's
+# `root`; the review of the new engine, RO1): another package's function is looked up by its own root
+const RESIDUALS = IdDict{Module,Int}()
+const PASSED = IdDict{Module,Bool}()
+record_result!(root::Module, r::BoundsReport) =
+    (RESIDUALS[root] = sum(v -> length(v.residuals), r.verdicts; init = 0); PASSED[root] = passes(r); nothing)
+passed(m::Module) = get(PASSED, TW._package_root(m), false)
+residuals_of(m::Module) = get(RESIDUALS, TW._package_root(m), 0)
 
 # The switch at a module's end: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`
 const ENGINE = Ref(false)
@@ -1147,22 +1307,22 @@ end
 bounds_engine!(on::Bool) = (ENGINE[] = on; nothing)
 use_bounds() = ENGINE[] || get(ENV, "JULIA_TW_ENGINE", "") == "bounds"
 
-struct BoundsCheckError <: Exception
-    report::BoundsReport
-end
-function Base.showerror(io::IO, e::BoundsCheckError)
-    r = e.report
+const BoundsCheckError = TW.BoundsCheckError
+function show_bounds_error(io::IO, r::BoundsReport)
     print(io, "BoundsCheckError: the bounds check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
           " of ", length(r.verdicts), " methods")
     for v in r.verdicts, f in v.faults
         print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
     end
 end
-# The check leaves nothing in the world (traits §14.1), as the present check does (`_outside_the_image`,
-# `_drop_standin_code!`): while a package's image is written, the check's code is not recorded for the image, and at the
-# check's end every code instance under the check's owners is ended and taken out of its instance's cache, with any code
-# at a stand-in a reading left (one walk over the methods for both). The verdict cache reads its frames from those code
-# instances, so it goes with them.
+Base.showerror(io::IO, e::BoundsCheckError) = e.report isa BoundsReport ? show_bounds_error(io, e.report) : print(io, "BoundsCheckError")
+
+# At a module's end and while an image is written, the check's code is not recorded for the image, and at the check's end
+# every code instance under the check's owners is ended and taken out of its instance's cache, with any code at a
+# stand-in a reading left (one walk over the methods for both). The verdict cache reads its frames from those code
+# instances, so it goes with them. What stays: the method instances at stand-ins the check made (no code), as the present
+# check's trace (traits T-194): `ODECore` 223 of 968 (E-655's `left-odecore`). In a session the check's code stays, for
+# the verdict cache (traits §14.1's invariant holds for the image).
 function drop_code!()
     owners = IdSet{Any}(values(OWNER))
     world = Base.get_world_counter()
@@ -1191,6 +1351,31 @@ function drop_code!()
     return n
 end
 
+# The reach of a module's check (as the present check's, `_record_entry_reach!`): each function the entries' own code
+# calls, by the key a later method is looked up by (`_edit_keys`), with the entries that call it. A method defined after
+# the module's end is checked again where its key is reached (traits §14.3).
+function record_reach!(M::Module, r::BoundsReport)
+    R = IdDict{Any,Vector{Method}}()
+    for v in r.verdicts, row in v.record
+        u = Base.unwrap_unionall(row.sig)
+        (u isa DataType && !isempty(u.parameters)) || continue
+        F = u.parameters[1]
+        keys_ = Any[]
+        k = TW._reach_lookup_key(F)
+        k === nothing || push!(keys_, k)
+        if F === typeof(Core.kwcall) && length(u.parameters) >= 3
+            k = TW._reach_lookup_key(u.parameters[3]); k === nothing || push!(keys_, k)
+        end
+        k = TW._property_key(row.sig, TW._package_root(M)); k === nothing || push!(keys_, k)
+        for key in keys_
+            es = get!(() -> Method[], R, key)
+            any(x -> x === v.method, es) || push!(es, v.method)
+        end
+    end
+    TW._record_entry_reach!(M, R)
+    return nothing
+end
+
 # (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
 # in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
@@ -1207,6 +1392,10 @@ function check_at_end(M::Module, mode::Int)
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
     t1 = time()
+    record_result!(TW._package_root(M), r)
+    # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)
+    TW._outside_the_image(() -> record_reach!(M, r))
+    lock(TW._RULE10_LOCK); try TW._PACKAGE_CHECKED[M] = true finally unlock(TW._RULE10_LOCK) end
     ccall(:jl_generating_output, Cint, ()) == 0 || drop_code!()
     if knob
         c1 = Base.cumulative_compile_time_ns()
@@ -1221,7 +1410,32 @@ function check_at_end(M::Module, mode::Int)
     return nothing
 end
 
+# A method `m` defined after the end of the checked module `M`, which changes the entries `again` (`_package_check_edit`):
+# they are checked again in the new world. The owner's own edit is refused in enforce mode (the method goes, as the
+# present check's); another module's method (a pirate, traits §12.2) is refused where its module is in
+# `@enforce_fully_typed`, else reported to it.
+function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
+    r = TW._outside_the_image(() -> check_bounds(M; ms = again, root = TW._package_root(M)))
+    passes(r) && return nothing
+    PASSED[TW._package_root(M)] = false
+    (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || TW._mark_check!(M, false)
+    if m.module !== M
+        msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
+                     ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,
+                     ":\n", sprint(showerror, BoundsCheckError(r)))
+        TW._method_mode(m) == 2 && throw(TW.DeclarationError(msg))
+        TW._runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
+        return nothing
+    end
+    if mode == 2
+        ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
+        throw(BoundsCheckError(r))
+    end
+    TW._runtime_site(() -> @warn sprint(showerror, BoundsCheckError(r)))
+    return nothing
+end
+
 end # module Bounds
 
-using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict, BoundsCheckError
-export check_bounds, bounds_engine!, BoundsReport, BoundsCheckError
+using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict
+export check_bounds, bounds_engine!, BoundsReport

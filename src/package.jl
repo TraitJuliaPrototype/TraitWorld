@@ -982,6 +982,17 @@ end
 # the modules whose package check ran at their end in this session: a method defined later is checked alone
 const _PACKAGE_CHECKED = IdDict{Module,Bool}()
 
+"""
+    BoundsCheckError
+
+The bounds check's refusal (move 2, behind its switch): of a module at its end in `@enforce_fully_typed`, or of a
+method defined after a checked module's end. Its report is a `Bounds.BoundsReport`.
+"""
+struct BoundsCheckError <: Exception
+    report::Any
+end
+const _BOUNDS_NOT_COMPILED = "JULIA_TW_ENGINE=bounds: the bounds engine is not compiled into this TraitWorld; set its preference `bounds_engine = true` (LocalPreferences.toml, or `[preferences.TraitWorld]` in an environment of the load path)"
+
 # At a module's end (the module-end hook, compiler §10.1; it runs while a package's image is written): a module in a
 # fully typed mode is checked, its surface and all its entries in one closed check of a package
 function _package_check_at_end(M::Module)
@@ -989,8 +1000,13 @@ function _package_check_at_end(M::Module)
     # (a measurement's knob, X-5: `JULIA_TW_PACKAGE_CHECK=<module names>` checks those modules as in warn mode)
     mode == 0 && string(nameof(M)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',') && (mode = 1)
     mode == 0 && return nothing
-    # the bounds check (move 2), behind its switch: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`
-    Bounds.use_bounds() && return Bounds.check_at_end(M, mode)
+    # the bounds check (move 2), behind its switch: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`, where the
+    # preference compiles it in
+    @static if _BOUNDS_COMPILED
+        Bounds.use_bounds() && return Bounds.check_at_end(M, mode)
+    else
+        get(ENV, "JULIA_TW_ENGINE", "") == "bounds" && throw(ArgumentError(_BOUNDS_NOT_COMPILED))
+    end
     err = _outside_the_image() do
         t = time()
         res = Any[]
@@ -1204,6 +1220,13 @@ function _package_check_edit(m::Method)
             end
         end
         isempty(again) && continue
+        # the bounds check (move 2) checks the edit where it checked the module's end
+        @static if _BOUNDS_COMPILED
+            if Bounds.use_bounds()
+                Bounds.check_edit(M, m, again, mode)
+                continue
+            end
+        end
         R2 = IdDict{Any,Vector{Method}}()
         cs = _check_methods(again; root = _package_root(M), reach = R2)
         R === nothing || _merge_reach!(R, R2)

@@ -494,7 +494,7 @@ function _definition_hook(m::Method, after::Bool)
         _definition_checks(m, after)
         return nothing
     catch e
-        (e isa _CheckError || e isa PirateError || e isa PackageCheckError) || rethrow()
+        (e isa _CheckError || e isa PirateError || e isa PackageCheckError || e isa BoundsCheckError) || rethrow()
         return e
     end
 end
