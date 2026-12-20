@@ -340,17 +340,31 @@ matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
 # itself where concrete; a fresh stand-in under `I` where `I` is an abstract type, one per variable and type (one per
 # narrowing would make the pass at a recursive call never end; one per type alone would make two variables one); else
 # nothing (not yet). The fresh stand-in's bound is `I`, registered in the world's tables.
+# An abstract type with variables (`AbstractVector`, `AbstractArray{T,1} where T`) is first made a type without them,
+# each variable a fresh stand-in under its bound, kept with the narrowing.
 function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
     I === Union{} && return Union{}
     isconcretetype(I) && return I
-    (I isa DataType && isabstracttype(I) && !Base.has_free_typevars(I)) || return nothing
     haskey(st.bound, S) && st.bound[S] === I && return S
     return get!(st.tabs.fresh, (S, I)) do
-        T = TW.opaque_under(I, TW._fresh_number())
+        J = I
+        while J isa UnionAll
+            v = J.var
+            (v.lb === Union{} && !Base.has_free_typevars(v.ub)) || return nothing
+            X = v.ub === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, v), v.ub)
+            X === nothing && return nothing
+            X isa DataType && TW.is_standin(X) && !haskey(st.bound, X) && (st.bound[X] = v.ub)
+            J = try J{X} catch; return nothing end
+        end
+        (J isa DataType && isabstracttype(J) && !Base.has_free_typevars(J)) || return nothing
+        T = TW.opaque_under(J, TW._fresh_number())
         T === nothing || (st.bound[T] = I)
         T
     end
 end
+# a type a fresh subtype can be made under: an abstract type, possibly with variables (else a tuple type, a union, a
+# type of types: no stand-in stands under it)
+representable(@nospecialize(I)) = (J = Base.unwrap_unionall(I); J isa DataType && isabstracttype(J))
 
 # The type of a method at one place of its signature, its variables at their bounds (a place's own type, read alone)
 function place_type(m::Method, i::Int)
@@ -387,6 +401,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     u isa DataType || return nothing, "a call's type that is no tuple"
     ps = u.parameters
     meet = IdDict{Any,Any}()            # stand-in => its bound met with every place's type
+    exact = IdDict{Any,Any}()           # stand-in => the one type a place binds it to (an invariant place)
     for i in 2:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
@@ -394,17 +409,43 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             I = typeintersect(get(meet, p, st.bound[p]), place_type(m, i))
             meet[p] = I
         elseif holds_standin(st, p)
-            # a stand-in at a nested place: the method takes every type under its bound there, or not yet
-            g = first(generalize(st, p))
-            g <: place_type(m, i) || return nothing, string("narrowing at a nested place, ", p, " to ", place_type(m, i))
+            # a stand-in at a nested place: the method's type at the place met with the place's generalization; each
+            # variable's value read from the intersection's environment (Julia's own binding of the variable, never
+            # the intersection's shape): a type binds the variable to it, a variable narrows its bound
+            g, vars = generalize(st, p)
+            g <: place_type(m, i) && continue
+            env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), place_type(m, i), g)::Core.SimpleVector
+            env[1] === Union{} && return nothing, ""
+            vs = TypeVar[]; t = g
+            while t isa UnionAll; push!(vs, t.var); t = t.body; end
+            back = IdDict{Any,Any}(v => S for (S, v) in vars)
+            for (k, v) in enumerate(vs)
+                S = back[v]
+                val = k <= length(env[2]) ? env[2][k] : v
+                if val isa TypeVar
+                    meet[S] = typeintersect(get(meet, S, st.bound[S]), val.ub)
+                elseif val isa Type && !Base.has_free_typevars(val) && val <: st.bound[S]
+                    haskey(exact, S) && exact[S] !== val && return nothing, ""
+                    exact[S] = val
+                else
+                    return nothing, string("narrowing at a nested place, ", p, " to ", place_type(m, i))
+                end
+            end
         end
     end
     sub = IdDict{Any,Any}()
+    for (S, X) in exact
+        haskey(meet, S) && !(X <: meet[S]) && return nothing, ""
+        sub[S] = X
+    end
     for (S, I) in meet
+        haskey(exact, S) && continue
         I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
         st.bound[S] <: I && continue                # the method takes every type under the bound: the stand-in itself
         v = narrow_to!(st, S, I)
-        v === nothing && return nothing, string("narrowing to ", I)
+        # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
+        v === nothing && return nothing, representable(I) || I isa Union ? string("not yet: narrowing to ", I) :
+                                         string("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
         sub[S] = v
     end
     isempty(sub) && return sig, ""
@@ -461,10 +502,11 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
     for mm in matches(G)
         mm = mm::Core.MethodMatch
         m = mm.method
-        isdefined(m, :generator) && fault!(st, sv, :notyet, m.module, Msg("not yet: a generated function at an open value, ", m.name))
+        isdefined(m, :generator) && fault!(st, sv, :generated, m.module, Msg("a generated function at an open value: its generator reads the type, ", m.name))
         spec, why = gen <: m.sig ? (sig, "") : get!(() -> narrowed_spec(st, sig, m), st.tabs.narrowed, (sig, m))
         if spec === nothing
-            isempty(why) || fault!(st, sv, :notyet, fm, Msg("not yet: ", why, " (", m.name, ")"))
+            isempty(why) || (startswith(why, "a method takes") ? fault!(st, sv, :narrow, fm, Msg(why, " (", m.name, ")")) :
+                             fault!(st, sv, :notyet, fm, Msg(startswith(why, "not yet") ? why : string("not yet: ", why), " (", m.name, ")")))
             continue
         end
         # dispatch at the arm's types must choose this method: an ambiguity, or another method, is a fault
@@ -727,7 +769,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         if G isa Vector
             for mm in matches(G)
                 isdefined((mm::Core.MethodMatch).method, :generator) &&
-                    fault!(st, sv, :notyet, fm, Msg("not yet: a generated function at an open value, ", mm.method.name))
+                    fault!(st, sv, :generated, fm, Msg("a generated function at an open value: its generator reads the type, ", mm.method.name))
             end
         end
         if !is_julias(fm)
@@ -1008,11 +1050,8 @@ function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     if isstandin(st, xt)
         I = typeintersect(st.bound[xt], T)
         then = narrow_to!(st, xt, I)
-        if then === nothing
-            fault!(st, sv, :notyet, Core, Msg("not yet: narrowing to ", I))
-            return nothing
-        end
-        then === Union{} && return nothing
+        # (a type no stand-in stands under: no refinement, the branch is read at the stand-in)
+        (then === nothing || then === Union{}) && return nothing
         return CC.Conditional(slot, then, xt)
     elseif holds_standin(st, xt)
         I = typeintersect(first(generalize(st, xt)), T)
