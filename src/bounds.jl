@@ -91,7 +91,6 @@ FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[])
 # The tables of one world (the review of the new engine, B): every table that holds a stand-in or reads one is kept per
 # world, with the verdicts, so that nothing a check in one world made is read in another
 struct WorldTables
-    notes::IdDict{Any,FrameNotes}                       # a method instance => what its frame noted
     verdicts::Dict{Tuple{Method,Any},BoundsVerdict}     # (method, signature) => its verdict
     bound::IdDict{Any,Any}                              # stand-in => its bound
     gmemo::IdDict{Any,Any}
@@ -102,7 +101,7 @@ struct WorldTables
     reads::IdDict{Any,Vector{Any}}                      # a frame => what its calls' information names past Julia's edges
     placed::IdSet{Any}                                  # the fresh stand-ins a settled own call read its abstract places at
 end
-WorldTables() = WorldTables(IdDict{Any,FrameNotes}(), Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
+WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
                             IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}())
 
@@ -130,10 +129,16 @@ State(root, world, bound, memo, gmemo, notes, tabs, sv) =
     State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0,
           IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[])
 
-# The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in
+# The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in.
+# The check's code (its cache owner) and its frames' notes are kept per world and per package checked (finding 345's
+# reading): a frame's faults are noted where it is the checked package's own code (`own_frame`, by the root), so a frame
+# another package's check inferred in the same world (several packages' edits checked at one method's definition,
+# `check_edit`) holds no notes of this package's, and is inferred again under this package's owner.
 const CACHE = Dict{UInt,WorldTables}()
-const OWNER = Dict{UInt,Any}()
+const OWNER = Dict{Tuple{UInt,Module},Any}()
+const NOTES = Dict{Tuple{UInt,Module},IdDict{Any,FrameNotes}}()
 cache_of(world::UInt) = get!(WorldTables, CACHE, world)
+notes_of(world::UInt, root::Module) = get!(IdDict{Any,FrameNotes}, NOTES, (world, root))
 
 # a stand-in of the library's the world's tables do not hold yet (made by another check, or another world's): registered
 # with its bound, so that no stand-in is ever read as a type of its own
@@ -2247,7 +2252,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
     base = TW._build_base()
     world = Base.get_world_counter()
     C = cache_of(world)
-    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, C.notes, C, nothing)
+    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root), C, nothing)
     out = BoundsVerdict[]
     checked = IdSet{Method}()
     active = CC.CLOSED_ACTIVE[]
@@ -2278,8 +2283,8 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             end
             # one owner per world: the module's own frames are kept across entries, as Julia keeps its code; what each
             # frame noted is kept with it (the world's notes), and an entry's verdict is read from the frames it reaches
-            st.notes = C.notes
-            owner = get!(() -> Ref(world), OWNER, world)
+            st.notes = notes_of(world, root)
+            owner = get!(() -> Ref(world), OWNER, (world, root))
             native = NativeInterpreter(world; inf_params = CC.InferenceParams(; force_enable_inference = true), closed = cc)
             # (Julia's lookups, kept per world as an inference session keeps them: one cached method table for every
             # entry of the world, whose mode, the package check's with the build's replacements of Base, is the same)
@@ -2322,7 +2327,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
 end
 const MTS = Dict{UInt,Any}()
 "The verdict cache emptied, and the world's tables and the check's code with it (a fresh owner)."
-reset!() = (empty!(CACHE); empty!(OWNER); empty!(MTS); nothing)
+reset!() = (empty!(CACHE); empty!(OWNER); empty!(NOTES); empty!(MTS); nothing)
 # an entry that meets a construct the engine does not handle yet is not decided: its other faults may follow from it
 verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notyet : :refused
 
