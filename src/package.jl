@@ -1000,8 +1000,8 @@ function _package_check_at_end(M::Module)
     # (a measurement's knob, X-5: `JULIA_TW_PACKAGE_CHECK=<module names>` checks those modules as in warn mode)
     mode == 0 && string(nameof(M)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',') && (mode = 1)
     mode == 0 && return nothing
-    # the bounds check (move 2), behind its switch: `bounds_engine!(true)` or `JULIA_TW_ENGINE=bounds`, where the
-    # preference compiles it in
+    # the bounds check (move 2): the engine of every module's end where the library's preference `bounds_engine`
+    # compiles it in (the preference keys the library's image, and so every checked package's image)
     @static if _BOUNDS_COMPILED
         Bounds.use_bounds() && return Bounds.check_at_end(M, mode)
     else
