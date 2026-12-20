@@ -791,12 +791,6 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             fault!(st, sv, :notyet, fm, Msg("not yet: Julia's undeclared ", kft, " at an open value, its result at the bound ", rt, " (no declaration states it in the variable's terms)"))
         return done(rt)
     end
-    # concrete types and every argument a constant (a module's global read as `M.x`, a constant call): Julia's own
-    # inference of the call, its constant result where Julia folds it (no stand-in is in reach)
-    if length(argtypes) >= 2 && all(a -> a isa Const, argtypes)
-        row!(st, sv, :obligation, atype)
-        return dflt()
-    end
     # concrete types: an obligation on the owner's code; a function of the module passed to it is not yet followed
     if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
         fault!(st, sv, :notyet, fm, Msg("not yet: another owner's undeclared function given the module's code: ", atype))
@@ -820,6 +814,9 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     end
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
+    # (every argument a constant, as a module's global read as `M.x`: the result is Julia's own inference of the call,
+    # its constant where Julia folds it; the obligation's rules above hold as at any concrete call)
+    all(a -> a isa Const, argtypes) && return dflt()
     return done(julia_rt(st, atype, max_methods))
 end
 
