@@ -66,6 +66,7 @@ struct BoundsVerdict
     obligations::Vector{Obligation}
     record::Vector{CallRow}
     rt::Any
+    read::Vector{Method}      # the module's own methods whose frames the entry's pass read (an obligation's discharge)
 end
 "`check_bounds(M)`: the verdict of each entry (a method behind a function barrier is read at the box in its caller's pass)."
 struct BoundsReport
@@ -811,6 +812,10 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         refused_pkg = get(PASSED, TW._package_root(fm), true) === false
         refused_pkg ? fault!(st, sv, :obligation, fm, Msg("an obligation on another package's code whose check refused it: ", atype)) :
                       fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
+    elseif fm isa Module && !is_julias(fm) && ms isa Vector && !all(mm -> read_by_check((mm::Core.MethodMatch).method), ms)
+        # a package whose check passed discharges an obligation on the methods its check read (its entries and what they
+        # reach), not on a method no entry reaches (the review of FT-S3, V3)
+        fault!(st, sv, :obligation, fm, Msg("an obligation on another package's method that its check did not read (no entry reaches it): ", atype))
     end
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
@@ -1218,7 +1223,7 @@ function owned_ci(mi::Core.MethodInstance, owner)
     end
     return nothing
 end
-function reach_notes(st::State, mi, fr, owner)
+function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[])
     out = FrameNotes()
     seen = IdSet{Any}()
     work = Any[mi]
@@ -1232,8 +1237,10 @@ function reach_notes(st::State, mi, fr, owner)
             append!(out.faults, nt.faults); append!(out.residuals, nt.residuals)
             append!(out.obligations, nt.obligations); append!(out.record, nt.record)
         end
-        x === mi && continue
-        ci = x isa Core.MethodInstance ? owned_ci(x, owner) : nothing
+        ci = x === mi ? nothing : x isa Core.MethodInstance ? owned_ci(x, owner) : nothing
+        if (x === mi || ci !== nothing) && x isa Core.MethodInstance && x.def isa Method && within(x.def.module, st.root)
+            any(y -> y === x.def, read) || push!(read, x.def)
+        end
         ci === nothing || push_edges!(work, ci.edges)
     end
     return out
@@ -1265,7 +1272,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             if sig === nothing
                 push!(out, BoundsVerdict(m, nothing, :notyet,
                     [BoundsFault(:notyet, Msg("not yet: a check signature (", join(cs.unhandled, "; "), ")"), m.module, m.file, Int(m.line))],
-                    BoundsFault[], Obligation[], CallRow[], nothing))
+                    BoundsFault[], Obligation[], CallRow[], nothing, Method[]))
                 continue
             end
             hit = get(C.verdicts, (m, sig), nothing)
@@ -1304,13 +1311,14 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
                 Any
             end
             # what the frames the entry reaches noted, through the code's edges
-            n = reach_notes(st, mi, fr, owner)
+            read = Method[]
+            n = reach_notes(st, mi, fr, owner, read)
             # rule 10: the result within the declaration
             drt = try CC.declared_function_result(Base.unwrap_unionall(sig).parameters[1], sig) catch; nothing end
             if drt !== nothing && rt !== Union{} && !(rt <: drt)
                 push!(n.faults, BoundsFault(:result, Msg("returns ", rt, ", outside the declared ", drt), m.module, m.file, Int(m.line)))
             end
-            v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt)
+            v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read)
             C.verdicts[(m, sig)] = v
             push!(out, v)
         end
@@ -1330,8 +1338,14 @@ verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notye
 # `root`; the review of the new engine, RO1): another package's function is looked up by its own root
 const RESIDUALS = IdDict{Module,Int}()
 const PASSED = IdDict{Module,Bool}()
-record_result!(root::Module, r::BoundsReport) =
-    (RESIDUALS[root] = sum(v -> length(v.residuals), r.verdicts; init = 0); PASSED[root] = passes(r); nothing)
+const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
+function record_result!(root::Module, r::BoundsReport)
+    RESIDUALS[root] = sum(v -> length(v.residuals), r.verdicts; init = 0)
+    PASSED[root] = passes(r)
+    READ[root] = IdSet{Method}(m for v in r.verdicts for m in v.read)
+    return nothing
+end
+read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
 passed(m::Module) = get(PASSED, TW._package_root(m), false)
 residuals_of(m::Module) = get(RESIDUALS, TW._package_root(m), 0)
 
