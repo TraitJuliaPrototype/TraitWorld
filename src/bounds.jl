@@ -2136,6 +2136,7 @@ a function barrier is read at the box in its caller's pass. Verdicts are kept pe
 """
 function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), root::Module = TW._package_root(M))
     t0 = time()
+    PROGRESS[] = get(ENV, "FTA2_PROGRESS", "") == "1"; TRACE[] = get(ENV, "FTA2_TRACE", "") == "1"
     # (the build's replacements of Base defined before the world is taken, as the present check reads them: the review
     # of ne4, D2)
     base = TW._build_base()
@@ -2241,9 +2242,11 @@ residuals_of(m::Module) = get(RESIDUALS, TW._package_root(m), 0)
 # loaded by a process with the engine, nor the reverse. `bounds_engine!(false)` switches it off for a session's own
 # modules only; a process that writes an image always checks with the engine its library was compiled with.
 const ENGINE = Ref(true)
-const PROGRESS = Ref(get(ENV, "FTA2_PROGRESS", "") == "1")
+# (the knobs are read from the process's environment at each check, `check_bounds`, not from the image: a value read
+# while the library's image was written would stay in it)
+const PROGRESS = Ref(false)
 # a line per frame and per lookup under the bound (the first 400 of each, then every 1000th): where a pass does not end
-const TRACE = Ref(get(ENV, "FTA2_TRACE", "") == "1")
+const TRACE = Ref(false)
 const TRACE_N = Dict{Symbol,Int}()
 function trace(kind::Symbol, @nospecialize(x))
     n = TRACE_N[kind] = get(TRACE_N, kind, 0) + 1
