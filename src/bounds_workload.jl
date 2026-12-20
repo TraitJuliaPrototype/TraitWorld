@@ -120,6 +120,8 @@ end
 # the module's end: the check at a package's end, and its report in warn mode, compiled without running
 precompile(Bounds.check_at_end, (Module, Int))
 precompile(_package_check_at_end, (Module,))
-# (only where the library's own image is written: not in a build's process, which writes an output that is not incremental)
+# (only where the library's own image is written: not in a build's process, which writes an output that is not incremental;
+# through a run-time site, as the module-end hook reaches the check: code that handles values of any type by its purpose,
+# compiler §3.2, gate n36)
 ccall(:jl_generating_output, Cint, ()) == 1 && Base.JLOptions().incremental == 1 && get(ENV, "JULIA_TW_NO_WORKLOAD", "") != "1" &&
-    _bounds_workload()
+    _runtime_site(_bounds_workload)
