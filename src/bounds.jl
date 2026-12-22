@@ -881,6 +881,7 @@ end
 # call whose every run raises. The same at concrete types, at the library's function and at an open value (`sig`: the
 # generalization). Past `SPLIT_MAX` splits: not yet. (The call's own result stays Julia's over the union.)
 function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int, argtypes::Vector{Any} = NOARGS)
+    trial(:nosplit) && return nothing          # (the rule of ne7 off: what it costs)
     ss = splits_of(sig)
     ss === nothing && return nothing
     if ss === :many
