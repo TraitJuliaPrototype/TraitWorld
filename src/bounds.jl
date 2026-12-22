@@ -10,7 +10,8 @@
 #   bound, each arm at the stand-ins substituted by what its signature asks (a concrete type, or a fresh stand-in per
 #   variable under an abstract type); at an argument neither open nor concrete, settled (one covering method per split);
 # - another owner's undeclared function at concrete types: an obligation on that owner's code (signature and caller),
-#   typed by Julia's own inference of the call, never read by the check; where Julia types it `Union{}`, the raise rule
+#   typed by Julia's own inference of the call at what the caller knows, its types and its constants (`julia_known`),
+#   never read by the check; where Julia types it `Union{}`, the raise rule
 #   (a `MethodError` a fault, a raise on purpose none);
 # - another owner's undeclared function at an open value: rule 14's residual where it is Julia's or the library's (typed
 #   at the bound by Julia's own inference: nothing is inferred at a stand-in), a fault where it is another package's;
@@ -92,7 +93,7 @@ mutable struct FrameNotes
 end
 FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[])
 # A question whose answer a verdict rests on, and which Julia's edges do not hold: the engine's own lookups (`:lookup`: the
-# signature, the mode), results of Julia's it asked for (`:julia`: the call), tests of types that name an open set
+# signature, the mode), results of Julia's it asked for (`:julia`: the call; `:known`: at its constants), tests of types that name an open set
 # (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:discharged`, `:residuals`,
 # `:trusted`), and the types an operation's method is read at (`:signature`); in a kept verdict also Julia's code (`:code`),
 # a global (`:global`) and the method an `invoke` runs (`:invoke`). `answer_of` answers each.
@@ -115,10 +116,11 @@ struct WorldTables
     places::IdDict{Any,Bool}                            # an argument type => whether it has a place of an open parameter
     reads::IdDict{Any,Vector{Any}}                      # a frame => what its calls' information names past Julia's edges
     placed::IdSet{Any}                                  # the fresh stand-ins a settled own call read its abstract places at
+    known::IdDict{Any,Vector{Any}}                      # another owner's call => its results at what a caller knows (`KnownRow`)
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
                             IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String,Vector{Any}}}(),
-                            Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}())
+                            Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}())
 
 mutable struct State
     root::Module
@@ -141,13 +143,14 @@ mutable struct State
     cands::Vector{Any}              # the frames an operation's split in the pass names (its candidates' edges)
     sink::Union{Nothing,Vector{Any}}  # where the reads go: a memo's own list while it is made; else the frame's (`st.sv`)
     loose::Vector{Any}              # the reads of the entry made for no frame
+    sampled::Bool                   # the entry is read at a sampled count (`sampled_count`)
 end
 State(root, world, bound, memo, gmemo, notes, tabs, sv) =
     State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0,
-          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[])
+          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[], false)
 
 # What a verdict rests on is noted where it is asked, never read off the kinds of calls: each of the engine's own
-# questions goes through one of these (`ask_lookup`, `ask_below`, `ask_meet`, `julia_rtx`, `raise_kind`, `asked!`), and each frame it
+# questions goes through one of these (`ask_lookup`, `ask_below`, `ask_meet`, `julia_rtx`, `julia_known`, `raise_kind`, `asked!`), and each frame it
 # infers leaves Julia's edges (`note_edges!`). (`st.sv`: the frame a question is asked for.)
 reads_of(st::State) = st.sink !== nothing ? st.sink::Vector{Any} : st.sv === nothing ? st.loose : frame_notes(st, st.sv).reads
 asked!(st::State, kind::Symbol, @nospecialize(a), @nospecialize(b) = nothing) = (push!(reads_of(st), Ask(kind, a, b)); nothing)
@@ -198,12 +201,14 @@ end
 # The check's code (its cache owner) and its frames' notes are kept per world and per package checked (finding 345's
 # reading): a frame's faults are noted where it is the checked package's own code (`own_frame`, by the root), so a frame
 # another package's check inferred in the same world (several packages' edits checked at one method's definition,
-# `check_edit`) holds no notes of this package's, and is inferred again under this package's owner.
+# `check_edit`) holds no notes of this package's, and is inferred again under this package's owner. The entries read at a
+# sampled count (`sampled_count`) have an owner and notes of their own: their frames know no constants.
 const CACHE = Dict{UInt,WorldTables}()
-const OWNER = Dict{Tuple{UInt,Module},Any}()
-const NOTES = Dict{Tuple{UInt,Module},IdDict{Any,FrameNotes}}()
+const OWNER = Dict{Tuple{UInt,Module,Bool},Any}()
+const NOTES = Dict{Tuple{UInt,Module,Bool},IdDict{Any,FrameNotes}}()
 cache_of(world::UInt) = get!(WorldTables, CACHE, world)
-notes_of(world::UInt, root::Module) = get!(IdDict{Any,FrameNotes}, NOTES, (world, root))
+notes_of(world::UInt, root::Module, sampled::Bool) = get!(IdDict{Any,FrameNotes}, NOTES, (world, root, sampled))
+owner_of(world::UInt, root::Module, sampled::Bool) = get!(() -> Ref(world), OWNER, (world, root, sampled))
 
 # a stand-in of the library's the world's tables do not hold yet (made by another check, or another world's): registered
 # with its bound, so that no stand-in is ever read as a type of its own
@@ -926,6 +931,156 @@ function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance}
     end
     return rt, exct, cached
 end
+# What the caller knows of a call's arguments past their types: a constant (a field's name, an index), a tuple or a struct
+# some of whose fields are known (`PartialStruct`: a keyword call's keywords). Another owner's call is typed at it, as Julia
+# types the call: at the types alone `t.names` is the union of every field's type, and `r.n = "one"` returns, by its other
+# fields. A constant is known at a point of a frame for every run that reaches the point; a frame inferred again at wider
+# arguments makes the call again, at what it knows then.
+# An entry of any number of arguments is read at one of them (`check_signature`), and a tuple of it has that length: what
+# the constants make of the length (`length((1, xs...)) > 2`) holds at that number only. There no constant is known.
+sampled_count(m::Method) = (p = (Base.unwrap_unionall(m.sig)::DataType).parameters[end]; p isa Core.TypeofVararg && !(isdefined(p, :N) && p.N isa Int)) ||
+    any(v -> v.kind === :count, TW.check_signature(m).vars)
+# `nothing` where the types say all. A lattice element that is about the caller's slots (`Conditional`, `MustAlias`) means
+# nothing in the callee: it is the value it has there (`x isa Float64` that no run fulfils is `false`), or its type.
+informs(@nospecialize(a)) = a isa Core.PartialStruct || (a isa Const && !(a.val isa Type) && !Base.issingletontype(typeof(a.val)))
+value_of(@nospecialize(a)) = a isa Core.TypeofVararg ? a : CC.widenslotwrapper(CC.ignorelimited(a))
+as_known(@nospecialize(a)) = (a = value_of(a); a isa Core.TypeofVararg || informs(a) ? a : widenconst(a))
+function known_args(st::State, argtypes::Vector{Any})
+    st.sampled && return nothing
+    out = Any[as_known(a) for a in argtypes]
+    return any(informs, out) ? out : nothing
+end
+# the same at a generalization: an argument that holds a stand-in is its generalized type
+function known_args(st::State, @nospecialize(gen), argtypes::Vector{Any})
+    st.sampled && return nothing
+    argtypes = Any[value_of(a) for a in argtypes]
+    any(informs, argtypes) || return nothing
+    ps = (Base.unwrap_unionall(gen)::DataType).parameters
+    length(ps) == length(argtypes) || return nothing
+    out = Any[informs(argtypes[i]) && !holds(st, argtypes[i]) ? argtypes[i] :
+              ps[i] isa Core.TypeofVararg ? ps[i] : Base.rewrap_unionall(ps[i], gen) for i in eachindex(argtypes)]
+    return any(informs, out) ? out : nothing
+end
+# the same at a split of the call: a known field stays known in the split's type. `Union{}`: no run takes the split (the
+# field is known to be another member's). `nothing`: the split's types say all
+function known_at(st::State, @nospecialize(s), known::Vector{Any})
+    ps = (Base.unwrap_unionall(s)::DataType).parameters
+    length(ps) == length(known) || return nothing
+    out = Any[]
+    for i in eachindex(known)
+        T = ps[i]
+        k = known[i]
+        x = T isa Core.TypeofVararg ? T : informs(k) ? within_type(st, k, Base.rewrap_unionall(T, s)) : Base.rewrap_unionall(T, s)
+        x === Union{} && return Union{}
+        push!(out, x)
+    end
+    return any(informs, out) ? out : nothing
+end
+function within_type(st::State, @nospecialize(a), @nospecialize(T))
+    ask_below(st, widenconst(a), T) && return a
+    a isa Core.PartialStruct || return ask_meet(st, widenconst(a), T) === Union{} ? Union{} : T
+    (T isa DataType && isconcretetype(T) && fieldcount(T) == length(a.fields)) || return T
+    fs = Any[]
+    for i in eachindex(a.fields)
+        f = a.fields[i]
+        x = f isa Core.TypeofVararg ? fieldtype(T, i) : within_type(st, f, fieldtype(T, i))
+        x === Union{} && a.undefs[i] === false && return Union{}
+        x === Union{} && return T
+        push!(fs, x)
+    end
+    return any(informs, fs) ? Core.PartialStruct(T, copy(a.undefs), fs) : T
+end
+function same_known(@nospecialize(a), @nospecialize(b))
+    a === b && return true
+    (a isa Core.PartialStruct && b isa Core.PartialStruct) || return false
+    return a.typ === b.typ && a.undefs == b.undefs && same_known(a.fields, b.fields)
+end
+same_known(a::Vector{Any}, b::Vector{Any}) = length(a) == length(b) && all(i -> same_known(a[i], b[i]), eachindex(a))
+
+# Julia's own inference of each method that takes the call, at what the caller knows (the native interpreter's constant
+# propagation, asked for, not left to its estimate of the gain): the result, the exception type, and the code instances
+# that name what the inference rests on (`codeinst_as_edge`, as Julia keeps a constant result: its edges, which Julia ends
+# with them). Kept for the world, in its tables: an inference at constants may evaluate a method that asserts its effects,
+# and no edge says when that ends.
+struct KnownRow
+    known::Vector{Any}
+    rt::Any
+    exct::Any
+    callees::Vector{Any}                    # a method's instance, or its inference to repeat (an `InferenceResult`), for `raise_kind`
+    cis::Vector{Core.CodeInstance}
+    sure::Bool                              # false: an inference failed, so that no edge says when it would not
+end
+function known_row(st::State, @nospecialize(sig), known::Vector{Any}, ms::Vector{Any})
+    rows = get!(() -> Any[], st.tabs.known, sig)
+    for k in rows
+        same_known((k::KnownRow).known, known) && return k::KnownRow
+    end
+    rt = exct = Union{}
+    cis = Core.CodeInstance[]
+    callees = Any[]
+    sure = true
+    for mm in ms
+        mi = CC.specialize_method(mm::Core.MethodMatch)
+        c = r = x = nothing
+        try
+            nat = known_interp(st, mi)
+            c = known_callee(nat, mi, known)
+            fr = c === nothing ? nothing : known_frame(nat, c)
+            if fr !== nothing
+                r = as_known(CC.ignorelimited(fr.result.result)); x = widenconst(CC.ignorelimited(fr.result.exc_result))
+                push!(cis, Base.invoke_in_typeinf_world(CC.codeinst_as_edge, nat, fr, nothing))
+            elseif c !== nothing
+                sure = false                # (no source)
+            end
+        catch
+            sure = false
+            r = nothing
+        end
+        if r === nothing                    # (nothing known reaches the method: its result at the types, a question of `julia_rtx`)
+            r, x = julia_rtx(st, mi.specTypes, typemax(Int))
+            c = mi
+        end
+        rt = CC.tmerge(CC.typeinf_lattice(NativeInterpreter(st.world)), rt, r)
+        exct = CC.tmerge(exct, x)
+        push!(callees, c)
+    end
+    k = KnownRow(copy(known), rt, exct, rt === Union{} ? callees : Any[], cis, sure)
+    push!(rows, k)
+    return k
+end
+# (a method of another policy is inferred under its own, as its code is)
+known_interp(st::State, mi::Core.MethodInstance) =
+    (nat = NativeInterpreter(st.world); Base.invoke_in_typeinf_world(CC.interp_for_policy, nat, Base.invoke_in_typeinf_world(CC.mi_policy_facts, mi)::Bool))
+function known_callee(nat::NativeInterpreter, mi::Core.MethodInstance, known::Vector{Any})
+    L = CC.typeinf_lattice(nat)
+    cached = CC.matching_cache_argtypes(L, mi)
+    at = CC.matching_cache_argtypes(L, mi, CC.SimpleArgtypes(known), cached)
+    at = CC.get_nospecializeinfer_argtypes(at, cached, mi.def::Method)
+    over = BitVector(at[i] !== CC.argtype_by_index(cached, i) for i in eachindex(at))
+    return any(over) ? CC.InferenceResult(mi, at, over) : nothing
+end
+# (in the compiler's world, as `_julia_rt`: open issue 322; the frame alone, not optimized, not cached)
+function known_frame(nat::NativeInterpreter, c::CC.InferenceResult)
+    c = CC.InferenceResult(c.linfo, copy(c.argtypes), c.overridden_by_const)
+    fr = Base.invoke_in_typeinf_world(CC.InferenceState, c, :no, nat)
+    fr === nothing && return nothing
+    Base.invoke_in_typeinf_world(CC.typeinf, nat, fr)
+    return CC.is_inferred(fr) ? fr : nothing
+end
+# Julia's result of a call at what the caller knows (`known`: `known_args`, or `nothing`), and what it was read from (a
+# `KnownRow`, for the raise rule; `nothing`: the types). Both results hold at every run of the call, so each of the result
+# and the exception type is the narrower one, that at the types where neither is. (The result may be known past its type
+# too, a constant or a `PartialStruct`: a keyword call's named tuple is the result of a call of Julia's.)
+function julia_known(st::State, @nospecialize(sig), known, maxm::Int)
+    rt, exct = julia_rtx(st, sig, maxm)
+    known === nothing && return rt, exct, nothing
+    ms = matches(lookup(sig, 60, st.world))
+    (ms isa Vector && !isempty(ms) && length(ms) <= maxm) || return rt, exct, nothing
+    k = known_row(st, sig, known, ms)
+    asked!(st, :known, k)
+    ask_below(st, widenconst(k.rt), rt) || return rt, exct, nothing
+    return k.rt, ask_below(st, k.exct, exct) ? k.exct : exct, k
+end
 done(@nospecialize(rt), @nospecialize(exct = Any)) = CC.Future(CC.CallMeta(rt, exct, CC.Effects(), CC.NoCallInfo()))
 
 # The raise rule (open issue 340; the review of ne5, F2), the same in every branch of the call rule: another owner's call
@@ -934,18 +1089,20 @@ done(@nospecialize(rt), @nospecialize(exct = Any)) = CC.Future(CC.CallMeta(rt, e
 # purpose (`throw`, `rethrow`, `error`, an exception's constructor thrown) is no fault (rule 7). Julia's exception type of
 # the call (`exct`) tells them apart where it names its exceptions: `MethodError` among them a fault, none a raise on
 # purpose. Where it is wider (`Any`, `Exception`: a message built with `string`, a field found by a `Symbol`), the callee's
-# raises are read from Julia's own inference of it (`raise_kind`); what that cannot classify is not yet.
-function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), @nospecialize(exct);
+# raises are read from Julia's own inference of it (`raise_kind`), at what the call was typed at (`by`: a `KnownRow`, or
+# `nothing`, the types): a raise on purpose in one branch says nothing of the branch the constants select. What that cannot
+# classify is not yet.
+function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), @nospecialize(exct), by;
                      split::Bool = false)
     es = Base.uniontypes(exct)
     k = if any(E -> E isa Type && E !== Union{} && E <: MethodError, es)
         :method
     elseif any(E -> E isa Type && MethodError <: E, es)
-        raise_kind_of(st, sig)
+        by === nothing ? raise_kind_of(st, sig) : _combine_raises(Symbol[raise_kind(st, c, 0) for c in by.callees])
     else
         :purpose
     end
-    at = split ? Msg(" at its split ", sig, ": ", atype) : Msg(": ", atype)
+    at = Msg(split ? Msg(" at its split ", sig) : "", by === nothing ? "" : named_constants(by.known), ": ", atype)
     if k === :method
         fault!(st, sv, :nomethod, fm, Msg("every run", split ? " of a split" : "", " raises a MethodError (no method takes a call inside it)", at))
     elseif k === :unknown
@@ -954,12 +1111,18 @@ function raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @no
     end
     return nothing
 end
+# (the constants a message names: the short ones, a field's name or an index)
+function named_constants(known::Vector{Any})
+    xs = String[repr(a.val) for a in known if a isa Const && a.val isa Union{Symbol,Bool,Int,Char}]
+    return isempty(xs) ? "" : string(" at ", join(xs, ", "))
+end
 # The raise rule at each split of a call (finding 349): where Julia types another owner's call over a union, its result is
 # Julia's over the union, which is `Union{}` only where every split raises. Each split's result is read as the obligation's
 # (Julia's own inference of the call at the split's types), and a split Julia types `Union{}` is read by the raise rule as a
 # call whose every run raises. The same at concrete types, at the library's function and at an open value (`sig`: the
-# generalization). Past `SPLIT_MAX` splits: not yet. (The call's own result stays Julia's over the union.)
-function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int)
+# generalization; `known`: what the caller knows of the arguments). Past `SPLIT_MAX` splits: not yet. (The call's own
+# result stays Julia's over the union.)
+function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int, known)
     ss = splits_of(sig)
     ss === nothing && return nothing
     if ss === :many
@@ -969,26 +1132,48 @@ function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype
     SPLIT_N[] += 1
     for s in ss
         SPLIT_READ[] += 1
-        r, x = julia_rtx(st, s, max_methods)
-        r === Union{} && raise_rule!(st, sv, fm, atype, s, x; split = true)
+        k = known === nothing ? nothing : known_at(st, s, known)
+        k === Union{} && continue
+        r, x, by = julia_known(st, s, k, max_methods)
+        r === Union{} && raise_rule!(st, sv, fm, atype, s, x, by; split = true)
     end
     return nothing
 end
 const SPLIT_N = Ref(0)          # (the calls read at their splits, and the splits read: counted for the stage's record)
 const SPLIT_READ = Ref(0)
-function raise_checked(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm),
+function raise_checked(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm), by = nothing,
                        @nospecialize(sig = atype))
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
         st.sv = sv
-        call.rt === Union{} && raise_rule!(st, sv, fm, atype, sig, call.exct)
+        call.rt === Union{} && raise_rule!(st, sv, fm, atype, sig, call.exct, by)
         return call
+    end
+end
+# the same of a call Julia's own rule types in the check's frames (the library's function; a call whose every argument is a
+# constant): the narrower of that rule's result and the call's at what the caller knows (that rule may evaluate the call,
+# or propagate less)
+function raise_checked_known(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm),
+                             max_methods::Int, known)
+    known === nothing && return raise_checked(interp, st, sv, call, atype, fm)
+    return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        st.sv = sv
+        rt, exct, by = julia_known(st, atype, known, max_methods)
+        by === nothing && (rt = Any)
+        if rt === Union{} || call.rt === Union{}
+            raise_rule!(st, sv, fm, atype, atype, rt === Union{} ? exct : call.exct, rt === Union{} ? by : nothing)
+        end
+        L = CC.typeinf_lattice(interp)
+        (CC.:(⊑)(L, call.rt, rt) || !CC.:(⊑)(L, rt, call.rt)) && return call
+        return CC.CallMeta(rt, exct, CC.Effects(), call.info)
     end
 end
 # Why every run of a call raises, read from Julia's own inference of each method that may take it (the native
 # interpreter's frame: its statements' types and its calls' information). Each statement typed `Union{}` is a raise: a
 # call no method takes, or that no method covers (`:method`); `throw`, `rethrow` (`:purpose`); a call each of whose methods
 # raises at every run, read so in turn. Anything else (a builtin's own error, a foreign call, a depth past 8, a recursion)
-# is `:unknown`. `:method` where any raise is one; `:purpose` where every raise is one.
+# is `:unknown`. `:method` where any raise is one; `:purpose` where every raise is one. (A callee: an instance, read at its
+# types, or an inference at constants, `InferenceResult`, repeated: the obligation's own, or one Julia's inference of a
+# caller made.)
 const RAISE = Dict{Tuple{Any,UInt},Tuple{Symbol,Vector{Any}}}()     # (an instance, the world) => its kind, and what it was read from
 const PURPOSE_FNS = Any[throw, rethrow, Core.throw, Base.rethrow]
 function raise_kind_of(st::State, @nospecialize(sig))
@@ -997,7 +1182,7 @@ function raise_kind_of(st::State, @nospecialize(sig))
     return _combine_raises(Symbol[raise_kind(st, CC.specialize_method(mm::Core.MethodMatch), 0) for mm in ms])
 end
 _combine_raises(ks) = any(==(:method), ks) ? :method : all(==(:purpose), ks) ? :purpose : :unknown
-function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
+function raise_kind(st::State, @nospecialize(mi), depth::Int)
     depth > 8 && return :unknown
     key = (mi, st.world)
     hit = get(RAISE, key, nothing)
@@ -1008,9 +1193,11 @@ function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     push!(reads_of(st), hit[2])
     return hit[1]
 end
-function _raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
+function _raise_kind(st::State, @nospecialize(callee), depth::Int)
+    mi = (callee isa CC.InferenceResult ? callee.linfo : callee)::Core.MethodInstance
     fr = try
-        Base.invoke_in_typeinf_world(CC.typeinf_frame, NativeInterpreter(st.world), mi, false)
+        callee isa CC.InferenceResult ? known_frame(known_interp(st, mi), callee) :
+            Base.invoke_in_typeinf_world(CC.typeinf_frame, NativeInterpreter(st.world), mi, false)
     catch
         nothing
     end
@@ -1033,9 +1220,29 @@ function _raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     end
     return isempty(ks) ? :unknown : _combine_raises(ks)
 end
+# what a call's inference at constants says of why a method of it raises: `:types` where Julia made none, or it returns
+function const_raise_kind(st::State, @nospecialize(info), mi::Core.MethodInstance, depth::Int)
+    info isa CC.ConstCallInfo || return :types
+    k = :types
+    for r in info.results
+        r === nothing && continue
+        r isa CC.ConstPropResult || return :unknown         # (an evaluation's)
+        c = r.result
+        (c.linfo === mi && c.result === Union{}) || continue
+        es = Base.uniontypes(widenconst(CC.ignorelimited(c.exc_result)))
+        any(E -> E !== Union{} && E <: MethodError, es) && return :method
+        k = !any(E -> MethodError <: E, es) ? :purpose : c.overridden_by_const === nothing ? :unknown : raise_kind(st, c, depth + 1)
+        k === :method && return k
+    end
+    return k
+end
 function split_raise_kind(st::State, @nospecialize(info), depth::Int)
+    cinfo = info
     info isa CC.ConstCallInfo && (info = info.call)
     info isa CC.UnionSplitInfo || return :none
+    cinfo === info || for i in info.split, mm in i.results.matches
+        const_raise_kind(st, cinfo, CC.specialize_method(mm::Core.MethodMatch), depth) === :method && return :method
+    end
     for i in info.split
         (isempty(i.results.matches) || !i.fullmatch) && return :method
         r, x = julia_rtx(st, i.atype, 60)
@@ -1054,7 +1261,7 @@ function stmt_raise_kind(st::State, fr::CC.InferenceState, pc::Int, @nospecializ
     g isa Core.SSAValue && (t = fr.ssavaluetypes[g.id]; g = t isa Const ? QuoteNode(t.val) : g)
     f = g isa GlobalRef && isdefined(g.mod, g.name) ? getglobal(g.mod, g.name) : g isa QuoteNode ? g.value : g
     any(y -> y === f, PURPOSE_FNS) && return :purpose
-    info = fr.stmt_info[pc]
+    info = cinfo = fr.stmt_info[pc]
     info isa CC.ConstCallInfo && (info = info.call)
     mis = info isa CC.MethodMatchInfo ? CC.MethodMatchInfo[info] : info isa CC.UnionSplitInfo ? info.split : nothing
     mis === nothing && return :unknown
@@ -1063,7 +1270,9 @@ function stmt_raise_kind(st::State, fr::CC.InferenceState, pc::Int, @nospecializ
         r = i.results
         (isempty(r.matches) || !i.fullmatch) && return :method    # (no method takes it, or none covers it)
         for mm in r.matches
-            push!(ks, raise_kind(st, CC.specialize_method(mm::Core.MethodMatch), depth + 1))
+            mi = CC.specialize_method(mm::Core.MethodMatch)
+            k = const_raise_kind(st, cinfo, mi, depth)
+            push!(ks, k === :types ? raise_kind(st, mi, depth + 1) : k)
         end
     end
     return _combine_raises(ks)
@@ -1487,8 +1696,9 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         row!(st, sv, :library, atype)
         (Base.isdispatchtuple(atype) || any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end]) ||
          settled(st, atype)) || fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the library's function: ", atype))
-        split_raise_rule!(st, sv, fm, atype, atype, max_methods)
-        return raise_checked(interp, st, sv, dflt(), atype, fm)
+        known = known_args(st, argtypes)
+        split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
+        return raise_checked_known(interp, st, sv, dflt(), atype, fm, max_methods, known)
     end
     # a declared function at concrete types: its declaration where trusted, met with Julia's own result; never the callee
     tn = CC.declared_typename(kft)
@@ -1562,10 +1772,11 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     row!(st, sv, :obligation, atype)
     # (every argument a constant, as a module's global read as `M.x`: the result is Julia's own inference of the call,
     # its constant where Julia folds it; the obligation's rules above hold as at any concrete call)
-    all(a -> a isa Const, argtypes) && return raise_checked(interp, st, sv, dflt(), atype, fm)
-    rt, exct = julia_rtx(st, atype, max_methods)
-    split_raise_rule!(st, sv, fm, atype, atype, max_methods)
-    return raise_checked(interp, st, sv, done(rt, exct), atype, fm)
+    known = known_args(st, argtypes)
+    all(a -> a isa Const, argtypes) && return raise_checked_known(interp, st, sv, dflt(), atype, fm, max_methods, known)
+    rt, exct, by = julia_known(st, atype, known, max_methods)
+    split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
+    return raise_checked(interp, st, sv, done(rt, exct), atype, fm, by)
 end
 
 # a call the library's machinery takes at an open value: every method Julia's lookup finds is a box's forwarder, a method
@@ -1638,13 +1849,14 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     fault!(st, sv, :residual, fm, Msg("rests on ", fm === nothing ? "Julia's methods of a callee that holds a stand-in" :
                                       string(fm, "'s undeclared ", kft), " at ", atype); residual = true)
     row!(st, sv, :residual, atype)
-    rt, exct = julia_rtx(st, gen, max_methods)
-    split_raise_rule!(st, sv, fm, atype, gen, max_methods)
+    known = known_args(st, gen, argtypes)
+    rt, exct, by = julia_known(st, gen, known, max_methods)
+    split_raise_rule!(st, sv, fm, atype, gen, max_methods, known)
     # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
-    isconcretetype(rt) || rt === Union{} ||
+    isconcretetype(widenconst(rt)) || rt === Union{} ||
         fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", fm === nothing ? "callee that holds a stand-in" : string("undeclared ", kft),
-                                        " at an open value, its result at the bound ", rt, " (no declaration states it in the variable's terms)"))
-    return raise_checked(interp, st, sv, done(rt, exct), atype, fm, gen)
+                                        " at an open value, its result at the bound ", widenconst(rt), " (no declaration states it in the variable's terms)"))
+    return raise_checked(interp, st, sv, done(rt, exct), atype, fm, by, gen)
 end
 
 # a branch needs a `Bool` (traits §14.1): in the module's own code, a condition typed by anything wider is a fault
@@ -2218,6 +2430,11 @@ CC.bail_out_call(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.Infe
 CC.bail_out_apply(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.InferenceState) =
     engine_frame(interp.st, sv) ? false : @invoke(CC.bail_out_apply(interp::AbstractInterpreter, state, sv))
 
+# The module's own function is read at the constants its caller knows wherever it knows one, not only where Julia estimates
+# a gain in the result's type: its calls of other owners are typed at them.
+CC.force_const_prop(interp::BoundsInterp, @nospecialize(f), method::Method) =
+    (!interp.st.sampled && within(method.module, interp.st.root)) || @invoke CC.force_const_prop(interp::AbstractInterpreter, f, method)
+
 # ------------------------------------------------------------------------- transfer function 3: no evaluation at a stand-in
 
 function CC.concrete_eval_eligible(interp::BoundsInterp, @nospecialize(f), result::CC.MethodCallResult,
@@ -2383,7 +2600,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
     take && take_kept!(root)
     world = Base.get_world_counter()
     C = cache_of(world)
-    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root), C, nothing)
+    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root, false), C, nothing)
     out = BoundsVerdict[]
     checked = IdSet{Method}()
     active = CC.CLOSED_ACTIVE[]
@@ -2414,8 +2631,9 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             end
             # one owner per world: the module's own frames are kept across entries, as Julia keeps its code; what each
             # frame noted is kept with it (the world's notes), and an entry's verdict is read from the frames it reaches
-            st.notes = notes_of(world, root)
-            owner = get!(() -> Ref(world), OWNER, (world, root))
+            st.sampled = sampled_count(m)
+            st.notes = notes_of(world, root, st.sampled)
+            owner = owner_of(world, root, st.sampled)
             native = NativeInterpreter(world; inf_params = CC.InferenceParams(; force_enable_inference = true), closed = cc)
             # (Julia's lookups, kept per world as an inference session keeps them: one cached method table for every
             # entry of the world, whose mode, the package check's with the build's replacements of Base, is the same)
@@ -2746,9 +2964,19 @@ function keep_julia!(K::Kept, R::Rests, st::State, @nospecialize(sig))
     return nothing
 end
 
+# the same at what the caller knows (`julia_known`): the inference's own code instances, whose edges can be more than those
+# at the types, where Julia may find too many methods and keep none
+function keep_known!(K::Kept, R::Rests, st::State, k::KnownRow)
+    k.sure || unsure!(R, :noinference, k.known)
+    foreach(ci -> add!(R, code_rests!(K, st, ci)), k.cis)
+    return nothing
+end
+
 function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
     R = Rests()
-    owner = OWNER[(st.world, st.root)]
+    st.sampled = sampled_count(v.method)
+    st.notes = notes_of(st.world, st.root, st.sampled)
+    owner = owner_of(st.world, st.root, st.sampled)
     seen = IdSet{Any}()
     work = copy(v.rests)
     while !isempty(work)
@@ -2779,6 +3007,8 @@ function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
                 keep_lookup!(K, R, st, q.a, q.b::Bool; edge = false)
             elseif q.kind === :julia
                 keep_julia!(K, R, st, q.a)
+            elseif q.kind === :known
+                keep_known!(K, R, st, q.a::KnownRow)
             elseif (q.kind === :subtype || q.kind === :meet) && (holds_standin(st, q.a) || holds_standin(st, q.b))
                 unsure!(R, q.kind, (q.a, q.b))
             else

@@ -15,7 +15,7 @@ using ..TraitWorld
 using Base: Arithmetic, HasTLength
 @trait_module
 export wl_first, wl_count, wl_test, wl_lookup, wl_fold, wl_obligation, wl_residual, wl_length, wl_add, wl_bad,
-       wl_notyet
+       wl_notyet, wl_known, wl_known_raise, wl_known_split
 
 # a container at an open element type (the harness's trivial and typical entries)
 function wl_first(v::Vector{T}, i::Int)::T where {T}
@@ -45,6 +45,17 @@ wl_fold(x::T) where {T} = (x === nothing ? wl_pure(1) : wl_pure(2)) + sizeof(Int
 # another owner's function at concrete types (an obligation), and at an open value (rule 14's residual)
 wl_obligation(n::Int) = string(n, "x")
 wl_residual(x::T) where {T} = hash(x)
+# another owner's function at constants its caller knows: an index, a field's name, a union's splits beside one, a raise
+mutable struct WLRec; n::Int; s::String; end
+function wl_known(x::Int)
+    a, b = (x, string(x))
+    r = WLRec(a, b)
+    r.n = 2
+    push!(String[], r.s)
+    return r.n
+end
+wl_known_raise(r::WLRec) = (r.n = "one")
+wl_known_split(r::WLRec, y::Union{Int,String}) = (r.n = y)
 # an operation's call at a value known by its trait: typed by the contract
 wl_length(x::T) where {T <: HasTLength{Int}} = length(x) + 1
 wl_add(x::T, y::T) where {T <: Arithmetic} = x + y
