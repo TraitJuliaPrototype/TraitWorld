@@ -106,6 +106,10 @@ function _bounds_workload()
         ms = _workload_entries()
         r = check_bounds(W; ms, root = W)
         check_bounds(W; ms, root = W)               # the verdict cache
+        # the kept verdict, written and read: over the entries that pass
+        K = Bounds.Kept()
+        check_bounds(W; ms = Method[v.method for v in r.verdicts if v.verdict === :pass], root = W, keep = K)
+        Bounds.ended_entries(K)
         sprint(showerror, BoundsCheckError(r))      # the report, as a warning prints it
     catch err
         # (the image is written without the workload's code: reported, never raised)
@@ -119,6 +123,8 @@ end
 
 # the module's end: the check at a package's end, and its report in warn mode, compiled without running
 precompile(Bounds.check_at_end, (Module, Int))
+precompile(Bounds.mark_kept!, (Module, Bounds.Kept, Bounds.BoundsReport))
+precompile(Bounds.take_kept!, (Module,))
 precompile(_package_check_at_end, (Module,))
 # (only where the library's own image is written: not in a build's process, which writes an output that is not incremental;
 # through a run-time site, as the module-end hook reaches the check: code that handles values of any type by its purpose,
