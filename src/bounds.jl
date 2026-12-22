@@ -68,6 +68,8 @@ struct BoundsVerdict
     record::Vector{CallRow}
     rt::Any
     read::Vector{Method}      # the module's own methods whose frames the entry's pass read (an obligation's discharge)
+    rests::Vector{Any}        # what it rests on, for a kept verdict: its frames, by their instances (each frame's `reads`),
+                              # and what was asked for it outside a frame (`Ask`)
 end
 "`check_bounds(M)`: the verdict of each entry (a method behind a function barrier is read at the box in its caller's pass)."
 struct BoundsReport
@@ -85,8 +87,20 @@ mutable struct FrameNotes
     residuals::Vector{BoundsFault}
     obligations::Vector{Obligation}
     record::Vector{CallRow}
+    reads::Vector{Any}              # what the frame's typing read: Julia's edges of each inference of it (a `svec`), what the
+                                    # engine asked of its own (`Ask`), a memo's reads (a `Vector{Any}`)
 end
-FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[])
+FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[])
+# A question whose answer a verdict rests on, and which Julia's edges do not hold: the engine's own lookups (`:lookup`: the
+# signature, the mode), results of Julia's it asked for (`:julia`: the call), tests of types that name an open set
+# (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:discharged`, `:residuals`,
+# `:trusted`); in a kept verdict also Julia's code (`:code`) and a global (`:global`). `answer_of` answers each.
+struct Ask
+    kind::Symbol
+    a::Any
+    b::Any
+end
+Ask(kind::Symbol, @nospecialize(a)) = Ask(kind, a, nothing)
 
 # The tables of one world (the review of the new engine, B): every table that holds a stand-in or reads one is kept per
 # world, with the verdicts, so that nothing a check in one world made is read in another
@@ -95,14 +109,14 @@ struct WorldTables
     bound::IdDict{Any,Any}                              # stand-in => its bound
     gmemo::IdDict{Any,Any}
     generalized::IdDict{Any,Tuple{Any,Any,Bool}}        # a call's type => its generalization and the lookup's mode
-    narrowed::IdDict{Any,Tuple{Any,String}}             # (call type, method) => the arm, or why it is not yet
+    narrowed::IdDict{Any,Tuple{Any,String,Vector{Any}}} # (call type, method) => the arm, or why it is not yet; its reads
     fresh::Dict{Tuple{Any,Any},Any}                     # (a variable's stand-in, the type it is narrowed to) => the fresh stand-in
     places::IdDict{Any,Bool}                            # an argument type => whether it has a place of an open parameter
     reads::IdDict{Any,Vector{Any}}                      # a frame => what its calls' information names past Julia's edges
     placed::IdSet{Any}                                  # the fresh stand-ins a settled own call read its abstract places at
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
-                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String}}(),
+                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}())
 
 mutable struct State
@@ -124,10 +138,60 @@ mutable struct State
     tmemo::IdDict{Any,Bool}         # the tripwire's own memo: a type => whether its walk found a stand-in
     pass::Vector{Any}               # the frames the entry's pass inferred (`finishinfer!`), for the verdict
     cands::Vector{Any}              # the frames an operation's split in the pass names (its candidates' edges)
+    sink::Union{Nothing,Vector{Any}}  # where the reads go: a memo's own list while it is made; else the frame's (`st.sv`)
+    loose::Vector{Any}              # the reads of the entry made for no frame
 end
 State(root, world, bound, memo, gmemo, notes, tabs, sv) =
     State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0,
-          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[])
+          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[])
+
+# What a verdict rests on is noted where it is asked, never read off the kinds of calls: each of the engine's own
+# questions goes through one of these (`ask_lookup`, `ask_below`, `ask_meet`, `julia_rtx`, `raise_kind`, `asked!`), and each frame it
+# infers leaves Julia's edges (`note_edges!`). (`st.sv`: the frame a question is asked for.)
+reads_of(st::State) = st.sink !== nothing ? st.sink::Vector{Any} : st.sv === nothing ? st.loose : frame_notes(st, st.sv).reads
+asked!(st::State, kind::Symbol, @nospecialize(a), @nospecialize(b) = nothing) = (push!(reads_of(st), Ask(kind, a, b)); nothing)
+# which of a function's declared signatures, or of its contract's, hold a call: each argument's membership in what the
+# signature states of it (an argument at a stand-in, its generalization's)
+function ask_declared!(st::State, @nospecialize(ft), @nospecialize(atype))
+    es = Any[]
+    ps = (Base.unwrap_unionall(atype)::DataType).parameters
+    for i in 2:length(ps)
+        p = ps[i]
+        p isa Core.TypeofVararg && break
+        X = CC.standin_set(CC.marked_self(p))
+        CC.operation_entries!(es, ft, X === nothing ? p : X, 0)
+    end
+    sigs = Any[(e::Core.SimpleVector)[2] for e in es]
+    tn = CC.declared_typename(ft)
+    tn !== nothing && isdefined(tn, :declared) && append!(sigs, Any[(e::Core.SimpleVector)[1] for e in tn.declared::Core.SimpleVector])
+    for S in sigs
+        us = (Base.unwrap_unionall(S)::DataType).parameters
+        for i in 2:min(length(ps), length(us))
+            (us[i] isa Core.TypeofVararg || ps[i] isa Core.TypeofVararg) && break
+            B = Base.rewrap_unionall(us[i], S)
+            has_open(B) && ask_below(st, first(generalize(st, Base.rewrap_unionall(ps[i], atype))), B)
+        end
+    end
+    return nothing
+end
+# a memo's value with what was read to make it, noted at each use: `f` returns the value
+function noting(f, st::State)
+    prev = st.sink
+    R = st.sink = Any[]
+    try return f(), R finally st.sink = prev end
+end
+ask_lookup(st::State, @nospecialize(sig), lim::Int; couldmode::Bool = false) =
+    (asked!(st, :lookup, sig, couldmode); lookup(sig, lim, st.world; couldmode))
+# a test of two types: a membership may change its answer where one of them names an open set (no edge of Julia's: the test
+# is the engine's own)
+function ask_below(st::State, @nospecialize(a), @nospecialize(b))
+    (has_open(a) || has_open(b)) && asked!(st, :subtype, a, b)
+    return a <: b
+end
+function ask_meet(st::State, @nospecialize(a), @nospecialize(b))
+    (has_open(a) || has_open(b)) && asked!(st, :meet, a, b)
+    return typeintersect(a, b)
+end
 
 # The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in.
 # The check's code (its cache owner) and its frames' notes are kept per world and per package checked (finding 345's
@@ -491,12 +555,13 @@ end
 # the methods that may take a call for some type under the bound (`nothing`: too many)
 # (the generalized type per call type, kept in the world's tables: a stand-in's bound is its own; the lookup is kept as
 # `lookup` keeps it)
+generalized(st::State, @nospecialize(sig)) = get!(st.tabs.generalized, sig) do
+    gen, vars = generalize(st, sig)
+    (gen, vars, any(v -> has_open(v.ub), values(vars)))
+end
 function under_bound(st::State, @nospecialize(sig))
-    gen, vars, cm = get!(st.tabs.generalized, sig) do
-        gen, vars = generalize(st, sig)
-        (gen, vars, any(v -> has_open(v.ub), values(vars)))
-    end
-    return (gen, vars, lookup(gen, 60, st.world; couldmode = cm))
+    gen, vars, cm = generalized(st, sig)
+    return (gen, vars, ask_lookup(st, gen, 60; couldmode = cm))
 end
 covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.fully_covers, ms)
 ambiguous(ms) = ms isa Vector && !isempty(ms) && ms[1] === AMBIGUOUS
@@ -568,24 +633,33 @@ end
 # type as itself and an abstract one as a fresh stand-in under it (`narrow_to!`), the same for every place of `S`; a
 # stand-in at a nested place stays where the method takes every type under its bound there, else the arm is not yet. The
 # intersection's shape is never read: Julia simplifies a variable at one covariant place away. Kept in the world's tables.
+function narrowed_arm(st::State, @nospecialize(sig), m::Method)
+    spec, why, R = get!(st.tabs.narrowed, (sig, m)) do
+        (s, w), R = noting(() -> narrowed_spec(st, sig, m), st)
+        (s, w, R)
+    end
+    push!(reads_of(st), R)
+    return spec, why
+end
 function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     u = Base.unwrap_unionall(sig)
     u isa DataType || return nothing, "a call's type that is no tuple"
     ps = u.parameters
-    meet = IdDict{Any,Any}()            # stand-in => its bound met with every place's type
+    met = IdDict{Any,Any}()             # stand-in => its bound met with every place's type
     exact = IdDict{Any,Any}()           # stand-in => the one type a place binds it to (an invariant place)
     for i in 2:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
         if p isa Type && isstandin(st, p)
-            I = typeintersect(get(meet, p, st.bound[p]), place_type(m, i))
-            meet[p] = I
+            I = ask_meet(st, get(met, p, st.bound[p]), place_type(m, i))
+            met[p] = I
         elseif holds_standin(st, p)
             # a stand-in at a nested place: the method's type at the place met with the place's generalization; each
             # variable's value read from the intersection's environment (Julia's own binding of the variable, never
             # the intersection's shape): a type binds the variable to it, a variable narrows its bound
             g, vars = generalize(st, p)
-            g <: place_type(m, i) && continue
+            ask_below(st, g, place_type(m, i)) && continue
+            (has_open(g) || has_open(place_type(m, i))) && asked!(st, :meet, place_type(m, i), g)
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), place_type(m, i), g)::Core.SimpleVector
             env[1] === Union{} && return nothing, ""
             vs = TypeVar[]; t = g
@@ -596,8 +670,8 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
                 S isa CutVar && return nothing, "narrowing at a place the generalization widened"
                 val = k <= length(env[2]) ? env[2][k] : v
                 if val isa TypeVar
-                    meet[S] = typeintersect(get(meet, S, st.bound[S]), val.ub)
-                elseif val isa Type && !Base.has_free_typevars(val) && val <: st.bound[S]
+                    met[S] = ask_meet(st, get(met, S, st.bound[S]), val.ub)
+                elseif val isa Type && !Base.has_free_typevars(val) && ask_below(st, val, st.bound[S])
                     haskey(exact, S) && exact[S] !== val && return nothing, ""
                     exact[S] = val
                 else
@@ -608,13 +682,13 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     end
     sub = IdDict{Any,Any}()
     for (S, X) in exact
-        haskey(meet, S) && !(X <: meet[S]) && return nothing, ""
+        haskey(met, S) && !ask_below(st, X, met[S]) && return nothing, ""
         sub[S] = X
     end
-    for (S, I) in meet
+    for (S, I) in met
         haskey(exact, S) && continue
         I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
-        st.bound[S] <: I && continue                # the method takes every type under the bound: the stand-in itself
+        ask_below(st, st.bound[S], I) && continue                # the method takes every type under the bound: the stand-in itself
         v = narrow_to!(st, S, I)
         # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
         v === nothing && return nothing, representable(I) || I isa Union ? string("not yet: narrowing to ", I) :
@@ -678,7 +752,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         mm = mm::Core.MethodMatch
         m = mm.method
         isdefined(m, :generator) && fault!(st, sv, :generated, m.module, Msg("a generated function at an open value: its generator reads the type, ", m.name))
-        spec, why = gen <: m.sig ? (sig, "") : get!(() -> narrowed_spec(st, sig, m), st.tabs.narrowed, (sig, m))
+        spec, why = ask_below(st, gen, m.sig) ? (sig, "") : narrowed_arm(st, sig, m)
         if spec === nothing
             isempty(why) || (startswith(why, "a method takes") ? fault!(st, sv, :narrow, fm, Msg(why, " (", m.name, ")")) :
                              fault!(st, sv, :notyet, fm, Msg(startswith(why, "not yet") ? why : string("not yet: ", why), " (", m.name, ")")))
@@ -686,7 +760,7 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
         end
         # dispatch at the arm's types must choose this method: an ambiguity, or another method, is a fault
         if spec !== sig
-            chk = lookup(spec, 4, st.world)
+            chk = ask_lookup(st, spec, 4)
             (chk isa Vector && !ambiguous(chk) && length(chk) == 1 && (chk[1]::Core.MethodMatch).method === m) ||
                 fault!(st, sv, :dispatch, fm, Msg("at ", spec, " dispatch does not choose ", m.sig, " (an ambiguity or another method)"))
         end
@@ -718,7 +792,7 @@ function settled(st::State, @nospecialize(sig))
     end
     splits = n == 1 ? Any[sig] : n <= 4 ? Any[Tuple{x...} for x in Iterators.product((p isa Union ? Base.uniontypes(p) : Any[p] for p in u.parameters)...)] : Any[sig]
     for s in splits
-        ms = lookup(s, 2, st.world)
+        ms = ask_lookup(st, s, 2)
         (ms isa Vector && !ambiguous(ms) && length(ms) == 1 && (ms[1]::Core.MethodMatch).fully_covers) || return false
     end
     return true
@@ -786,7 +860,7 @@ const NT_NAME = (NamedTuple.body.body::DataType).name
 # traits §14.1), and Julia types it as `Union{}`, which no later rule sees. (A call some methods take for some of its
 # values is the record's rule on calls left to dispatch, not this one.)
 function some_method(st::State, @nospecialize(atype))
-    ms = matches(lookup(atype, 60, st.world))
+    ms = matches(ask_lookup(st, atype, 60))
     return !(ms isa Vector && isempty(ms))
 end
 
@@ -801,7 +875,8 @@ const JRT = IdDict{Any,Tuple{Any,Any,UInt,Any,Vector{Core.CodeInstance}}}()
 julia_rt(st::State, @nospecialize(sig), maxm::Int) = first(julia_rtx(st, sig, maxm))
 function julia_rtx(st::State, @nospecialize(sig), maxm::Int)
     w = st.world
-    ms = matches(lookup(sig, 60, w))
+    asked!(st, :julia, sig)
+    ms = matches(ask_lookup(st, sig, 60))
     (ms isa Vector && length(ms) > maxm) && return (Any, Any)
     hit = get(JRT, sig, nothing)
     if hit !== nothing && (hit[4] === nothing ? hit[3] == w : valid_in(hit[4]::Core.CodeInstance, hit[3], w)) &&
@@ -900,6 +975,7 @@ const SPLIT_READ = Ref(0)
 function raise_checked(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm),
                        @nospecialize(sig = atype))
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        st.sv = sv
         call.rt === Union{} && raise_rule!(st, sv, fm, atype, sig, call.exct)
         return call
     end
@@ -909,10 +985,10 @@ end
 # call no method takes, or that no method covers (`:method`); `throw`, `rethrow` (`:purpose`); a call each of whose methods
 # raises at every run, read so in turn. Anything else (a builtin's own error, a foreign call, a depth past 8, a recursion)
 # is `:unknown`. `:method` where any raise is one; `:purpose` where every raise is one.
-const RAISE = Dict{Tuple{Any,UInt},Symbol}()
+const RAISE = Dict{Tuple{Any,UInt},Tuple{Symbol,Vector{Any}}}()     # (an instance, the world) => its kind, and what it was read from
 const PURPOSE_FNS = Any[throw, rethrow, Core.throw, Base.rethrow]
 function raise_kind_of(st::State, @nospecialize(sig))
-    ms = matches(lookup(sig, 60, st.world))
+    ms = matches(ask_lookup(st, sig, 60))
     (ms isa Vector && !isempty(ms)) || return ms isa Vector ? :method : :unknown
     return _combine_raises(Symbol[raise_kind(st, CC.specialize_method(mm::Core.MethodMatch), 0) for mm in ms])
 end
@@ -920,15 +996,22 @@ _combine_raises(ks) = any(==(:method), ks) ? :method : all(==(:purpose), ks) ? :
 function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     depth > 8 && return :unknown
     key = (mi, st.world)
-    k = get(RAISE, key, nothing)
-    k === nothing || return k
-    RAISE[key] = :unknown                        # (a recursion reads as unknown)
+    hit = get(RAISE, key, nothing)
+    if hit === nothing
+        RAISE[key] = (:unknown, Any[])           # (a recursion reads as unknown)
+        hit = RAISE[key] = noting(() -> _raise_kind(st, mi, depth), st)
+    end
+    push!(reads_of(st), hit[2])
+    return hit[1]
+end
+function _raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
     fr = try
         Base.invoke_in_typeinf_world(CC.typeinf_frame, NativeInterpreter(st.world), mi, false)
     catch
         nothing
     end
     fr isa CC.InferenceState || return :unknown
+    push!(reads_of(st), mi, Core.svec(fr.edges...))
     ks = Symbol[]
     for pc in eachindex(fr.src.code)
         if fr.ssavaluetypes[pc] !== Union{}
@@ -944,9 +1027,7 @@ function raise_kind(st::State, mi::Core.MethodInstance, depth::Int)
         push!(ks, stmt_raise_kind(st, fr, pc, x, depth))
         ks[end] === :method && break
     end
-    k = isempty(ks) ? :unknown : _combine_raises(ks)
-    RAISE[key] = k
-    return k
+    return isempty(ks) ? :unknown : _combine_raises(ks)
 end
 function split_raise_kind(st::State, @nospecialize(info), depth::Int)
     info isa CC.ConstCallInfo && (info = info.call)
@@ -1113,7 +1194,7 @@ function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo:
     if S !== nothing
         mark!(st, sv, :declared)
         A = try CC.callable_args(B) catch; nothing end
-        if A !== nothing && typeintersect(CC.argtypes_to_type(gargs[2:end]), A) === Union{}
+        if A !== nothing && ask_meet(st, CC.argtypes_to_type(gargs[2:end]), A) === Union{}
             fault!(st, sv, :nomethod, nothing, Msg("a call outside its Callable's signature ", A, ": ", CC.argtypes_to_type(arginfo.argtypes)))
         end
         row!(st, sv, :declared, CC.argtypes_to_type(arginfo.argtypes))
@@ -1210,6 +1291,7 @@ end
 function bottom_checked(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm))
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
         call.rt === Union{} || return call
+        st.sv = sv
         _, _, G = under_bound(st, atype)
         ms = matches(G)
         (ms isa Vector && isempty(ms)) && return call
@@ -1355,7 +1437,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     isop = traitish && (try CC.declared_operation_result(interp, argtypes, atype, sv) catch; nothing end) !== nothing
     # the library's machinery: every method Julia's lookup finds at the call is a box's forwarder or a method at a box
     # (at an open value), or the library's (at a box or a value known by its set): read, as the compiler's rules are
-    lm = isop ? nothing : matches(lookup(atype, 4, st.world))
+    lm = isop ? nothing : matches(ask_lookup(st, atype, 4))
     if open ? machinery_call(lm) : (traitish && library_call(lm))
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
@@ -1370,6 +1452,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     TRACE[] && trace(:class, (atype, open, traitish, isop, declared_here))
     if traitish && declared_here
         mark!(st, sv, :declared)
+        ask_declared!(st, kft, atype)
         if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
@@ -1405,22 +1488,25 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     end
     # a declared function at concrete types: its declaration where trusted, met with Julia's own result; never the callee
     tn = CC.declared_typename(kft)
+    tn === nothing || asked!(st, :trusted, tn)
     drt = (!open && tn !== nothing && isdefined(tn, :declared) && CC.declared_entries_trusted(tn)) ?
           (try CC.declared_function_result(ft, atype) catch; nothing end) : nothing
     if drt !== nothing
         mark!(st, sv, :declared)
+        ask_declared!(st, kft, atype)
         if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
         end
+        fm isa Module && !is_julias(fm) && asked!(st, :residuals, TW._package_root(fm))
         if fm isa Module && !is_julias(fm) && residuals_of(fm) > 0
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function whose package rests on Julia's code (its residuals carried up): ", atype))
         end
-        ms = lookup(atype, 8, st.world)
+        ms = ask_lookup(st, atype, 8)
         ms isa Vector && !covers_bound(ms) &&
             fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes: ", atype))
         if !isconcretetype(drt) && Base.isdispatchtuple(atype)
-            m = typeintersect(drt, julia_rt(st, atype, max_methods))
+            m = ask_meet(st, drt, julia_rt(st, atype, max_methods))
             m === Union{} || (drt = m)
         end
         row!(st, sv, :declared, atype)
@@ -1438,7 +1524,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         row!(st, sv, :notyet, atype)
         return done(Any)
     end
-    ms = matches(lookup(atype, 8, st.world))
+    ms = matches(ask_lookup(st, atype, 8))
     if ms isa Vector && isempty(ms)
         fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
         return done(Union{})
@@ -1447,6 +1533,10 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         fault!(st, sv, :dispatch, fm, Msg("left to dispatch: ", atype))
     end
     # (a call at a function value of unknown type has no owner: left to dispatch, above)
+    if fm isa Module && !is_julias(fm)
+        asked!(st, :passed, TW._package_root(fm))
+        ms isa Vector && foreach(mm -> asked!(st, :discharged, (mm::Core.MethodMatch).method), ms)
+    end
     if fm isa Module && !is_julias(fm) && !passed(fm)
         # (a package whose check refused it: the obligation fails; a package never checked: not yet)
         refused_pkg = get(PASSED, TW._package_root(fm), true) === false
@@ -1750,7 +1840,20 @@ function note_frame!(me::CC.InferenceState, st::State)
             CC.add_edges!(st.cands, info.info)
         end
     end
-    extra === nothing || (st.tabs.reads[mi] = extra)
+    extra === nothing || (st.tabs.reads[mi] = extra; push!(frame_notes(st, me).reads, Core.svec(extra...)))
+    return nothing
+end
+# Julia's edges of an inference of a frame, complete once it is finished (`compute_edges!`): every inference of it, at
+# constants and a limited one too. A frame of a cycle rests on every frame of it (a call inside a cycle has no code
+# instance yet to name).
+function note_edges!(me::CC.InferenceState, st::State, cycleid::Int)
+    R = frame_notes(st, me).reads
+    push!(R, Core.svec(me.edges...))
+    if cycleid > 0
+        for i in cycleid:length(me.callstack)
+            me.callstack[i] === me || push!(R, CC.frame_instance(me.callstack[i]))
+        end
+    end
     return nothing
 end
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
@@ -1758,6 +1861,7 @@ function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::I
     branch_needs_bool!(me, interp.st)
     tripwire!(me, interp.st)
     note_frame!(me, interp.st)
+    # (Julia's own method goes on to the next one, with the cycle's results: the edges are noted there)
     return @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
 end
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance},
@@ -1766,8 +1870,10 @@ function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::I
     branch_needs_bool!(me, interp.st)
     tripwire!(me, interp.st)
     note_frame!(me, interp.st)
-    return @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int,
-                                   opt_cache::IdDict{_MI,Core.CodeInstance}, cycle_results::IdDict{_MI,CC.InferenceResult})
+    r = @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int,
+                                opt_cache::IdDict{_MI,Core.CodeInstance}, cycle_results::IdDict{_MI,CC.InferenceResult})
+    note_edges!(me, interp.st, cycleid)
+    return r
 end
 
 # (The frame a lookup is made for, `st.sv`, is set by every transfer function of Julia's that reaches the method table:
@@ -1908,15 +2014,15 @@ function test_answer(st::State, @nospecialize(x), @nospecialize(T))
     (T isa Type && !holds_standin(st, T)) || return Bool
     g = gen_of(st, x)
     g === nothing && return Bool
-    g <: T && return Const(true)
-    typeintersect(g, T) === Union{} && return Const(false)
+    ask_below(st, g, T) && return Const(true)
+    ask_meet(st, g, T) === Union{} && return Const(false)
     return Bool
 end
 # `A <: B`: true where every type under the bound is below `B` (the generalization a subtype, a `UnionAll` reading ∀);
 # else `Bool`
 function subtype_answer(st::State, @nospecialize(a), @nospecialize(b))
     (a isa Const && b isa Const && a.val isa Type && b.val isa Type && !holds_standin(st, b.val)) || return Bool
-    first(generalize(st, a.val)) <: b.val && return Const(true)
+    ask_below(st, first(generalize(st, a.val)), b.val) && return Const(true)
     return Bool
 end
 # `x::T`: the value narrowed to `T` at the generalization (a stand-in to a concrete type or a fresh stand-in under the
@@ -1932,16 +2038,16 @@ function assert_answer(st::State, sv, @nospecialize(x), @nospecialize(Tl))
     end
     if isstandin(st, xt)
         B = st.bound[xt]
-        B <: T && return x
-        I = typeintersect(B, T)
+        ask_below(st, B, T) && return x
+        I = ask_meet(st, B, T)
         v = narrow_to!(st, xt, I)
         v === nothing || return v
         fault!(st, sv, :notyet, Core, Msg("not yet: narrowing to ", I))
         return T
     end
     g = first(generalize(st, xt))
-    g <: T && return x
-    I = typeintersect(g, T)
+    ask_below(st, g, T) && return x
+    I = ask_meet(st, g, T)
     (I === Union{} || isconcretetype(I)) && return I
     fault!(st, sv, :notyet, Core, Msg("not yet: an assertion of ", xt, " at ", T))
     return T
@@ -1974,13 +2080,13 @@ function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     T = c.val
     xt = widenconst(x)
     if isstandin(st, xt)
-        I = typeintersect(st.bound[xt], T)
+        I = ask_meet(st, st.bound[xt], T)
         then = narrow_to!(st, xt, I)
         # (a type no stand-in stands under: no refinement, the branch is read at the stand-in)
         (then === nothing || then === Union{}) && return nothing
         return CC.Conditional(slot, then, xt)
     elseif holds_standin(st, xt)
-        I = typeintersect(first(generalize(st, xt)), T)
+        I = ask_meet(st, first(generalize(st, xt)), T)
         (I !== Union{} && isconcretetype(I)) || return nothing
         return CC.Conditional(slot, I, xt)
     end
@@ -1990,7 +2096,7 @@ function egal_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nosp
     slot = CC.ssa_def_slot(farg, sv)
     slot isa Core.SlotNumber || return nothing
     xt = widenconst(x)
-    (isstandin(st, xt) && c isa Const && Base.issingletontype(typeof(c.val)) && typeof(c.val) <: st.bound[xt]) || return nothing
+    (isstandin(st, xt) && c isa Const && Base.issingletontype(typeof(c.val)) && ask_below(st, typeof(c.val), st.bound[xt])) || return nothing
     return CC.Conditional(slot, typeof(c.val), xt)
 end
 
@@ -2107,6 +2213,10 @@ CC.bail_out_apply(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.Inf
 function CC.concrete_eval_eligible(interp::BoundsInterp, @nospecialize(f), result::CC.MethodCallResult,
                                    arginfo::CC.ArgInfo, sv::AbsIntState)
     any(a -> holds_standin_lat(interp.st, a), arginfo.argtypes) && return :none
+    # (a call whose frame made a call of no known effects, an obligation: its effects are asserted, `@assume_effects`, not
+    # proven. In a session, where the build's replacements of Base are in force, Julia never evaluates such a call for this
+    # interpreter; where an image is written it would, and a check would answer otherwise there)
+    CC.is_nonoverlayed(result.effects) || return :none
     return @invoke CC.concrete_eval_eligible(interp::AbstractInterpreter, f, result, arginfo, sv)
 end
 
@@ -2118,9 +2228,9 @@ end
 # rule, unchanged; this method adds the stand-in's case for the check's interpreter only.)
 function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     (oldtyp isa Type && newtyp isa Type) || return false
-    isstandin(st, oldtyp) && return newtyp <: st.bound[oldtyp]
+    isstandin(st, oldtyp) && return ask_below(st, newtyp, st.bound[oldtyp])
     # a type that holds a stand-in, narrowed to a type within its generalization (`v isa Vector{Int}` at `Vector{S}`)
-    return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && newtyp <: first(generalize(st, oldtyp))
+    return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && ask_below(st, newtyp, first(generalize(st, oldtyp)))
 end
 function CC.conditional_change(interp::BoundsInterp, 𝕃ᵢ::CC.AbstractLattice, currstate::CC.VarTable,
                                condt::CC.Conditional, then_or_else::Bool)
@@ -2186,7 +2296,8 @@ function owned_ci(mi::Core.MethodInstance, owner)
     return nothing
 end
 const UNREACHED = Ref(0)   # the frames the pass inferred with faults that neither walk reaches (read by the verdict), in the process
-function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[])
+# (`frames`: the frames the verdict rests on: the entry's, and those its pass inferred but for an operation's candidates)
+function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[], frames::Vector{Any} = Any[])
     out = FrameNotes()
     seen = IdSet{Any}()
     work = Any[mi]
@@ -2235,6 +2346,10 @@ function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[])
         push!(work, x)
     end
     walk!()
+    push!(frames, mi)
+    for x in st.pass
+        (x in seen || !(x in cseen)) && push!(frames, x)
+    end
     return out
 end
 
@@ -2267,12 +2382,12 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
         for m in ms
             m in checked && continue
             push!(checked, m)
-            cs = TW._served_check_signature(m, TW.check_signature(m))
+            cs = check_signature_of(m)
             sig = cs.sig
             if sig === nothing
                 push!(out, BoundsVerdict(m, nothing, :notyet,
                     [BoundsFault(:notyet, Msg("not yet: a check signature (", join(cs.unhandled, "; "), ")"), m.module, m.file, Int(m.line))],
-                    BoundsFault[], Obligation[], CallRow[], nothing, Method[]))
+                    BoundsFault[], Obligation[], CallRow[], nothing, Method[], Any[]))
                 continue
             end
             hit = get(C.verdicts, (m, sig), nothing)
@@ -2301,7 +2416,11 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
             # (the entry's own frame: its notes start empty, as the frame is inferred again)
             haskey(st.notes, mi) && delete!(st.notes, mi)
-            empty!(st.pass); empty!(st.cands)
+            empty!(st.pass); empty!(st.cands); empty!(st.loose); st.sv = nothing
+            # (an operation's method is read at the operation's types for its member where it states none of its own: the
+            # membership says which)
+            any(p -> p === Any, (Base.unwrap_unionall(m.sig)::DataType).parameters) && TW._serves_operation(m) &&
+                asked!(st, :signature, m)
             fr = nothing
             rt = try
                 fr = CC.typeinf_frame(interp, mi, false)
@@ -2313,14 +2432,17 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             end
             # what the frames the entry reaches noted, through the code's edges
             read = Method[]
-            n = reach_notes(st, mi, fr, owner, read)
+            rests = Any[]
+            n = reach_notes(st, mi, fr, owner, read, rests)
             # rule 10: the result within the declaration, at every entry (a result `Union{}`, every run raising, is within
             # it: its faults are the frames', a raise by the raise rule, open issue 340)
             drt = try CC.declared_function_result(Base.unwrap_unionall(sig).parameters[1], sig) catch; nothing end
-            if drt !== nothing && !(rt <: drt)
+            st.sv = nothing
+            if drt !== nothing && !ask_below(st, rt, drt)
                 push!(n.faults, BoundsFault(:result, Msg("returns ", rt, ", outside the declared ", drt), m.module, m.file, Int(m.line)))
             end
-            v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read)
+            v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
+                              append!(rests, st.loose))
             C.verdicts[(m, sig)] = v
             push!(out, v)
         end
@@ -2343,10 +2465,24 @@ verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notye
 const RESIDUALS = IdDict{Module,Int}()
 const PASSED = IdDict{Module,Bool}()
 const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
-function record_result!(root::Module, r::BoundsReport)
-    RESIDUALS[root] = sum(v -> length(v.residuals), r.verdicts; init = 0)
-    PASSED[root] = passes(r)
-    READ[root] = IdSet{Method}(m for v in r.verdicts for m in v.read)
+# The verdicts of a package's checked modules, by their names: a package passed where each of them did (finding 414), and
+# what its check read is what theirs did.
+const PARTS = IdDict{Module,Dict{Any,Tuple{Bool,Int,Vector{Method}}}}()
+function record_result!(M::Module, r::BoundsReport)
+    root = TW._package_root(M)
+    D = get!(() -> Dict{Any,Tuple{Bool,Int,Vector{Method}}}(), PARTS, root)
+    D[fullname(M)] = (passes(r), sum(v -> length(v.residuals), r.verdicts; init = 0), Method[m for v in r.verdicts for m in v.read])
+    PASSED[root] = all(first, values(D))
+    RESIDUALS[root] = sum(p -> p[2], values(D))
+    READ[root] = IdSet{Method}(m for p in values(D) for m in p[3])
+    return nothing
+end
+# an edit of a checked module refused: the module's pass is over
+function record_refused!(M::Module)
+    root = TW._package_root(M)
+    D = get(PARTS, root, nothing)
+    D === nothing || (p = get(D, fullname(M), nothing); p === nothing || (D[fullname(M)] = (false, p[2], p[3])))
+    PASSED[root] = false
     return nothing
 end
 read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
@@ -2357,45 +2493,42 @@ residuals_of(m::Module) = get(RESIDUALS, TW._package_root(m), 0)
 # --- the verdict kept in the package's image (open issue 327) -----------------------------------------------------------
 
 # A package's verdict is kept in its image as a binding of its root module (`__tw_bounds_check__`), and with each entry
-# what its verdict rests on. A check is a function of what it reads: the entries' code, which the image holds, and
-# - the method table, at each call the entry's own code makes (the record's rows), read at the call's generalization: one
-#   lookup per row, with the methods it found;
-# - Julia's own results of the calls it left to Julia: the code instances they were read from. One that lies in an image
-#   is kept itself, since Julia ends it where it ends; one inferred in this process is replaced by what it rests on in
-#   turn, its edges;
-# - the globals its code and that code name;
-# - other packages' passes, where it left an obligation to one.
-# The rule: **a kept verdict holds in a world where each of these answers as it did.** It is asked where a check starts
-# (`take_kept!`), never at a load. An entry whose verdict does not hold is checked again there, as the edit path checks
-# the entries a later method reaches; until then nothing of the package is passed. A package with no kept verdict (never
-# checked, or checked with a control of the measurements on) is "not yet"; one its check refused stays refused.
-struct KeptLookup
-    sig::Any
-    could::Bool                 # the lookup's mode (`could`)
-    answer::Any                 # `lookup_answer`
+# what its verdict rests on: questions, each with its answer. The rule: **a kept verdict holds in a world where each of
+# these is answered as it was.** A check is a function of the entries' code, which the image holds, and of what it reads:
+# - what its frames read, which is what Julia keeps as their edges (`note_edges!`), and the globals their sources name,
+#   which Julia finds by reading the source (`scan_new_method!`): so what is kept is complete where Julia's own
+#   invalidation is, whatever form a read has;
+# - what the engine asks of its own, noted where it is asked (`Ask`): Julia knows of none of it.
+# An edge at a stand-in is the lookup at its generalization, as the engine reads such a call. Julia's code that a verdict
+# rests on is kept itself where an image holds it, since Julia ends it where it ends; code inferred in this process is
+# replaced by what it rests on in turn. What cannot be named so makes the entry `sure = false`: it never holds.
+# It is asked where a check starts (`take_kept!`), never at a load. An entry whose verdict does not hold is checked again
+# there, as the edit path checks the entries a later method reaches; until then nothing of the package is passed. A package
+# with no kept verdict (never checked, or checked with a control of the measurements on) is "not yet"; one its check refused
+# stays refused.
+struct KeptAsk
+    kind::Symbol                # as an `Ask`'s
+    a::Any
+    b::Any
+    answer::Any
 end
 struct KeptEntry
     method::Method
     read::Vector{Method}
     residuals::Int
-    lookups::Vector{Int}        # into the package's `lookups`, `code` and `bindings`
-    code::Vector{Int}
-    bindings::Vector{Int}
-    on::Vector{Module}          # the packages whose pass it rests on, by their roots
-    sure::Bool                  # false: it rests on a result Julia keeps no code of; never held
+    rests::Vector{Int}          # into the package's `asks`
+    sure::Bool                  # false: it rests on what no question names; never held
 end
 mutable struct Kept
     passed::Bool
     entries::Vector{KeptEntry}
-    lookups::Vector{KeptLookup}
-    code::Vector{Core.CodeInstance}
-    bindings::Vector{Core.Binding}
-    index::Any                  # while it is written: a lookup, a code instance, a binding => its place, and what a
-                                # code instance made here rests on; not kept
+    asks::Vector{KeptAsk}
+    index::Any                  # while it is written: a question => its place, and what a code instance made here rests
+                                # on; not kept
 end
-Kept() = Kept(true, KeptEntry[], KeptLookup[], Core.CodeInstance[], Core.Binding[], IdDict{Any,Any}())
+Kept() = Kept(true, KeptEntry[], KeptAsk[], IdDict{Any,Any}())
 
-const KEPT_LIMIT = 60           # the engine's limit of a lookup under the bound
+const KEPT_LIMIT = 60           # the engine's limit of a lookup under the bound (its answers at a lower one follow from this)
 # the methods a lookup found, in no order, and whether they are ambiguous; `nothing`: more than its limit, whatever they are
 function lookup_answer(@nospecialize(ms))
     ms isa Vector || return nothing
@@ -2405,7 +2538,27 @@ function lookup_answer(@nospecialize(ms))
     end
     return a
 end
+# all that inference reads of a global, through its imports (Julia's own test of whether a changed binding ends code,
+# `invalidate_code_for_globalref!`), and whether it is public (a function's owner-only status, which ends code too)
+function global_answer(b::Core.Binding, world::UInt)
+    _, (ib, ip) = CC.walk_binding_partition(b, Base.lookup_binding_partition(world, b), world)
+    return (CC.abstract_eval_partition_load(nothing, ib, ip), Base.ispublic(b.globalref.mod, b.globalref.name))
+end
+function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt)
+    kind === :lookup && return lookup_answer(lookup(a, KEPT_LIMIT, world; couldmode = b::Bool))
+    kind === :code && return (@atomic :acquire (a::Core.CodeInstance).max_world) == typemax(UInt)
+    kind === :global && return global_answer(a::Core.Binding, world)
+    kind === :subtype && return a <: b
+    kind === :meet && return typeintersect(a, b)
+    kind === :signature && return check_signature_of(a::Method).sig
+    kind === :passed && return passed(a::Module)
+    kind === :discharged && return discharged(a::Method)
+    kind === :residuals && return residuals_of(a::Module) > 0
+    kind === :trusted && return CC.declared_entries_trusted(a::Core.TypeName)
+    error("no question of a kept verdict: ", kind)
+end
 function same_answer(@nospecialize(a), @nospecialize(b))
+    a isa Type && b isa Type && return a == b
     (a isa Vector{Any} && b isa Vector{Any}) || return a === b
     (length(a) == length(b) && a[1] === b[1]) || return false
     for i in 2:2:length(a)
@@ -2413,79 +2566,131 @@ function same_answer(@nospecialize(a), @nospecialize(b))
     end
     return true
 end
+check_signature_of(m::Method) = TW._served_check_signature(m, TW.check_signature(m))
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0x00
 
-put!(ix::Vector{Int}, i::Int) = (i in ix || push!(ix, i); nothing)
-function keep_lookup!(K::Kept, ix::Vector{Int}, @nospecialize(sig), could::Bool, world::UInt)
-    i = get!(K.index, (sig, could)) do
-        push!(K.lookups, KeptLookup(sig, could, lookup_answer(lookup(sig, KEPT_LIMIT, world; couldmode = could))))
-        length(K.lookups)
+# What an entry rests on, while it is collected: its questions' places, and whether they are all there
+mutable struct Rests
+    ix::BitSet
+    sure::Bool
+end
+Rests() = Rests(BitSet(), true)
+add!(R::Rests, S::Rests) = (union!(R.ix, S.ix); R.sure &= S.sure; nothing)
+function keep_ask!(K::Kept, R::Rests, world::UInt, kind::Symbol, @nospecialize(a), @nospecialize(b) = nothing)
+    i = get!(K.index, (kind, a, b)) do
+        push!(K.asks, KeptAsk(kind, a, b, answer_of(kind, a, b, world)))
+        length(K.asks)
+    end::Int
+    push!(R.ix, i)
+    return K.asks[i].answer
+end
+unsure!(R::Rests, why::Symbol, @nospecialize(x)) = (TRACE[] && trace(:unsure, (why, x)); R.sure = false; nothing)
+# (an edge whose lookup finds more methods than the limit asks nothing: its answer would never change)
+function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::Bool; edge::Bool = true)
+    if holds_standin(st, sig)
+        sig, _, could = generalized(st, sig)
+        holds_standin(st, sig) && return unsure!(R, :standin, sig)
     end
-    put!(ix, i::Int)
+    a = keep_ask!(K, R, st.world, :lookup, sig, could)
+    edge && a === nothing && unsure!(R, :limit, sig)
     return nothing
 end
-keep_in!(v::Vector, index, @nospecialize(x)) = get!(() -> (push!(v, x); length(v)), index, x)::Int
-
 # The globals a method's source names (Julia keeps no edge to them: it scans the source, `scan_new_method!`), but for
 # Julia's own methods, whose globals nothing replaces
-function keep_globals!(K::Kept, ix::Vector{Int}, @nospecialize(m))
+function keep_globals!(K::Kept, R::Rests, st::State, @nospecialize(m))
     (m isa Method && !is_julias(m.module) && isdefined(m, :source) && m.source isa CC.MaybeCompressed) || return nothing
-    v = get!(K.index, (m, :globals)) do
-        v = Int[]
-        CC.ReinferUtils.foreachgr(g -> put!(v, keep_in!(K.bindings, K.index, convert(Core.Binding, g))), CC._uncompressed_ir(m))
-        v
+    S = get!(K.index, m) do
+        S = Rests()
+        CC.ReinferUtils.foreachgr(g -> keep_ask!(K, S, st.world, :global, convert(Core.Binding, g)), CC._uncompressed_ir(m))
+        S
+    end::Rests
+    return add!(R, S)
+end
+# Julia's edges, each a question; `callee`: the callee an edge names (a code instance, or a method instance or a method,
+# where Julia had no code of it to name). The forms are those Julia's own validation at a load reads (`verify_method` in the
+# compiler's `reinfer.jl`).
+function keep_edges!(callee, K::Kept, R::Rests, st::State, es::Core.SimpleVector)
+    j = 1
+    while j <= length(es)
+        e = es[j]
+        if e isa Core.CodeInstance || e isa Core.MethodInstance
+            keep_lookup!(K, R, st, (e isa Core.CodeInstance ? CC.get_ci_mi(e) : e).specTypes, false)
+            callee(e)
+            j += 1
+        elseif e isa Core.Binding
+            keep_ask!(K, R, st.world, :global, e)
+            j += 1
+        elseif e isa Int                      # (the number of methods, the signature, a callee per method)
+            keep_lookup!(K, R, st, es[j+1], false)
+            foreach(k -> callee(es[k]), j+2:j+1+abs(e))
+            j += 2 + abs(e)
+        elseif e isa Type                     # (a signature at the method table, or an `invoke`'s and its callee)
+            keep_lookup!(K, R, st, e, false)
+            es[j+1] isa Core.MethodTable || callee(es[j+1])
+            j += 2
+        else
+            unsure!(R, :edge, e)
+            j += 1
+        end
     end
-    foreach(i -> put!(ix, i), v::Vector{Int})
     return nothing
 end
-
-# What a code instance of Julia's rests on: itself where it lies in an image; else what its edges name (the forms Julia's
-# own validation at a load reads, `verify_method` in the compiler's `reinfer.jl`), each signature a lookup of its own.
-# (lookups, code, bindings, whether it is all there)
-function code_rests!(K::Kept, ci::Core.CodeInstance, world::UInt)
+# A method, not Julia's, whose source or whose declaration asserts that its result is consistent (`@assume_effects`): Julia
+# may evaluate a call of it while it infers, and keeps no edge to what that read, a constant's changeable content among it.
+# No question names it: an entry that reads such a method is never sure.
+function asserts(K::Kept, @nospecialize(m))
+    (m isa Method && !is_julias(m.module)) || return false
+    return get!(K.index, (m, :asserts)) do
+        CC.decode_effects_override(m.purity).consistent ||
+            (isdefined(m, :source) && m.source isa CC.MaybeCompressed &&
+             any(f -> CC.decode_statement_effects_override(f).consistent, (CC._uncompressed_ir(m)::Core.CodeInfo).ssaflags))
+    end::Bool
+end
+# the same of any code under a code instance, one of an image's too
+function rests_on_assertion(K::Kept, ci::Core.CodeInstance)
+    clean = get!(() -> IdSet{Any}(), K.index, :clean)::IdSet{Any}
+    seen = Any[]
+    work = Any[ci]
+    while !isempty(work)
+        c = pop!(work)::Core.CodeInstance
+        c in clean && continue
+        push!(clean, c); push!(seen, c)
+        if asserts(K, CC.get_ci_mi(c).def)
+            foreach(x -> delete!(clean, x), seen)
+            return true
+        end
+        # (an instance names a call inside a cycle: its code is reached from the cycle's other frames, its method is not)
+        isdefined(c, :edges) && for e in c.edges
+            e isa Core.CodeInstance && push!(work, e)
+            e isa Core.MethodInstance && asserts(K, e.def) && return true
+        end
+    end
+    return false
+end
+# What a code instance of Julia's rests on: itself where it lies in an image; else what its edges name
+function code_rests!(K::Kept, st::State, ci::Core.CodeInstance)
     return get!(K.index, ci) do
-        L, C, B, sure = Int[], Int[], Int[], true
+        R = Rests()
+        rests_on_assertion(K, ci) && unsure!(R, :asserted, ci)
         seen = IdSet{Any}()
         work = Any[ci]
         while !isempty(work)
             c = pop!(work)::Core.CodeInstance
             c in seen && continue
             push!(seen, c)
-            (@atomic :acquire c.max_world) == typemax(UInt) || (sure = false; continue)
-            if in_image(c)
-                put!(C, keep_in!(K.code, K.index[:code], c))
-                continue
-            end
-            keep_lookup!(K, L, CC.get_ci_mi(c).specTypes, false, world)
-            keep_globals!(K, B, CC.get_ci_mi(c).def)
-            es = c.edges
-            j = 1
-            while j <= length(es)
-                e = es[j]
-                if e isa Core.CodeInstance
-                    push!(work, e)
-                    j += 1
-                elseif e isa Core.MethodInstance
-                    keep_lookup!(K, L, e.specTypes, false, world)
-                    j += 1
-                elseif e isa Core.Binding
-                    put!(B, keep_in!(K.bindings, K.index, e))
-                    j += 1
-                elseif e isa Int                      # (the number of methods, the signature, a callee per method)
-                    keep_lookup!(K, L, es[j+1], false, world)
-                    for k in j+2:j+1+abs(e)
-                        es[k] isa Core.CodeInstance && push!(work, es[k])
-                    end
-                    j += 2 + abs(e)
-                else                                  # (a signature at the method table, or an `invoke`'s and its callee)
-                    keep_lookup!(K, L, e, false, world)
-                    es[j+1] isa Core.CodeInstance && push!(work, es[j+1])
-                    j += 2
-                end
+            (@atomic :acquire c.max_world) == typemax(UInt) || (unsure!(R, :ended, c); continue)
+            in_image(c) && (keep_ask!(K, R, st.world, :code, c); continue)
+            mi = CC.get_ci_mi(c)
+            keep_lookup!(K, R, st, mi.specTypes, false)
+            keep_globals!(K, R, st, mi.def)
+            keep_edges!(K, R, st, c.edges) do e
+                # (a method instance: a call inside a cycle, whose code Julia ends with the callee's by a backedge on it)
+                x = e isa Core.MethodInstance ? owned_ci(e, c.owner) : e
+                x isa Core.CodeInstance && push!(work, x)
             end
         end
-        (L, C, B, sure)
-    end
+        R
+    end::Rests
 end
 
 function own_policy_code(mm::Core.MethodMatch, world::UInt)
@@ -2494,56 +2699,85 @@ function own_policy_code(mm::Core.MethodMatch, world::UInt)
     nat = Base.invoke_in_typeinf_world(Core.kwcall, (; facts), NativeInterpreter, world)
     return try Base.invoke_in_typeinf_world(CC.typeinf_ext, nat, mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end
 end
-
-function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
-    haskey(K.index, :code) || (K.index[:code] = IdDict{Any,Any}())
-    L, C, B, on, sure = Int[], Int[], Int[], Module[], true
-    foreach(m -> keep_globals!(K, B, m), v.read)
-    for row in v.record
-        gen, _, _ = under_bound(st, row.sig)
-        # (no stand-in is written: the generalization keeps none, open issue 339)
-        CC.has_standin(gen) && (sure = false; continue)
-        keep_lookup!(K, L, gen, st.tabs.generalized[row.sig][3], st.world)
-        # (a call whose every argument is a constant was typed by Julia's own inference in the engine's pass: what its
-        # callee's code rests on is read from Julia's code of the call)
-        row.kind in (:obligation, :library) && !haskey(JRT, gen) && julia_rtx(st, gen, KEPT_LIMIT)
-        ss = splits_of(gen)
-        for s in (ss isa Vector ? Any[gen; ss] : Any[gen])
-            hit = get(JRT, s, nothing)
-            hit === nothing && continue
-            sms = matches(lookup(s, KEPT_LIMIT, st.world))
-            cis = hit[5]
-            if sms isa Vector && length(cis) < length(sms)
-                # (a method of another policy than the engine's native interpreter, a trait package's: its result was read
-                # with no code instance; its own is asked for, under its own policy, as a member's check instance does)
-                cis = Any[own_policy_code(mm::Core.MethodMatch, st.world) for mm in sms]
-                all(ci -> ci isa Core.CodeInstance, cis) || (sure = false; continue)
-            end
-            for ci in cis
-                l, c, b, ok = code_rests!(K, ci, st.world)
-                foreach(i -> put!(L, i), l); foreach(i -> put!(C, i), c); foreach(i -> put!(B, i), b)
-                sure &= ok
-            end
-        end
-        if row.kind === :obligation
-            for mm in something(matches(lookup(gen, KEPT_LIMIT, st.world)), Any[])
-                R = TW._package_root((mm::Core.MethodMatch).method.module)
-                (is_julias(R) || R === st.root || R in on) || push!(on, R)
-            end
-        end
+# a result of Julia's the engine asked for (`julia_rtx`): its code
+function keep_julia!(K::Kept, R::Rests, st::State, @nospecialize(sig))
+    hit = get(JRT, sig, nothing)
+    hit === nothing && return nothing         # (more methods than the call's limit: its lookup is a question of its own)
+    ms = matches(lookup(sig, KEPT_LIMIT, st.world))
+    cis = hit[5]
+    if ms isa Vector && length(cis) < length(ms)
+        # (a method of another policy than the engine's native interpreter, a trait package's: its result was read
+        # with no code instance; its own is asked for, under its own policy, as a member's check instance does)
+        cis = Any[own_policy_code(mm::Core.MethodMatch, st.world) for mm in ms]
+        all(ci -> ci isa Core.CodeInstance, cis) || return unsure!(R, :nocode, sig)
     end
-    push!(K.entries, KeptEntry(v.method, v.read, length(v.residuals), L, C, B, on, sure))
+    foreach(ci -> add!(R, code_rests!(K, st, ci)), cis)
     return nothing
 end
 
+function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
+    R = Rests()
+    owner = OWNER[(st.world, st.root)]
+    seen = IdSet{Any}()
+    work = copy(v.rests)
+    while !isempty(work)
+        x = pop!(work)
+        x in seen && continue
+        push!(seen, x)
+        if x isa Core.MethodInstance
+            # (a frame: every inference of it in this world left its edges and the engine's questions in its notes)
+            keep_globals!(K, R, st, x.def)
+            asserts(K, x.def) && unsure!(R, :asserted, x)
+            nt = get(st.notes, x, nothing)
+            nt === nothing || append!(work, nt.reads)
+        elseif x isa Vector{Any}
+            append!(work, x)
+        elseif x isa Core.SimpleVector
+            keep_edges!(K, R, st, x) do e
+                if e isa Core.CodeInstance && e.owner !== owner
+                    add!(R, code_rests!(K, st, e))
+                elseif e isa Core.CodeInstance
+                    push!(work, CC.get_ci_mi(e), e.edges)
+                elseif e isa Core.MethodInstance
+                    push!(work, e)
+                end
+            end
+        else
+            q = x::Ask
+            if q.kind === :lookup
+                keep_lookup!(K, R, st, q.a, q.b::Bool; edge = false)
+            elseif q.kind === :julia
+                keep_julia!(K, R, st, q.a)
+            elseif (q.kind === :subtype || q.kind === :meet) && (holds_standin(st, q.a) || holds_standin(st, q.b))
+                unsure!(R, q.kind, (q.a, q.b))
+            else
+                keep_ask!(K, R, st.world, q.kind, q.a, q.b)
+            end
+        end
+    end
+    push!(K.entries, KeptEntry(v.method, v.read, length(v.residuals), collect(Int, R.ix), R.sure))
+    return nothing
+end
+
+# the entries that are methods of this world (`dispatch_status`: the method is the one its own signature selects)
+in_table(m::Method) = (m.dispatch_status & 0x01) != 0x00 || TW._method_in_table(m)
 # the entries whose verdict does not hold in the latest world
-function ended_entries(K::Kept)
+function ended_entries(K::Kept, es::Vector{KeptEntry} = K.entries)
     world = Base.get_world_counter()
-    l = Bool[same_answer(k.answer, lookup_answer(lookup(k.sig, KEPT_LIMIT, world; couldmode = k.could))) for k in K.lookups]
-    c = Bool[(@atomic :acquire ci.max_world) == typemax(UInt) for ci in K.code]
-    b = Bool[!CC.ReinferUtils.binding_was_invalidated(x) for x in K.bindings]
-    return KeptEntry[e for e in K.entries if !(e.sure && all(i -> l[i], e.lookups) && all(i -> c[i], e.code) &&
-                                               all(i -> b[i], e.bindings) && all(passed, e.on))]
+    mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
+    held = fill(0x02, length(K.asks))         # (asked once, and only where an entry rests on it)
+    function same(i::Int)
+        held[i] === 0x02 || return held[i] === 0x01
+        q = K.asks[i]
+        h = same_answer(q.answer, answer_of(q.kind, q.a, q.b, world))
+        held[i] = h
+        return h
+    end
+    return try
+        KeptEntry[e for e in es if !(e.sure && all(same, e.rests))]
+    finally
+        ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
+    end
 end
 
 # whether this check's verdict is kept: where an image is written, but not with a control of the measurements on, which
@@ -2554,42 +2788,39 @@ function kept_of(root::Module)
     r = Base.invokelatest(getglobal, root, :__tw_bounds_check__)
     return r isa Base.RefValue{Any} && r[] isa Kept ? r[]::Kept : nothing
 end
+# A verdict made while the image is written, beside what the image keeps of the package already: another checked module's
+# (a package passed where each of its checked modules did), or an edit's, whose entries replace those they were
 function mark_kept!(root::Module, K::Kept, r::BoundsReport)
     K.passed = passes(r)
     K.index = nothing
+    old = kept_of(root)
+    if old !== nothing
+        old.passed &= K.passed
+        old.passed ? replace_entries!(old, K) : (empty!(old.entries); empty!(old.asks))
+        return nothing
+    end
     try
-        if Base.invokelatest(isdefinedglobal, root, :__tw_bounds_check__)
-            (Base.invokelatest(getglobal, root, :__tw_bounds_check__)::Base.RefValue{Any})[] = K
-        else
-            Core.eval(root, :(const __tw_bounds_check__ = $(Ref{Any}(K))))
-        end
+        Core.eval(root, :(const __tw_bounds_check__ = $(Ref{Any}(K))))
     catch
         # (a root whose definition has ended: nothing is kept, and the package is "not yet" from its image)
     end
     return nothing
 end
-# an edit while the image is written: the entries checked again rest on what the new check read
-function edit_kept!(root::Module, K::Kept, r::BoundsReport)
-    old = kept_of(root)
-    old === nothing && return nothing
-    (old.passed && passes(r)) || (mark_kept!(root, Kept(), r); (kept_of(root)::Kept).passed = false; return nothing)
-    replace_entries!(old, K)
-    return nothing
-end
 function replace_entries!(old::Kept, K::Kept)
-    l, c, b = length(old.lookups), length(old.code), length(old.bindings)
-    append!(old.lookups, K.lookups); append!(old.code, K.code); append!(old.bindings, K.bindings)
+    n = length(old.asks)
+    append!(old.asks, K.asks)
     filter!(e -> !any(x -> x.method === e.method, K.entries), old.entries)
     for e in K.entries
-        push!(old.entries, KeptEntry(e.method, e.read, e.residuals, e.lookups .+ l, e.code .+ c, e.bindings .+ b, e.on, e.sure))
+        push!(old.entries, KeptEntry(e.method, e.read, e.residuals, e.rests .+ n, e.sure))
     end
     return nothing
 end
 
 # The loaded packages' kept verdicts, taken where a check starts: into the process's tables (`PASSED`, `READ`,
 # `RESIDUALS`), in the order the packages were loaded, so that a package's own dependencies are decided before it. The
-# entries whose verdict does not hold in this world are checked again in it. A package checked in this process has its
-# verdict already.
+# entries whose verdict does not hold in this world are checked again in it. What is kept changes only where they pass
+# again: a package refused is asked again at the next check, and an interrupted check leaves nothing passed. A package
+# checked in this process has its verdict already.
 const KEPT = IdDict{Module,Kept}()
 const WHY = IdDict{Module,Any}()              # why a package's kept pass does not hold, for the obligation's fault
 why_ended(fm::Module) = (w = get(WHY, TW._package_root(fm), nothing); w === nothing ? "" : w)
@@ -2601,31 +2832,32 @@ function take_kept!(root::Module)
             k = kept_of(P)
             k === nothing && continue
             # (a copy of its own: the image's object is not changed)
-            K = KEPT[P] = Kept(k.passed, copy(k.entries), copy(k.lookups), copy(k.code), copy(k.bindings), nothing)
+            K = KEPT[P] = Kept(k.passed, copy(k.entries), copy(k.asks), nothing)
         end
-        if K.passed
-            ended = ended_entries(K)
+        PASSED[P] = false                             # (nothing of it is passed until every entry's verdict holds)
+        ok = K.passed
+        if ok
+            delete!(WHY, P)
+            # (an entry replaced or deleted since is no entry in this world, and what it read is not read)
+            ended = ended_entries(K, filter(e -> in_table(e.method), K.entries))
             if !isempty(ended)
-                PASSED[P] = false                     # (nothing of it is passed until its entries are checked again)
-                world = Base.get_world_counter()
-                ms = Method[e.method for e in ended if TW._method_in_table(e.method, world)]
-                filter!(e -> !any(x -> x === e, ended), K.entries)
                 K2 = Kept()
-                r = check_bounds(P; ms, root = P, keep = K2, take = false)
-                RECHECKED[] += length(ms)
+                r = check_bounds(P; ms = Method[e.method for e in ended], root = P, keep = K2, take = false)
+                RECHECKED[] += length(ended)
                 if passes(r)
                     replace_entries!(K, K2)
                 else
-                    K.passed = false
+                    ok = false
                     f = first(Iterators.flatten(v.faults for v in r.verdicts))
                     WHY[P] = Msg(" (its image's pass does not hold with the methods loaded since, and checked again it is refused: ",
                                  f.kind, ": ", f.what, " at ", f.file, ":", f.line, ")")
                 end
             end
         end
-        PASSED[P] = K.passed
-        READ[P] = IdSet{Method}(m for e in K.entries for m in e.read)
-        RESIDUALS[P] = sum(e -> e.residuals, K.entries; init = 0)
+        es = filter(e -> in_table(e.method), K.entries)
+        READ[P] = IdSet{Method}(m for e in es for m in e.read)
+        RESIDUALS[P] = sum(e -> e.residuals, es; init = 0)
+        PASSED[P] = ok
     end
     return nothing
 end
@@ -2743,7 +2975,7 @@ function check_at_end(M::Module, mode::Int)
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
     t1 = time()
-    record_result!(TW._package_root(M), r)
+    record_result!(M, r)
     K === nothing || TW._outside_the_image(() -> mark_kept!(TW._package_root(M), K, r))
     # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)
     TW._outside_the_image(() -> record_reach!(M, r))
@@ -2769,9 +3001,10 @@ end
 function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     K = keeping() ? Kept() : nothing
     r = TW._outside_the_image(() -> check_bounds(M; ms = again, root = TW._package_root(M), keep = K))
-    K === nothing || TW._outside_the_image(() -> edit_kept!(TW._package_root(M), K, r))
+    K === nothing || kept_of(TW._package_root(M)) === nothing ||
+        TW._outside_the_image(() -> mark_kept!(TW._package_root(M), K, r))
     passes(r) && return nothing
-    PASSED[TW._package_root(M)] = false
+    record_refused!(M)
     (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || TW._mark_check!(M, false)
     if m.module !== M
         msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
