@@ -1493,11 +1493,17 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # a declared function at concrete types: its declaration where trusted, met with Julia's own result; never the callee
     tn = CC.declared_typename(kft)
     tn === nothing || asked!(st, :trusted, tn)
-    drt = (!open && tn !== nothing && isdefined(tn, :declared) && CC.declared_entries_trusted(tn)) ?
-          (try CC.declared_function_result(ft, atype) catch; nothing end) : nothing
+    drt = nothing
+    if !open && tn !== nothing && isdefined(tn, :declared) && CC.declared_entries_trusted(tn)
+        # (which signature holds the call is a question where none does, too)
+        drt = try ask_declared!(st, kft, atype); CC.declared_function_result(ft, atype) catch e
+            # (an error is no answer: the declaration is not passed over)
+            fault!(st, sv, :notyet, fm, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at the declared result of ", atype))
+            return done(Any)
+        end
+    end
     if drt !== nothing
         mark!(st, sv, :declared)
-        ask_declared!(st, kft, atype)
         if any(a -> !(a isa Core.TypeofVararg) && carries_code(st, widenconst(a)), argtypes[2:end])
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
@@ -2440,8 +2446,17 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             n = reach_notes(st, mi, fr, owner, read, rests)
             # rule 10: the result within the declaration, at every entry (a result `Union{}`, every run raising, is within
             # it: its faults are the frames', a raise by the raise rule, open issue 340)
-            drt = try CC.declared_function_result(Base.unwrap_unionall(sig).parameters[1], sig) catch; nothing end
+            # (which declared signature holds the entry is a question too, asked where none does)
             st.sv = nothing
+            drt = try
+                F = Base.unwrap_unionall(sig).parameters[1]
+                ask_declared!(st, F, sig)
+                CC.declared_function_result(F, sig)
+            catch e
+                push!(n.faults, BoundsFault(:notyet, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at the entry's declared result"),
+                                            m.module, m.file, Int(m.line)))
+                nothing
+            end
             if drt !== nothing && !ask_below(st, rt, drt)
                 push!(n.faults, BoundsFault(:result, Msg("returns ", rt, ", outside the declared ", drt), m.module, m.file, Int(m.line)))
             end
@@ -2654,6 +2669,8 @@ end
 # No question names it: an entry that reads such a method is never sure.
 function asserts(K::Kept, @nospecialize(m))
     (m isa Method && !is_julias(m.module)) || return false
+    # (a generated method: what its code asserts is not in the method, and what its generator read left no edge)
+    isdefined(m, :generator) && return true
     return get!(K.index, (m, :asserts)) do
         CC.decode_effects_override(m.purity).consistent ||
             (isdefined(m, :source) && m.source isa CC.MaybeCompressed &&
