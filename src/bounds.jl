@@ -94,7 +94,8 @@ FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[],
 # A question whose answer a verdict rests on, and which Julia's edges do not hold: the engine's own lookups (`:lookup`: the
 # signature, the mode), results of Julia's it asked for (`:julia`: the call), tests of types that name an open set
 # (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:discharged`, `:residuals`,
-# `:trusted`); in a kept verdict also Julia's code (`:code`) and a global (`:global`). `answer_of` answers each.
+# `:trusted`), and the types an operation's method is read at (`:signature`); in a kept verdict also Julia's code (`:code`),
+# a global (`:global`) and the method an `invoke` runs (`:invoke`). `answer_of` answers each.
 struct Ask
     kind::Symbol
     a::Any
@@ -2538,6 +2539,11 @@ function lookup_answer(@nospecialize(ms))
     end
     return a
 end
+# the method an `invoke` at these types runs
+function invoke_answer(@nospecialize(sig), world::UInt)
+    mm = CC._findsup(sig, nothing, world)[1]
+    return mm === nothing ? nothing : mm.method
+end
 # all that inference reads of a global, through its imports (Julia's own test of whether a changed binding ends code,
 # `invalidate_code_for_globalref!`), and whether it is public (a function's owner-only status, which ends code too)
 function global_answer(b::Core.Binding, world::UInt)
@@ -2546,6 +2552,7 @@ function global_answer(b::Core.Binding, world::UInt)
 end
 function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt)
     kind === :lookup && return lookup_answer(lookup(a, KEPT_LIMIT, world; couldmode = b::Bool))
+    kind === :invoke && return invoke_answer(a, world)
     kind === :code && return (@atomic :acquire (a::Core.CodeInstance).max_world) == typemax(UInt)
     kind === :global && return global_answer(a::Core.Binding, world)
     kind === :subtype && return a <: b
@@ -2625,8 +2632,12 @@ function keep_edges!(callee, K::Kept, R::Rests, st::State, es::Core.SimpleVector
             foreach(k -> callee(es[k]), j+2:j+1+abs(e))
             j += 2 + abs(e)
         elseif e isa Type                     # (a signature at the method table, or an `invoke`'s and its callee)
-            keep_lookup!(K, R, st, e, false)
             es[j+1] isa Core.MethodTable || callee(es[j+1])
+            if es[j+1] isa Core.MethodTable || holds_standin(st, e)
+                keep_lookup!(K, R, st, e, false)
+            else
+                keep_ask!(K, R, st.world, :invoke, e)
+            end
             j += 2
         else
             unsure!(R, :edge, e)
@@ -2760,7 +2771,8 @@ function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
 end
 
 # the entries that are methods of this world (`dispatch_status`: the method is the one its own signature selects)
-in_table(m::Method) = (m.dispatch_status & 0x01) != 0x00 || TW._method_in_table(m)
+selects_itself(m::Method) = (m.dispatch_status & CC.ReinferUtils.METHOD_SIG_LATEST_WHICH) != 0x00
+in_table(m::Method) = selects_itself(m) || TW._method_in_table(m)
 # the entries whose verdict does not hold in the latest world
 function ended_entries(K::Kept, es::Vector{KeptEntry} = K.entries)
     world = Base.get_world_counter()
@@ -2769,7 +2781,9 @@ function ended_entries(K::Kept, es::Vector{KeptEntry} = K.entries)
     function same(i::Int)
         held[i] === 0x02 || return held[i] === 0x01
         q = K.asks[i]
-        h = same_answer(q.answer, answer_of(q.kind, q.a, q.b, world))
+        # (an `invoke` at a method's own signature: Julia's own bit says whether it still runs that method)
+        h = (q.kind === :invoke && q.answer isa Method && q.a === q.answer.sig && selects_itself(q.answer)) ||
+            same_answer(q.answer, answer_of(q.kind, q.a, q.b, world))
         held[i] = h
         return h
     end
