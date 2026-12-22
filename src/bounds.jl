@@ -2362,6 +2362,7 @@ residuals_of(m::Module) = get(RESIDUALS, TW._package_root(m), 0)
 # - Julia's own results of the calls it left to Julia: the code instances they were read from. One that lies in an image
 #   is kept itself, since Julia ends it where it ends; one inferred in this process is replaced by what it rests on in
 #   turn, its edges;
+# - the globals its code and that code name;
 # - other packages' passes, where it left an obligation to one.
 # The rule: **a kept verdict holds in a world where each of these answers as it did.** It is asked where a check starts
 # (`take_kept!`), never at a load. An entry whose verdict does not hold is checked again there, as the edit path checks
@@ -2424,6 +2425,19 @@ function keep_lookup!(K::Kept, ix::Vector{Int}, @nospecialize(sig), could::Bool,
 end
 keep_in!(v::Vector, index, @nospecialize(x)) = get!(() -> (push!(v, x); length(v)), index, x)::Int
 
+# The globals a method's source names (Julia keeps no edge to them: it scans the source, `scan_new_method!`), but for
+# Julia's own methods, whose globals nothing replaces
+function keep_globals!(K::Kept, ix::Vector{Int}, @nospecialize(m))
+    (m isa Method && !is_julias(m.module) && isdefined(m, :source) && m.source isa CC.MaybeCompressed) || return nothing
+    v = get!(K.index, (m, :globals)) do
+        v = Int[]
+        CC.ReinferUtils.foreachgr(g -> put!(v, keep_in!(K.bindings, K.index, convert(Core.Binding, g))), CC._uncompressed_ir(m))
+        v
+    end
+    foreach(i -> put!(ix, i), v::Vector{Int})
+    return nothing
+end
+
 # What a code instance of Julia's rests on: itself where it lies in an image; else what its edges name (the forms Julia's
 # own validation at a load reads, `verify_method` in the compiler's `reinfer.jl`), each signature a lookup of its own.
 # (lookups, code, bindings, whether it is all there)
@@ -2442,6 +2456,7 @@ function code_rests!(K::Kept, ci::Core.CodeInstance, world::UInt)
                 continue
             end
             keep_lookup!(K, L, CC.get_ci_mi(c).specTypes, false, world)
+            keep_globals!(K, B, CC.get_ci_mi(c).def)
             es = c.edges
             j = 1
             while j <= length(es)
@@ -2482,6 +2497,7 @@ end
 function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
     haskey(K.index, :code) || (K.index[:code] = IdDict{Any,Any}())
     L, C, B, on, sure = Int[], Int[], Int[], Module[], true
+    foreach(m -> keep_globals!(K, B, m), v.read)
     for row in v.record
         gen, _, _ = under_bound(st, row.sig)
         # (no stand-in is written: the generalization keeps none, open issue 339)
@@ -2524,7 +2540,7 @@ function ended_entries(K::Kept)
     world = Base.get_world_counter()
     l = Bool[same_answer(k.answer, lookup_answer(lookup(k.sig, KEPT_LIMIT, world; couldmode = k.could))) for k in K.lookups]
     c = Bool[(@atomic :acquire ci.max_world) == typemax(UInt) for ci in K.code]
-    b = Bool[!CC.binding_was_invalidated(x) for x in K.bindings]
+    b = Bool[!CC.ReinferUtils.binding_was_invalidated(x) for x in K.bindings]
     return KeptEntry[e for e in K.entries if !(e.sure && all(i -> l[i], e.lookups) && all(i -> c[i], e.code) &&
                                                all(i -> b[i], e.bindings) && all(passed, e.on))]
 end
