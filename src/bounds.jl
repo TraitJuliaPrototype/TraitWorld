@@ -880,7 +880,7 @@ end
 # (Julia's own inference of the call at the split's types), and a split Julia types `Union{}` is read by the raise rule as a
 # call whose every run raises. The same at concrete types, at the library's function and at an open value (`sig`: the
 # generalization). Past `SPLIT_MAX` splits: not yet. (The call's own result stays Julia's over the union.)
-function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int)
+function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(sig), max_methods::Int, argtypes::Vector{Any} = NOARGS)
     ss = splits_of(sig)
     ss === nothing && return nothing
     if ss === :many
@@ -891,6 +891,7 @@ function split_raise_rule!(st::State, sv, @nospecialize(fm), @nospecialize(atype
     for s in ss
         SPLIT_READ[] += 1
         r, x = julia_rtx(st, s, max_methods)
+        argtypes === NOARGS || ((r, x) = julia_const(st, s, split_args(s, argtypes), max_methods, r, x))
         r === Union{} && raise_rule!(st, sv, fm, atype, s, x; split = true)
     end
     return nothing
@@ -1463,10 +1464,15 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # its constant where Julia folds it; the obligation's rules above hold as at any concrete call)
     all(a -> a isa Const, argtypes) && return raise_checked(interp, st, sv, dflt(), atype, fm)
     rt, exct = julia_rtx(st, atype, max_methods)
-    if any(has_constant, argtypes) && !isconcretetype(rt)
+    if !trial(:constall) && any(has_constant, argtypes) && !isconcretetype(rt)
         rt, exct = trial_constants(interp, st, sv, kft, atype, argtypes, ms, rt, exct)
     end
-    split_raise_rule!(st, sv, fm, atype, atype, max_methods)
+    if trial(:constall)
+        rt, exct = julia_const(st, atype, argtypes, max_methods, rt, exct)
+        split_raise_rule!(st, sv, fm, atype, atype, max_methods, argtypes)
+    else
+        split_raise_rule!(st, sv, fm, atype, atype, max_methods)
+    end
     return raise_checked(interp, st, sv, done(rt, exct), atype, fm)
 end
 
@@ -1499,6 +1505,48 @@ function trial_constants(interp::BoundsInterp, st::State, sv, @nospecialize(kft)
     r = widenconst(r)
     push!(CONST_ROWS, (frame_method(sv), atype, rt, r))
     trial(:constprop) || return rt, exct
+    return r, x
+end
+# FTA2_TRIAL=constall: the rule in full: Julia's result of an obligation's call is read at its types and at the constants its
+# caller knows, whatever the result at the types (a field written, `r.n = "one"`, raises by the name's constant, and its
+# result at the types, `String`, is concrete), at each split too, and at an open value (the constants of the arguments
+# that hold no stand-in). Kept per world: the signature, the arguments' lattice elements.
+const NOARGS = Any[]
+const CONSTS = Dict{UInt,IdDict{Any,Vector{Tuple{Vector{Any},Any,Any}}}}()
+const CONST_N = Ref(0)      # (the calls asked; the results inferred)
+const CONST_INF = Ref(0)
+# the arguments at a split of the call: a constant kept where the split leaves its place as it is
+function split_args(@nospecialize(s), argtypes::Vector{Any})
+    ps = (Base.unwrap_unionall(s)::DataType).parameters
+    length(ps) == length(argtypes) || return NOARGS
+    return Any[(a = argtypes[i]; has_constant(a) && widenconst(a) === ps[i]) ? argtypes[i] : ps[i] for i in eachindex(argtypes)]
+end
+# the arguments of the generalized call: its own types, and the constants of the arguments that hold no stand-in
+function gen_args(st::State, @nospecialize(gen), argtypes::Vector{Any})
+    ps = (Base.unwrap_unionall(gen)::DataType).parameters
+    length(ps) == length(argtypes) || return NOARGS
+    return Any[has_constant(argtypes[i]) && !holds(st, argtypes[i]) && widenconst(argtypes[i]) === ps[i] ? argtypes[i] :
+               Base.rewrap_unionall(ps[i], gen) for i in eachindex(argtypes)]
+end
+function julia_const(st::State, @nospecialize(sig), argtypes::Vector{Any}, maxm::Int, @nospecialize(rt), @nospecialize(exct))
+    (rt !== Union{} && any(has_constant, argtypes) && !any(a -> a isa Core.TypeofVararg, argtypes)) || return rt, exct
+    CONST_N[] += 1
+    tab = get!(() -> Vector{Tuple{Vector{Any},Any,Any}}(), get!(() -> IdDict{Any,Vector{Tuple{Vector{Any},Any,Any}}}(), CONSTS, st.world), sig)
+    for (as, r, x) in tab
+        length(as) == length(argtypes) && all(i -> as[i] === argtypes[i], eachindex(as)) && return r, x
+    end
+    ms = matches(lookup(sig, 60, st.world))
+    (ms isa Vector && length(ms) == 1) || return rt, exct
+    CONST_INF[] += 1
+    nat = NativeInterpreter(st.world)
+    r, x = try const_result(nat, ms[1]::Core.MethodMatch, argtypes) catch; (nothing, nothing) end
+    r = r === nothing ? rt : widenconst(r)
+    if r !== rt
+        push!(CONST_ROWS, (nothing, sig, rt, r))
+        r <: rt || (r = rt)
+    end
+    x === nothing && (x = exct)
+    push!(tab, (copy(argtypes), r, x))
     return r, x
 end
 function const_result(nat::NativeInterpreter, mm::Core.MethodMatch, argtypes::Vector{Any})
@@ -1590,7 +1638,13 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
                                       string(fm, "'s undeclared ", kft), " at ", atype); residual = true)
     row!(st, sv, :residual, atype)
     rt, exct = julia_rtx(st, gen, max_methods)
-    split_raise_rule!(st, sv, fm, atype, gen, max_methods)
+    if trial(:constall)
+        gargs = gen_args(st, gen, argtypes)
+        rt, exct = julia_const(st, gen, gargs, max_methods, rt, exct)
+        split_raise_rule!(st, sv, fm, atype, gen, max_methods, gargs)
+    else
+        split_raise_rule!(st, sv, fm, atype, gen, max_methods)
+    end
     # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
     isconcretetype(rt) || rt === Union{} ||
         fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", fm === nothing ? "callee that holds a stand-in" : string("undeclared ", kft),
@@ -2379,7 +2433,7 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
 end
 const MTS = Dict{UInt,Any}()
 "The verdict cache emptied, and the world's tables and the check's code with it (a fresh owner)."
-reset!() = (empty!(CACHE); empty!(OWNER); empty!(NOTES); empty!(MTS); nothing)
+reset!() = (empty!(CONSTS); empty!(CACHE); empty!(OWNER); empty!(NOTES); empty!(MTS); nothing)
 # an entry that meets a construct the engine does not handle yet is not decided: its other faults may follow from it
 verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notyet : :refused
 
@@ -2487,6 +2541,38 @@ function record_reach!(M::Module, r::BoundsReport)
     return nothing
 end
 
+# PROFILE (ne8-locate, a measurement's knob): FTA2_PROFILE=<file prefix>: the check at a module's end sampled by Julia's own
+# sampler, 1 ms, each sample a line, innermost frame first (`c:` a C frame, `c!` in no Julia code; `module.function@line`).
+# FTA2_TIMES=1: the wall time of each step of `check_at_end`.
+function profile_start()
+    ccall(:jl_profile_init, Cint, (Csize_t, UInt64), 50_000_000, UInt64(1_000_000))
+    ccall(:jl_profile_clear_data, Cvoid, ())
+    ccall(:jl_profile_start_timer, Cint, (UInt8,), 0)
+    return nothing
+end
+function profile_dump(path::String)
+    ccall(:jl_profile_stop_timer, Cvoid, ())
+    len = Int(ccall(:jl_profile_len_data, Csize_t, ()))
+    data = copy(unsafe_wrap(Array, ccall(:jl_profile_get_data, Ptr{UInt}, ()), (len,)))
+    memo = Dict{UInt,String}()
+    name(ip) = get!(memo, ip) do
+        fs = Base.StackTraces.lookup(Ptr{Cvoid}(ip))
+        join((f.from_c ? string("c:", f.func) : (li = f.linfo; li isa Core.CodeInstance && (li = li.def);
+              M = li isa Core.MethodInstance && li.def isa Method ? string(li.def.module) : basename(string(f.file));
+              string(replace(M, ";" => ","), ".", replace(string(f.func), ";" => ","), "@", basename(string(f.file)), ":", f.line)) for f in fs), ";")
+    end
+    open(path, "w") do io
+        start = 1
+        for i in 6:len
+            if data[i] == 0 && data[i-1] == 0 && data[i-2] in 1:3
+                data[i-2] == 2 || println(io, join((name(ip) for ip in data[start:i-6]), ";"))
+                start = i + 1
+            end
+        end
+    end
+    return nothing
+end
+
 # (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
 # in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
@@ -2497,6 +2583,9 @@ function check_at_end(M::Module, mode::Int)
     c0 = knob ? Base.cumulative_compile_time_ns() : (UInt64(0), UInt64(0))
     t0 = time()
     trace && ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
+    times = haskey(ENV, "FTA2_TIMES"); T = Pair{String,Float64}["process" => ccall(:jl_clock_now, Float64, ()), "start" => time()]
+    prof = get(ENV, "FTA2_PROFILE", "")
+    prof == "" || profile_start()
     # rule 10's pending list (the methods of declared functions defined while the module was open, the review of ne5, F6):
     # taken, and each judged as an entry of this check
     ms = TW.package_entries(M)
@@ -2509,11 +2598,15 @@ function check_at_end(M::Module, mode::Int)
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
     t1 = time()
+    prof == "" || profile_dump(string(prof, "-", nameof(M), ".samples"))
+    push!(T, "check" => t1, "profile dump" => time())
     record_result!(TW._package_root(M), r)
     # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)
     TW._outside_the_image(() -> record_reach!(M, r))
     lock(TW._RULE10_LOCK); try TW._PACKAGE_CHECKED[M] = true finally unlock(TW._RULE10_LOCK) end
+    push!(T, "reach" => time())
     ccall(:jl_generating_output, Cint, ()) == 0 || drop_code!()
+    push!(T, "drop" => time())
     if knob
         c1 = Base.cumulative_compile_time_ns()
         Base.cumulative_compile_timing(false)
@@ -2523,7 +2616,12 @@ function check_at_end(M::Module, mode::Int)
     end
     passes(r) && return nothing
     mode == 2 && throw(BoundsCheckError(r))
-    @warn sprint(showerror, BoundsCheckError(r))
+    msg = sprint(showerror, BoundsCheckError(r))
+    push!(T, "message" => time())
+    haskey(ENV, "FTA2_NOWARN") || @warn msg
+    push!(T, "warn" => time())
+    times && println(stderr, "[times] ", M, ": ", join((string(T[i].first, " ", round(T[i].second - T[i-1].second; digits = 2)) for i in 2:length(T)), ", "),
+                     "; at ", T[end].second)
     return nothing
 end
 
