@@ -2250,11 +2250,12 @@ passes, what each verdict rests on is added to it (`Kept`). `take`: the loaded p
 function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), root::Module = TW._package_root(M),
                       keep = nothing, take::Bool = true)
     t0 = time()
-    take && take_kept!(root)
     PROGRESS[] = get(ENV, "FTA2_PROGRESS", "") == "1"; TRACE[] = get(ENV, "FTA2_TRACE", "") == "1"
     # (the build's replacements of Base defined before the world is taken, as the present check reads them: the review
     # of ne4, D2)
     base = TW._build_base()
+    # (after them: a kept verdict is asked in the world the check reads, and they end some of Julia's code)
+    take && take_kept!(root)
     world = Base.get_world_counter()
     C = cache_of(world)
     st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root), C, nothing)
