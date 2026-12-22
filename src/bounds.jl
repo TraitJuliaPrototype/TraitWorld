@@ -1463,8 +1463,60 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     # its constant where Julia folds it; the obligation's rules above hold as at any concrete call)
     all(a -> a isa Const, argtypes) && return raise_checked(interp, st, sv, dflt(), atype, fm)
     rt, exct = julia_rtx(st, atype, max_methods)
+    if any(has_constant, argtypes) && !isconcretetype(rt)
+        rt, exct = trial_constants(interp, st, sv, kft, atype, argtypes, ms, rt, exct)
+    end
     split_raise_rule!(st, sv, fm, atype, atype, max_methods)
     return raise_checked(interp, st, sv, done(rt, exct), atype, fm)
+end
+
+# TRIAL (finding 355; branch ne8-locate, not for a merge). The obligation's result above is Julia's at the call's TYPES
+# (`julia_rtx`, keyed by the signature): what the caller knows of an argument's VALUE (a field's name, an index) is dropped,
+# so `t.names` is typed as `getproperty(::Table, ::Symbol)`, the union of the struct's fields.
+# FTA2_TRIAL=getprop: Base's default `getproperty` at a constant name is the field read it is (as at an open value).
+# FTA2_TRIAL=constprop: Julia's own constant propagation of the call, by the native interpreter, where the result at the
+# types is not concrete and one method takes the call. FTA2_TRIAL_LOG=1: a line per such call.
+const TRIAL = Ref{Any}(nothing)
+trial(x::Symbol) = (c = TRIAL[]; c === nothing && (c = TRIAL[] = Symbol.(split(get(ENV, "FTA2_TRIAL", ""), ','))); x in c)
+const CONST_ROWS = Any[]     # (caller, call, result at the types, result at the constants, changed)
+has_constant(@nospecialize(a)) = !(a isa Core.TypeofVararg) &&
+    (a isa CC.PartialStruct || (a isa Const && !Base.issingletontype(typeof(a.val)) && !(a.val isa Type)))
+function trial_constants(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any},
+                         @nospecialize(ms), @nospecialize(rt), @nospecialize(exct))
+    (ms isa Vector && length(ms) == 1) || return rt, exct
+    mm = ms[1]::Core.MethodMatch
+    if trial(:getprop) && kft === typeof(getproperty) && length(argtypes) == 3 && mm.method === default_getproperty()
+        r = CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
+        x = r === Union{} ? CC.builtin_exct(CC.typeinf_lattice(interp), getfield, argtypes[2:3], r) : exct
+        push!(CONST_ROWS, (frame_method(sv), atype, rt, r))
+        return r, x
+    end
+    trial(:constprop) || trial(:count) || return rt, exct
+    nat = NativeInterpreter(st.world)
+    res = try const_result(nat, mm, argtypes) catch e; (:raised, typeof(e)) end
+    res isa Tuple{Any,Any} && res[1] !== :raised && res[1] !== nothing || (push!(CONST_ROWS, (frame_method(sv), atype, rt, res)); return rt, exct)
+    r, x = res
+    r = widenconst(r)
+    push!(CONST_ROWS, (frame_method(sv), atype, rt, r))
+    trial(:constprop) || return rt, exct
+    return r, x
+end
+function const_result(nat::NativeInterpreter, mm::Core.MethodMatch, argtypes::Vector{Any})
+    L = CC.typeinf_lattice(nat)
+    mi = CC.specialize_method(mm)
+    cached = CC.matching_cache_argtypes(L, mi)
+    at = CC.matching_cache_argtypes(L, mi, CC.SimpleArgtypes(argtypes), cached)
+    over = falses(length(at))
+    for i in eachindex(at)
+        at[i] !== CC.argtype_by_index(cached, i) && (over[i] = true)
+    end
+    any(over) || return (nothing, nothing)
+    # (in the compiler's world, as `_julia_rt`: open issue 322)
+    res = CC.InferenceResult(mi, at, over)
+    fr = Base.invoke_in_typeinf_world(CC.InferenceState, res, :local, nat)
+    fr === nothing && return (nothing, nothing)
+    Base.invoke_in_typeinf_world(CC.typeinf, nat, fr)
+    return (res.result, res.exc_result)
 end
 
 # a call the library's machinery takes at an open value: every method Julia's lookup finds is a box's forwarder, a method
