@@ -38,13 +38,37 @@ struct BoundsFault
 end
 "A message kept as its parts (types are printed only where the report is read: printing them was 38 % of a check)."
 struct Msg
-    parts::Tuple
+    parts::Vector{Any}                    # (no tuple: its construction and comparison are compiled once, not per combination of parts)
+    Msg(@nospecialize(xs...)) = new(Any[xs...])
 end
-Msg(xs...) = Msg(xs)
-Msg(s::AbstractString) = Msg((s,))     # (the struct's own constructor would take one part as the tuple, and convert it)
 Base.string(m::Msg) = string(m.parts...)
 Base.print(io::IO, m::Msg) = foreach(x -> print(io, x), m.parts)
-Base.:(==)(a::Msg, b::Msg) = a.parts == b.parts
+function Base.:(==)(a::Msg, b::Msg)
+    length(a.parts) == length(b.parts) || return false
+    for i in eachindex(a.parts)
+        a.parts[i] === b.parts[i] || return false
+    end
+    return true
+end
+# every choice of one element per list, the first list's varying fastest (`Iterators.product` compiles its code per number
+# of lists, a call's arguments)
+function choices(ls::Vector{Any})
+    n = 1
+    for l in ls; n *= length(l::Vector{Any}); end
+    out = Vector{Any}(undef, n)
+    for j in 1:n
+        c = Vector{Any}(undef, length(ls))
+        k = j - 1
+        for i in eachindex(ls)
+            l = ls[i]::Vector{Any}
+            c[i] = l[k % length(l) + 1]
+            k = div(k, length(l))
+        end
+        out[j] = c
+    end
+    return out
+end
+
 "An obligation on another owner's code: the call's signature, at concrete types, and the method that makes it."
 struct Obligation
     sig::Any
@@ -716,7 +740,7 @@ function settled(st::State, @nospecialize(sig))
     for p in u.parameters
         p isa Union && (n *= length(Base.uniontypes(p)))
     end
-    splits = n == 1 ? Any[sig] : n <= 4 ? Any[Tuple{x...} for x in Iterators.product((p isa Union ? Base.uniontypes(p) : Any[p] for p in u.parameters)...)] : Any[sig]
+    splits = n == 1 ? Any[sig] : n <= 4 ? Any[Tuple{(x::Vector{Any})...} for x in choices(Any[p isa Union ? Vector{Any}(Base.uniontypes(p)) : Any[p] for p in u.parameters])] : Any[sig]
     for s in splits
         ms = lookup(s, 2, st.world)
         (ms isa Vector && !ambiguous(ms) && length(ms) == 1 && (ms[1]::Core.MethodMatch).fully_covers) || return false
@@ -746,7 +770,7 @@ function _splits_of(@nospecialize(sig))
         n > SPLIT_MAX && return :many
     end
     n == 1 && return nothing
-    return Any[Base.rewrap_unionall(Tuple{x...}, sig) for x in Iterators.product(ls...)]
+    return Any[Base.rewrap_unionall(Tuple{(x::Vector{Any})...}, sig) for x in choices(ls)]
 end
 # the members of a type at its unions, a tuple's elements' and a named tuple's (`nothing`: more than `SPLIT_MAX`)
 function _leaves(@nospecialize(p))
@@ -770,7 +794,7 @@ function _leaves(@nospecialize(p))
             n > SPLIT_MAX && return nothing
         end
         n == 1 && return Any[p]
-        return Any[Tuple{x...} for x in Iterators.product(ls...)]
+        return Any[Tuple{(x::Vector{Any})...} for x in choices(ls)]
     elseif p isa UnionAll && (b = p.body; b isa DataType && b.name === NT_NAME && b.parameters[2] === p.var &&
                               p.var.lb === Union{} && !(b.parameters[1] isa TypeVar))
         # (a keyword call's named tuple: `NamedTuple{K, T} where T <: Tuple{…}`, at each split of its tuple's bound)
@@ -2477,8 +2501,13 @@ const BoundsCheckError = TW.BoundsCheckError
 function show_bounds_error(io::IO, r::BoundsReport)
     print(io, "BoundsCheckError: the bounds check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
           " of ", length(r.verdicts), " methods")
-    for v in r.verdicts, f in v.faults
-        print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
+    # (FTA2_TRIAL=msg3: three faults a method, the rest counted: printing a type walks every loaded module's names)
+    k = trial(:msg3) ? 3 : typemax(Int)
+    for v in r.verdicts
+        for f in v.faults[1:min(k, end)]
+            print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
+        end
+        length(v.faults) > k && print(io, "\n  ", v.method.name, ": and ", length(v.faults) - k, " more")
     end
 end
 Base.showerror(io::IO, e::BoundsCheckError) = e.report isa BoundsReport ? show_bounds_error(io, e.report) : print(io, "BoundsCheckError")
@@ -2543,10 +2572,10 @@ function record_reach!(M::Module, r::BoundsReport)
 end
 
 # PROFILE (ne8-locate, a measurement's knob): FTA2_PROFILE=<file prefix>: the check at a module's end sampled by Julia's own
-# sampler, 1 ms, each sample a line, innermost frame first (`c:` a C frame, `c!` in no Julia code; `module.function@line`).
+# sampler, 3 ms, each sample a line, innermost frame first (`c:` a C frame, `c!` in no Julia code; `module.function@line`).
 # FTA2_TIMES=1: the wall time of each step of `check_at_end`.
 function profile_start()
-    ccall(:jl_profile_init, Cint, (Csize_t, UInt64), 50_000_000, UInt64(1_000_000))
+    ccall(:jl_profile_init, Cint, (Csize_t, UInt64), 50_000_000, UInt64(3_000_000))
     ccall(:jl_profile_clear_data, Cvoid, ())
     ccall(:jl_profile_start_timer, Cint, (UInt8,), 0)
     return nothing
@@ -2617,7 +2646,9 @@ function check_at_end(M::Module, mode::Int)
     end
     passes(r) && return nothing
     mode == 2 && throw(BoundsCheckError(r))
+    prof == "" || profile_start()
     msg = sprint(showerror, BoundsCheckError(r))
+    prof == "" || profile_dump(string(prof, "-", nameof(M), "-msg.samples"))
     push!(T, "message" => time())
     haskey(ENV, "FTA2_NOWARN") || @warn msg
     push!(T, "warn" => time())
