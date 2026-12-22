@@ -635,12 +635,15 @@ end
 # stand-in at a nested place stays where the method takes every type under its bound there, else the arm is not yet. The
 # intersection's shape is never read: Julia simplifies a variable at one covariant place away. Kept in the world's tables.
 function narrowed_arm(st::State, @nospecialize(sig), m::Method)
-    spec, why, R = get!(st.tabs.narrowed, (sig, m)) do
-        (s, w), R = noting(() -> narrowed_spec(st, sig, m), st)
-        (s, w, R)
+    hit = get(st.tabs.narrowed, (sig, m), nothing)
+    if hit === nothing
+        prev = st.sink
+        R = st.sink = Any[]
+        spec, why = try narrowed_spec(st, sig, m) finally st.sink = prev end
+        hit = st.tabs.narrowed[(sig, m)] = Tuple{Any,String,Vector{Any}}((spec, why, R))
     end
-    push!(reads_of(st), R)
-    return spec, why
+    push!(reads_of(st), hit[3])
+    return hit[1], hit[2]
 end
 function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     u = Base.unwrap_unionall(sig)
