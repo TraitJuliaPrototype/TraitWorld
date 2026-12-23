@@ -2039,11 +2039,37 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     st = interp.st
     prev = (st.allow_inner, st.reading)
     st.allow_inner = false; st.reading = nothing
-    try
-        return call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...)
+    call = try
+        call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...)
     finally
         st.allow_inner, st.reading = prev
     end
+    return CC.Future{CC.CallMeta}(in_variables, call, interp, sv)
+end
+# An arm read at a type `X` in place of a stand-in `S` runs where `S` is `X`: a type of its result that is another arm's with
+# `X` for `S` is that type (`T[]`: Julia has a method of its own for `Any[]`, whose `Vector{Any}` is `Vector{T}` there).
+function in_variables(call::CC.CallMeta, interp::BoundsInterp, sv)
+    st = interp.st
+    info = call.info isa CC.ConstCallInfo ? call.info.call : call.info
+    (call.rt isa Union && info isa CC.MethodMatchInfo && holds_standin(st, call.rt) && holds_standin(st, info.atype) && all(e -> e isa Core.CodeInstance, info.edges)) || return call
+    Cs = Base.uniontypes(call.rt)
+    out = filter(Cs) do C
+        by = [i for (i, e) in enumerate(info.edges) if any(X -> typeintersect(X, C) !== Union{}, Base.uniontypes((e::Core.CodeInstance).rettype))]
+        return holds_standin(st, C) || isempty(by) || !all(by) do i
+            sub = IdDict{Any,Any}()
+            swaps!(st, sub, info.atype, (info.results[i]::Core.MethodMatch).spec_types) || return false
+            D = try substitute(C, sub) catch; C end
+            return D !== C && any(x -> x === D, Cs)
+        end
+    end
+    return length(out) == length(Cs) ? call : CC.CallMeta(Union{out...}, call.exct, call.effects, call.info)
+end
+# (what an arm's types put in the place of a call's stand-ins, each to its stand-in; false where two have one)
+function swaps!(st::State, sub::IdDict{Any,Any}, @nospecialize(a), @nospecialize(b))
+    a === b && return true
+    a isa Type && isstandin(st, a) && return get!(sub, b, a) === a
+    (a isa DataType && b isa DataType && a.name === b.name && length(a.parameters) == length(b.parameters)) || return true
+    return all(i -> swaps!(st, sub, a.parameters[i], b.parameters[i]), eachindex(a.parameters))
 end
 function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                    @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
@@ -4488,10 +4514,10 @@ function check_at_end(M::Module, mode::Int)
     t0 = time()
     trace && ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
     # rule 10's pending list (the methods of declared functions defined while the module was open, the review of ne5, F6):
-    # taken, and each judged as an entry of this check
+    # taken, and each judged as an entry of this check (but a forwarder, which is the library's code: `bounds_entries` has none either)
     ms = bounds_entries(M)
     for m in TW._take_pending!(M)
-        any(x -> x === m, ms) || push!(ms, m)
+        any(x -> x === m, ms) || is_forwarder(m) || push!(ms, m)
     end
     K = keeping() ? Kept() : nothing
     r = try
