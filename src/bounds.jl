@@ -938,8 +938,15 @@ end
 # arguments makes the call again, at what it knows then.
 # An entry of any number of arguments is read at one of them (`check_signature`), and a tuple of it has that length: what
 # the constants make of the length (`length((1, xs...)) > 2`) holds at that number only. There no constant is known.
-sampled_count(m::Method) = (p = (Base.unwrap_unionall(m.sig)::DataType).parameters[end]; p isa Core.TypeofVararg && !(isdefined(p, :N) && p.N isa Int)) ||
-    any(v -> v.kind === :count, TW.check_signature(m).vars)
+# (wherever the signature, or a bound in it, writes a vararg: `check_signature` reads each at one element)
+sampled_count(m::Method) = writes_vararg(m.sig)
+function writes_vararg(@nospecialize(T))
+    T isa Core.TypeofVararg && return true
+    T isa TypeVar && return writes_vararg(T.ub)
+    T isa UnionAll && return writes_vararg(T.var) || writes_vararg(T.body)
+    T isa Union && return writes_vararg(T.a) || writes_vararg(T.b)
+    return T isa DataType && any(writes_vararg, T.parameters)
+end
 # `nothing` where the types say all. A lattice element that is about the caller's slots (`Conditional`, `MustAlias`) means
 # nothing in the callee: it is the value it has there (`x isa Float64` that no run fulfils is `false`), or its type.
 informs(@nospecialize(a)) = a isa Core.PartialStruct || (a isa Const && !(a.val isa Type) && !Base.issingletontype(typeof(a.val)))
@@ -2661,8 +2668,11 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
-            # (the entry's own frame: its notes start empty, as the frame is inferred again)
-            haskey(st.notes, mi) && delete!(st.notes, mi)
+            # (the entry's own frame is inferred again: its rows start empty. What it noted at another entry's constants stays,
+            # the faults and the reads: a frame between, kept under the owner, is not inferred again, and that entry's kept
+            # verdict is read from here)
+            old = get(st.notes, mi, nothing)
+            old === nothing || (st.notes[mi] = FrameNotes(old.faults, BoundsFault[], Obligation[], CallRow[], old.reads))
             empty!(st.pass); empty!(st.cands); empty!(st.loose); st.sv = nothing
             # (an operation's method is read at the operation's types for its member where it states none of its own: the
             # membership says which)
