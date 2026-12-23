@@ -1082,7 +1082,7 @@ function _written_of_form(m::Method)
             q = Base.unwrap_unionall(_upper(q))
             (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || (X = nothing; break)
             a = q.parameters[1]
-            X = _upper(a)
+            X = a isa TypeVar ? a.ub : a       # (as written: `d::X` of `Dynamic{Y}` with `Y<:X`)
         end
         X === nothing && continue
         traits[k] = X
