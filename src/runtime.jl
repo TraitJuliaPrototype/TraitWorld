@@ -37,8 +37,13 @@ _set_inputs!(@nospecialize(T), mask::UInt8) = ccall(:jl_set_input_params, Cvoid,
 "Declare `member` a member of `instance` (compiler §4.2). The caller continues with `Expr(:latestworld)`."
 function _declare!(@nospecialize(member), @nospecialize(instance), mod::Module,
                    @nospecialize(by), receiver::Symbol)
-    return ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any),
-                 member, instance, mod, by, receiver)
+    before = Base.get_world_counter()
+    en = ccall(:jl_declare_membership, Any, (Any, Any, Any, Any, Any),
+               member, instance, mod, by, receiver)
+    # the runtime reported the ambiguities; the calls that a method loses to another without one (traits §6.3)
+    refusal = _runtime_site(_named_parts_at_membership!, member, instance, mod, en, before)
+    refusal === nothing || error(refusal::String)
+    return en
 end
 
 "`_declare!` where a refusal (a cycle, another instance, strict mode's ambiguity) is an `ImplementError`."

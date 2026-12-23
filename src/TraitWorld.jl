@@ -36,7 +36,7 @@ const _BOUNDS_COMPILED = let id = Base.PkgId(@__MODULE__)
         (Base.record_compiletime_preference(id.uuid, "bounds_engine");
          get(Base.get_preferences(id.uuid), "bounds_engine", false) === true)
 end
-export BoundsCheckError
+export BoundsCheckError, NamedPartError
 
 # Intersections All{X, Y, …} (traits §3.6): Core does not export the name, and the library does,
 # so a module that also uses DataAPI's `All` qualifies one of them (open issue 148)
@@ -48,6 +48,7 @@ end
 include("contract.jl")
 include("runtime.jl")
 include("errors.jl")
+include("namedparts.jl")
 include("ownership.jl")
 include("dynamic.jl")
 include("compiled.jl")
@@ -98,6 +99,9 @@ precompile(_report_at_load!, (Base.PkgId,))
 precompile(_report_endings!, (Vector{Any},))
 precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package load (gate n75)
 precompile(_ambiguities_load_hook!, (Base.PkgId,))
+precompile(_named_parts_load_hook!, (Base.PkgId,))
+precompile(_named_parts_at_load!, ())
+precompile(_named_parts_pending!, (Vector{Any},))
 precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
@@ -160,6 +164,11 @@ function __init__()
     # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
     _callback_once!(_residuals_load_hook!)
     _callback_once!(_ambiguities_load_hook!)
+    # the named parts that packages loaded together hide (traits §6.3): from the memberships after the library's own
+    # (what the library's own build looked at is not this process's)
+    foreach(empty!, (_TWINS, _NAMED_SEEN, _NAMED_PENDING, _NAMED_IMAGE_METHODS))
+    _NAMED_CURSOR[] = Int(ccall(:jl_activated_memberships_count, Csize_t, ()))
+    _callback_once!(_named_parts_load_hook!)
 end
 
 # `__init__` installs: run again, it adds no second callback or hint. Julia runs it where a process loads the library

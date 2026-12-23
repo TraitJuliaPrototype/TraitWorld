@@ -497,7 +497,8 @@ function _definition_hook(m::Method, after::Bool)
         _definition_checks(m, after)
         return nothing
     catch e
-        (e isa _CheckError || e isa PirateError || e isa PackageCheckError || e isa BoundsCheckError) || rethrow()
+        (e isa _CheckError || e isa PirateError || e isa PackageCheckError || e isa BoundsCheckError ||
+         e isa NamedPartError) || rethrow()
         return e
     end
 end
@@ -513,6 +514,7 @@ function _definition_checks(m::Method, after::Bool)
             _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
             _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
             _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
+            _named_parts_needed(m) && _runtime_site(_named_parts_after, m)           # a type a method names loses its calls to another (traits §6.3)
             _check_bounded(m)
         end
     end
@@ -521,6 +523,7 @@ function _definition_checks(m::Method, after::Bool)
     # a `where` variable only a `Callable`'s inputs name, used as a value (traits §9): read where the signature names
     # `Callable`, through a run-time site by intent (it reads the method's code)
     _mentions_callable(m.sig) && _runtime_site(_check_callable_unbound, m)
+    _named_parts_asked_before(m) && _runtime_site(_named_parts_before, m)   # strict mode: a type a method names would lose its calls (traits §6.3)
     _strict_on_definition(m, false)      # strict mode: a pirate that would win at a fact (traits §12.3)
     try
         _check_membership_calls(m)
@@ -677,6 +680,7 @@ end
 # with a warning (traits §5.10, §5.11); strict mode's winning pirates too (lowering §13).
 function _image_methods_hook(ms::Vector{Any}, pkg::String)
     _ambiguities_pending!(ms)            # rule 17: reported after the load
+    _named_parts_pending!(ms)            # and the types these methods' unions name that lose their calls (traits §6.3)
     drop = Any[]
     for m in ms
         m isa Method || continue
@@ -723,6 +727,8 @@ function _module_end_hook(m::Module)
         throw(ImplementError(X.name.wrapper, S.name.wrapper,
             "$kind $(S.name.name) <: $(X.name.name) needs `@implement $(X.name.name) $(S.name.name)` before the end of module $m"))
     end
+    # what its methods and memberships hide of a type another method names, where no later method decided it (traits §6.3)
+    haskey(_NAMED_PENDING, m) && _runtime_site(_named_parts_at_end, m)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
     # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)
