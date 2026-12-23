@@ -2674,7 +2674,7 @@ function assumed_call(interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}
         return done(t)
     end
     n = frame_notes(st, sv)
-    q = Any[t, text, ft, kft, fm, (length(n.faults), length(n.residuals), length(n.obligations), length(n.record), length(n.consts), length(n.linked))]
+    q = Any[t, text, ft, kft, fm, (length(n.faults), length(n.residuals), length(n.obligations), length(n.record), length(n.consts), length(n.linked), length(n.reads))]
     from = length(st.pass) + 1
     call = CC.abstract_call(interp, CC.ArgInfo(nothing, args), CC.StmtInfo(true, false), sv, max_methods)::CC.Future
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
@@ -2700,9 +2700,9 @@ function assumed_call(interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}
             fault!(st, sv, :result, fm, Msg("an assumption that holds at no type: the call returns ", widenconst(call.rt), ": ", text))
         end
         if given === nothing
-            # (what the call was asked for is no part of the verdict)
+            # (what the call was asked is no part of the verdict, which no later method of `f` ends)
             es = Any[]; CC.add_edges!(es, call.info); dropped!(st, es, from)
-            foreach((v, k) -> length(v) > k && resize!(v, k), (n.residuals, n.obligations, n.record, n.consts, n.linked), at[2:end])
+            foreach((v, k) -> length(v) > k && resize!(v, k), (n.residuals, n.obligations, n.record, n.consts, n.linked, n.reads), at[2:end])
         end
         why = isempty(fs) ? Msg("its result is known as ", widenconst(call.rt)) : fs[1].what
         fault!(st, sv, :residual, fm, Msg("assumes ", text, ": ", why); residual = true)
