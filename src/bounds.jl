@@ -1756,6 +1756,13 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
             m === Union{} || (drt = m)
         end
         row!(st, sv, :declared, atype)
+        # (Julia's own method behind the declaration is checked by no pass: the raise rule, as at an undeclared function)
+        if is_julias(fm)
+            known = known_args(st, argtypes)
+            split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
+            jrt, exct, by = julia_known(st, atype, known, max_methods)
+            jrt === Union{} && raise_rule!(st, sv, fm, atype, atype, exct, by)
+        end
         return done(drt)
     end
     # another owner's undeclared function (Julia's, the library's, another package's)
@@ -2161,7 +2168,22 @@ function CC.abstract_invoke(interp::BoundsInterp, arginfo::CC.ArgInfo, si::CC.St
         fault!(st, sv, :notyet, nothing, "not yet: invoke at an open value")
         return done(Any)
     end
-    return @invoke CC.abstract_invoke(interp::AbstractInterpreter, arginfo, si, sv)
+    call = @invoke CC.abstract_invoke(interp::AbstractInterpreter, arginfo, si, sv)
+    # another owner's method: the raise rule (finding 451)
+    return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        st.sv = sv
+        fm = length(arginfo.argtypes) > 1 ? fn_module(widenconst(arginfo.argtypes[2])) : nothing
+        if call.rt === Union{} && !(fm isa Module && within(fm, st.root))
+            es = Base.uniontypes(call.exct)
+            at = Msg("an invoke of ", fm, "'s method: ", CC.argtypes_to_type(arginfo.argtypes))
+            if any(E -> E isa Type && E !== Union{} && E <: MethodError, es)
+                fault!(st, sv, :nomethod, fm, Msg("every run raises a MethodError (no method takes a call inside it): ", at))
+            elseif any(E -> E isa Type && MethodError <: E, es)
+                fault!(st, sv, :notyet, fm, Msg("not yet: every run raises, and Julia's exception type ", call.exct, " does not tell why: ", at))
+            end
+        end
+        return call
+    end
 end
 
 # ------------------------------------------------------------------------- transfer function 2: the table of builtins
