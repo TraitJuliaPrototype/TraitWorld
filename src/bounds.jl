@@ -1220,13 +1220,18 @@ function _raise_kind(st::State, @nospecialize(callee), depth::Int)
     end
     return isempty(ks) ? :unknown : _combine_raises(ks)
 end
-# what a call's inference at constants says of why a method of it raises: `:types` where Julia made none, or it returns
+# what a call's inference at constants says of why a method of it raises: `:types` where Julia made none, or it returns;
+# `:evaluated` where Julia ran the method at its constants, and it raised
 function const_raise_kind(st::State, @nospecialize(info), mi::Core.MethodInstance, depth::Int)
     info isa CC.ConstCallInfo || return :types
     k = :types
     for r in info.results
         r === nothing && continue
-        r isa CC.ConstPropResult || return :unknown         # (an evaluation's)
+        if r isa CC.ConcreteResult
+            CC.get_ci_mi(r.edge) === mi && !isdefined(r, :result) && return :evaluated
+            continue
+        end
+        r isa CC.ConstPropResult || return :unknown
         c = r.result
         (c.linfo === mi && c.result === Union{}) || continue
         es = Base.uniontypes(widenconst(CC.ignorelimited(c.exc_result)))
@@ -1254,6 +1259,19 @@ function split_raise_kind(st::State, @nospecialize(info), depth::Int)
     end
     return :none
 end
+# a method of a statement's call that Julia ran at constants: its inference at them, or `nothing` where they are not read back
+function evaluated_callee(st::State, fr::CC.InferenceState, x::Expr, mi::Core.MethodInstance)
+    known = Any[]
+    for a in x.args
+        push!(known, a isa Core.SSAValue ? fr.ssavaluetypes[a.id] : a isa QuoteNode ? Const(a.value) :
+            a isa GlobalRef ? (isdefinedglobal(a.mod, a.name) && isconst(a.mod, a.name) ? Const(getglobal(a.mod, a.name)) : Any) :
+            !(a isa Core.SlotNumber) ? (a isa Expr ? Any : Const(a)) :
+            a.id <= length(fr.result.argtypes) && !any(y -> y isa Expr && y.head === :(=) && y.args[1] == a, fr.src.code) ?
+                fr.result.argtypes[a.id] : Any)
+    end
+    all(a -> a isa Const, known) || return nothing
+    return known_callee(known_interp(st, mi), mi, known)
+end
 function stmt_raise_kind(st::State, fr::CC.InferenceState, pc::Int, @nospecialize(x), depth::Int)
     (x isa Expr && x.head === :call) || return :unknown
     g = x.args[1]
@@ -1272,6 +1290,7 @@ function stmt_raise_kind(st::State, fr::CC.InferenceState, pc::Int, @nospecializ
         for mm in r.matches
             mi = CC.specialize_method(mm::Core.MethodMatch)
             k = const_raise_kind(st, cinfo, mi, depth)
+            k === :evaluated && (k = (c = evaluated_callee(st, fr, x, mi)) === nothing ? :unknown : raise_kind(st, c, depth + 1))
             push!(ks, k === :types ? raise_kind(st, mi, depth + 1) : k)
         end
     end
