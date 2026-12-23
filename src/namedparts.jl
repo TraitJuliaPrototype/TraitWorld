@@ -373,9 +373,9 @@ function _image_methods_seen!(ms::Vector{Any})
         ft = ps[1]
         if ft !== last
             last = ft
-            asks = ft !== typeof(Core.implements) && !isempty(_methods_at_sets(ft))
+            asks = (ft !== typeof(Core.implements) && !isempty(_methods_at_sets(ft)))::Bool
             f = _function_of_method(m)
-            scoped = ft !== typeof(Core.implements) && f !== nothing && f in _AMBIG_SCOPED
+            scoped = (ft !== typeof(Core.implements) && f !== nothing && f in _AMBIG_SCOPED)::Bool
         end
         asks && push!(_NAMED_IMAGE_METHODS, m)
         (scoped && !_own_type_argument(m, ps)) || continue
@@ -396,7 +396,7 @@ function _named_parts_at_load!()
         none = false
         for m in ms                        # (each function's together)
             ft = _function_type(m)
-            ft === last || (last = ft; none = isempty(_twins_of(ft)))
+            ft === last || (last = ft; none = isempty(_twins_of(ft))::Bool)
             none && continue
             for r in _named_parts_of(m, world)
                 push!(rs, r); push!(by, nothing)

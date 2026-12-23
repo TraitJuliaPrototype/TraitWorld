@@ -695,8 +695,7 @@ function _image_methods_hook(ms::Vector{Any}, pkg::String)
     for m in _strict_image_refusals(ms)
         m in drop || push!(drop, m)
     end
-    filter!(r -> !(r[2] in drop), twice)
-    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice)
+    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice, drop)
     return drop
 end
 

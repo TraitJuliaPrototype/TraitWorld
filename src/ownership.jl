@@ -374,7 +374,10 @@ function _own_type_argument(m::Method, ps::Core.SimpleVector)
     end
     return false
 end
-function _warn_replaced_breakers(rs::Vector{Tuple{Method,Method}})
+# (`drop`: the image's methods left inactive, which replace nothing)
+function _warn_replaced_breakers(rs::Vector{Tuple{Method,Method}}, drop::Vector{Any})
+    rs = Tuple{Method,Method}[r for r in rs if !(r[2] in drop)]
+    isempty(rs) && return nothing
     at(x) = string(_owner_name(_package_root(x.module)), " (", basename(string(x.file)), ":", x.line, ")")
     @warn "two packages define one method that the later does not own; the later's is in force (traits §12.2):\n  " *
         join([string(_callform(m.sig), " of ", at(m), " replaces that of ", at(old)) for (old, m) in rs], "\n  ") *
