@@ -105,7 +105,7 @@ _is_membership_mark(m::Method) = m.name === MARK_NAME
 
 """
 A deleted mark takes back its membership (traits §5.13): the trait and the member from the mark's signature,
-a variable bounded by a `Union` one membership per type, as the declaration made them (lowering §3).
+a variable that is the whole member one membership per type of its `Union`, as the declaration made them (lowering §3).
 """
 function _delete_marked_membership(m::Method)
     _is_membership_mark(m) || return nothing
@@ -123,12 +123,10 @@ function _delete_marked_membership(m::Method)
     return nothing
 end
 function _delete_marked!(mod::Module, @nospecialize(X), @nospecialize(body), tvs::Vector{Any})
-    for i in 1:length(tvs)
-        tv = tvs[i]::TypeVar
-        tv.ub isa Union || continue
-        rest = Any[tvs[j] for j in 1:length(tvs) if j != i]
-        for t in Base.uniontypes(tv.ub)
-            _delete_marked!(mod, _subst_tv(X, tv, t), body === tv ? t : _subst_tv(body, tv, t), rest)
+    if body isa TypeVar && body.ub isa Union
+        rest = Any[tvs[j] for j in 1:length(tvs) if tvs[j] !== body]
+        for t in Base.uniontypes(body.ub)
+            _delete_marked!(mod, _subst_tv(X, body, t), t, rest)
         end
         return nothing
     end
@@ -162,24 +160,25 @@ function _implement_caught!(mod::Module, traits::Vector{Any}, @nospecialize(body
 end
 
 
-# The member's pattern from its body and its `where` variables. A variable bounded by a `Union`
-# declares one membership per type of the union (lowering §3):
-# `@implement BoundedText I where {I <: Base.BitInteger}`.
+# The member's pattern from its body and its `where` variables. A variable alone is no pattern: where it is the whole
+# member and bounded by a `Union`, it declares one membership per type of the union (lowering §3):
+# `@implement BoundedText I where {I <: Base.BitInteger}`. Inside a pattern the variable keeps its bound:
+# `Vector{T} where {T <: Union{AbstractFloat, Int}}` names `Vector{Float64}`, which `Vector{AbstractFloat}` does not.
 function _implement_vars!(mod::Module, traits::Vector{Any}, @nospecialize(body), tvs::Vector{Any},
                           by::Union{Nothing,Symbol}, block)
-    k = nothing
-    for i in 1:length(tvs)              # loops here: Base's `findfirst` and a filtered collect over `Vector{Any}` (W-167)
-        (tvs[i]::TypeVar).ub isa Union && (k = i; break)
-    end
-    if k !== nothing
-        tv = tvs[k]::TypeVar
-        rest = Any[]
-        for i in 1:length(tvs)
-            i == k || push!(rest, tvs[i])
+    if body isa TypeVar && body.ub isa Union
+        rest = Any[]                    # (a loop: Base's filtered collect over `Vector{Any}`, W-167)
+        for tv in tvs
+            tv === body || push!(rest, tv)
         end
-        for t in Base.uniontypes(tv.ub)
-            b = body === tv ? t : _subst_tv(body, tv, t)
-            _implement_vars!(mod, Any[_subst_tv(X, tv, t) for X in traits], b, rest, by, block)
+        parts = Base.uniontypes(body.ub)
+        for t in parts, X in traits     # `P{T} T` at an abstract type names a set per subtype, which no membership says
+            isconcretetype(t) || _subst_tv(X, body, t) === X ||
+                throw(ArgumentError(_runtime_site(string, "@implement ", X, " ", body, ": the trait is at the member's own type, which is one membership per type, and ",
+                                                  t, " in the bound of ", body, " is no concrete type")::String))
+        end
+        for t in parts
+            _implement_vars!(mod, Any[_subst_tv(X, body, t) for X in traits], t, rest, by, block)
         end
         return nothing
     end

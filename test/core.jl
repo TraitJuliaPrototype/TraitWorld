@@ -312,6 +312,44 @@ btext(x::Integer) = string(x)
     @test nbt(Int8) == 1 && nbt(Int16) == 1
 end
 
+## a variable inside the member's pattern keeps its bound: every type the pattern names is a member (finding 525)
+module UB
+using TraitWorld, Test
+@trait Q; @trait R; @trait P{T}
+struct RA; end; struct RB; end
+@implement R RA
+@implement Q Vector{T} where {T <: Union{AbstractFloat, Int}}
+@implement Q Pair{T,T} where {T <: Union{AbstractFloat, Int}}
+@implement Q Dict{K,V} where {K <: Union{Symbol, AbstractString}, V <: Union{AbstractFloat, Int}}
+@implement Q Set{T} where {T <: Union{R, Int}}
+@implement P{T} Vector{T} where {T <: Union{AbstractFloat, Int}}
+f(::Q) = 1; f(::Any) = 2
+@testset "a union in a bound inside a pattern" begin
+    @test Vector{Float64} <: Q && Vector{Int} <: Q && Vector{AbstractFloat} <: Q && Vector{Union{Float32,Int}} <: Q
+    @test !(Vector{String} <: Q) && !(Vector{Integer} <: Q) && f(Float32[]) == 1 && f(String[]) == 2
+    @test Pair{Float64,Float64} <: Q && !(Pair{Float64,Int} <: Q)
+    @test Dict{String,Float32} <: Q && !(Dict{Int,Int} <: Q)
+    @test Set{RA} <: Q && Set{Int} <: Q && !(Set{RB} <: Q)
+    @test Vector{Float64} <: P{Float64} && !(Vector{Float64} <: P{AbstractFloat}) && !(Vector{Float64} <: P{Int})
+    # the whole member is a variable: the trait at the member's own type is not said at an abstract part
+    @test_throws ArgumentError @implement P{T} T where {T <: Union{AbstractFloat, Int}}
+    @implement P{T} T where {T <: Union{Int8, Int16}}
+    @test Int8 <: P{Int8} && !(Int8 <: P{Int16})
+    delete_membership(Q, Vector{T} where {T <: Union{AbstractFloat, Int}})
+end
+@test !(Vector{Float64} <: Q) && !(Vector{Int} <: Q)
+
+## a membership that widens a checked operation's result within the declared set is accepted (finding 558)
+@trait Q2; struct A; v::Int; end; struct B; v::Float64; end; struct S1; u::Union{A,B}; end
+@implement Q2 A
+idq(x::Q2) = x; idq(x) = A(1)
+@trait Src begin; pick(::Self)::Q2; end
+pick(s::S1) = idq(s.u)
+@implement Src S1
+@implement Q2 B
+@test pick(S1(B(2.5))).v === 2.5
+end
+
 ## intersections All{X, Y} (traits §3.6), where the build has them (W-107)
 if isdefined(Core, :All)
     @trait IShape begin

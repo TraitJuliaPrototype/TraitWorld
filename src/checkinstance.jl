@@ -185,7 +185,7 @@ function _judge_ended!(@nospecialize(kind), @nospecialize(cause), old::Core.Code
         declared isa Type || continue
         new = _runtime_site(_check_instance, sig, world)
         new isa Core.CodeInstance || continue
-        within = _check_within(new, declared)
+        within = _runtime_site(_check_within, new, declared)::Bool   # in the world of the membership just declared, which the caller's precedes
         within && (delete!(_CHECK_WARNED, sig); continue)
         _check_within(old, declared) || continue          # an old fault, reported when it began
         what = length(new.edges) == 3 ? "infers its result as $(new.rettype), outside the declared $declared" :
