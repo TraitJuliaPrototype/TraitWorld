@@ -409,9 +409,9 @@ The entries of a module (the implementation plan §3.1): the methods of its expo
 its methods of other packages' functions, the methods that serve an operation for its members. `own`: only the methods
 of `M` itself, not of its submodules (a module's mode does not cover its submodules, compiler §2.7).
 """
-function package_entries(M::Module; own::Bool = false)
+function package_entries(M::Module; own::Bool = false, methods = _package_methods(M))
     out = Method[]
-    for (m, kind) in _package_methods(M)
+    for (m, kind) in methods
         own && m.module !== M && continue
         if kind in (:public, :foreign)
             push!(out, m)
@@ -1209,7 +1209,7 @@ function _package_check_edit(m::Method)
     for M in owners
         mode = _module_mode(M)
         mode == 0 && continue
-        entries = package_entries(M; own = true)
+        entries = @static(_BOUNDS_COMPILED ? Bounds.use_bounds() : false) ? Bounds.bounds_entries(M; own = true) : package_entries(M; own = true)
         again = Method[]
         m.module === M && m in entries && push!(again, m)
         R = get(_ENTRY_REACH, M, nothing)
