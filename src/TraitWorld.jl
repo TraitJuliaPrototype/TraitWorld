@@ -101,7 +101,7 @@ precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package lo
 precompile(_ambiguities_load_hook!, (Base.PkgId,))
 precompile(_named_parts_load_hook!, (Base.PkgId,))
 precompile(_named_parts_at_load!, ())
-precompile(_named_parts_pending!, (Vector{Any},))
+precompile(_image_methods_seen!, (Vector{Any},))
 precompile(_named_parts_after, (Method,))          # at a definition, and at a membership
 precompile(_named_parts_at_membership!, (Any, Any, Module, Any, UInt))
 precompile(_named_parts_at_end, (Module,))
@@ -113,6 +113,8 @@ precompile(iterate, (Vector{_Twin}, Int))
 precompile(push!, (Vector{_Twin}, _Twin))
 precompile(getproperty, (_Twin, Symbol))
 precompile(_Twin, (Method, Type))
+precompile(_replaced_breaker, (Method, UInt))
+precompile(_own_type_argument, (Method, Core.SimpleVector))
 precompile(_breaks_tie, (Method, UInt))            # a method that breaks a tie is no pirate (traits §12.2)
 precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
 precompile(_residuals_load_hook!, (Base.PkgId,))

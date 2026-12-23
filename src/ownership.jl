@@ -356,20 +356,23 @@ _world_before(m::Method) = (w = m.primary_world; w == typemax(UInt) || w <= 1 ? 
 _no_pirate(m::Method, world::UInt = _world_before(m)) = _owned_or_julia(m) || _runtime_site(_breaks_tie, m, world)::Bool
 
 # Two packages that each break one tie: the image loaded last replaces the other's method, at the same signature. Said at
-# the load, before the image's methods are activated: neither owns the call, and no code need rest on it for its answer to change.
-function _replaced_breakers(ms::Vector{Any})
-    out = Tuple{Method,Method}[]
-    world = Base.get_world_counter()
-    for m in ms
-        (m isa Method && !_is_membership_method(m)) || continue
-        f = _function_of_method(m)
-        (f !== nothing && f in _AMBIG_SCOPED) || continue
-        old = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), m.sig, nothing, world)
-        (old isa Method && old !== m && _same_signature(old.sig, m.sig)) || continue
-        _package_root(old.module) === _package_root(m.module) && continue
-        _owned_or_julia(m) || push!(out, (old, m))
+# the load, before the image's methods are activated: neither owns the call, and no code need rest on it for its answer to
+# change. Whether `m`, of an image not yet activated, does so to another package's method: that method, or `nothing`.
+function _replaced_breaker(m::Method, world::UInt)
+    old = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), m.sig, nothing, world)
+    (old isa Method && old !== m && _same_signature(old.sig, m.sig)) || return nothing
+    _package_root(old.module) === _package_root(m.module) && return nothing
+    return _owned_or_julia(m) ? nothing : old
+end
+# whether an argument's type is of the method's own module: its owner's method, quick, and enough for most
+function _own_type_argument(m::Method, ps::Core.SimpleVector)
+    for i in 2:length(ps)
+        p = ps[i]
+        p isa TypeVar && (p = getfield(p, :ub))
+        while p isa UnionAll; p = getfield(p, :body); end
+        p isa DataType && getfield(getfield(p, :name), :module) === m.module && return true
     end
-    return out
+    return false
 end
 function _warn_replaced_breakers(rs::Vector{Tuple{Method,Method}})
     at(x) = string(_owner_name(_package_root(x.module)), " (", basename(string(x.file)), ":", x.line, ")")

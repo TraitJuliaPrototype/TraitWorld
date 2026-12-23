@@ -680,9 +680,7 @@ end
 # with a warning (traits §5.10, §5.11); strict mode's winning pirates too (lowering §13).
 function _image_methods_hook(ms::Vector{Any}, pkg::String)
     _ambiguities_pending!(ms)            # rule 17: reported after the load
-    _named_parts_pending!(ms)            # and the types these methods' unions name that lose their calls (traits §6.3)
-    twice = _replaced_breakers(ms)       # two packages' methods at one signature (traits §12.2)
-    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice)
+    _image_methods_seen!(ms)             # the named parts these methods hide (traits §6.3), and another package's method replaced (§12.2)
     drop = Any[]
     for m in ms
         m isa Method || continue

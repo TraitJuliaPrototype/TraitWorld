@@ -76,18 +76,39 @@ function _twins_of(@nospecialize(ft))
     lock(_NAMED_LOCK)
     try
         n, v = get(_TWINS, key, (0, _NO_TWINS))
-        n == length(ms) && return v
-        v = copy(v)
-        for i in n+1:length(ms)
-            u = ms[i]::Method
-            c = _method_twin(u)
-            c === nothing || push!(v, _Twin(u, c))
+        if n != length(ms)
+            v = copy(v)
+            for i in n+1:length(ms)
+                u = ms[i]::Method
+                c = _method_twin(u)
+                c === nothing || push!(v, _Twin(u, c))
+            end
+            _TWINS[key] = (length(ms), v)
         end
-        _TWINS[key] = (length(ms), v)
-        return v
+        return isempty(v) || key !== _TYPE_NAME ? v : _constructors_twins(ft, v)
     finally
         unlock(_NAMED_LOCK)
     end
+end
+# of all constructors' twins, those a constructor of the type in `ft` can meet
+const _TYPE_NAME = (Base.unwrap_unionall(Type)::DataType).name
+function _constructed_name(@nospecialize(ft))
+    ps = getfield(Base.unwrap_unionall(ft)::DataType, :parameters)
+    length(ps) == 1 || return nothing
+    x = Base.unwrap_unionall(ps[1])
+    return x isa DataType && !istrait(x) ? getfield(x, :name) : nothing          # (`Type{T}` with `T` open: every type's)
+end
+function _constructors_twins(@nospecialize(ft), v::Vector{_Twin})
+    a = _constructed_name(ft)
+    a === nothing && return v
+    out = _NO_TWINS
+    for t in v
+        b = _constructed_name(_function_type(t.u))
+        (b === nothing || b === a) || continue
+        out === _NO_TWINS && (out = _Twin[])
+        push!(out, t)
+    end
+    return out
 end
 
 _sig_before(@nospecialize(a), @nospecialize(b)) = ccall(:jl_type_morespecific, Cint, (Any, Any), a, b) != 0
@@ -336,12 +357,32 @@ end
 # memberships images activated
 const _NAMED_IMAGE_METHODS = Method[]
 const _NAMED_CURSOR = Ref(0)
-function _named_parts_pending!(ms::Vector{Any})
+# The image hook's walk over an image's methods, each function's together, so a function is asked about once: those the
+# report asks about after the load are kept; a method that replaces another package's is said now (traits §12.2).
+function _image_methods_seen!(ms::Vector{Any})
+    last = nothing
+    asks = scoped = false
+    twice = Tuple{Method,Method}[]
+    world = Base.get_world_counter()
     for m in ms
         m isa Method || continue
-        ft = _function_type(m)
-        ft === nothing || isempty(_methods_at_sets(ft)) || push!(_NAMED_IMAGE_METHODS, m)
+        s = getfield(m, :sig)
+        while s isa UnionAll; s = getfield(s, :body); end
+        ps = getfield(s::DataType, :parameters)
+        isempty(ps) && continue
+        ft = ps[1]
+        if ft !== last
+            last = ft
+            asks = ft !== typeof(Core.implements) && !isempty(_methods_at_sets(ft))
+            f = _function_of_method(m)
+            scoped = ft !== typeof(Core.implements) && f !== nothing && f in _AMBIG_SCOPED
+        end
+        asks && push!(_NAMED_IMAGE_METHODS, m)
+        (scoped && !_own_type_argument(m, ps)) || continue
+        old = _replaced_breaker(m, world)
+        old === nothing || push!(twice, (old, m))
     end
+    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice)
     return nothing
 end
 
@@ -352,8 +393,12 @@ function _named_parts_at_load!()
         ms = copy(_NAMED_IMAGE_METHODS)
         empty!(_NAMED_IMAGE_METHODS)
         world = Base.get_world_counter()
-        for m in ms
-            (isempty(_twins_of(_function_type(m)))) && continue
+        last = nothing
+        none = false
+        for m in ms                        # (each function's together)
+            ft = _function_type(m)
+            ft === last || (last = ft; none = isempty(_twins_of(ft)))
+            none && continue
             for r in _named_parts_of(m, world)
                 push!(rs, r); push!(by, nothing)
             end
