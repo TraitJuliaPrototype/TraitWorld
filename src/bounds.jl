@@ -2087,6 +2087,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     if open && control(:library) && within(fm, TW) && !within(fm, TW.BaseTraits)
         return dflt(; allow = true)
     end
+    kft === typeof(TW.assumed) && length(argtypes) >= 4 && return assumed_call(interp, st, sv, argtypes, max_methods)
     # a callee that holds a stand-in and names no owner (the review of ne4, A1): another owner's rules under the bound
     if open && callee_unknown(st, kft)
         mark!(st, sv, :unknown)
@@ -2253,9 +2254,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     if drt !== nothing
         mark!(st, sv, :declared)
         fm isa Module && !is_julias(fm) && asked!(st, :residuals, TW._package_root(fm))
-        if fm isa Module && !is_julias(fm) && residuals_of(fm) > 0
-            fault!(st, sv, :notyet, fm, Msg("not yet: a declared function whose package rests on Julia's code (its residuals carried up): ", atype))
-        end
+        fm isa Module && !is_julias(fm) && residuals_of(fm) > 0 &&
+            fault!(st, sv, :residual, fm, Msg("rests on what ", TW._package_root(fm), "'s check rests on, at ", atype); residual = true)
         ms = ask_lookup(st, atype, 8)
         ms isa Vector && !covers_bound(ms) && !quiet &&
             fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes: ", atype))
@@ -2478,6 +2478,7 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
     readable(st, sv, ms) || return fallback("")
     cs = frame_notes(st, sv).consts
     n = length(cs)
+    from = length(st.pass) + 1
     call = reader(kft)::CC.Future
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
         st.sv = sv
@@ -2491,13 +2492,15 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
         f === nothing && call.rt === Union{} && !raises && !any(e -> e isa Core.MethodInstance && owned_ci(e, interp.owner) === nothing, es) && (f = Msg("it raises at the stand-in and may return under the bound"))
         TRACE[] && trace(:read, (CC.frame_instance(sv).def, kft, call.rt, f))
         f === nothing && return clean(call)::CC.CallMeta
-        # (what it read is no part of the caller's verdict, as an operation's candidates are none)
-        push_edges!(st.cands, es)
+        dropped!(st, es, from)
         resize!(cs, n)
         r = fallback(Msg("; read, ", f))::CC.Future
         return r[]
     end
 end
+# What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
+# the frames it inferred from the pass's `from`th on (a loop's first round leaves some that no edge names)
+dropped!(st::State, es::Vector{Any}, from::Int) = (push_edges!(st.cands, es); append!(st.cands, @view st.pass[min(from, end + 1):end]); nothing)
 # the first fault of the frames that `es` reach, or `nothing`; a frame in progress is the caller's own cycle: what it notes
 # is its caller's too
 function first_fault(st::State, sv, owner, es::Vector{Any})
@@ -2645,6 +2648,74 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
         end
     end
     return call
+end
+
+# An assumed call, `@assume f(args…)::T` (assume.jl): asked as the call it is; where the check settles it with a `T`, the
+# assumption is not needed. Else its result is a `T`, asserted when it runs, and what the assumption says is not asked: whose
+# code `f` is, what its result is, whether it has a method at every type. Not among it, and a fault as at any call: code the
+# call is given that no check read, an argument that leaves the call to dispatch, a call that raises whatever its types.
+const ASSUMED_KINDS = (:nomethod, :openvalue, :generated)
+function assumed_call(interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, max_methods::Int)
+    mark!(st, sv, :assumed)
+    st.marking = false
+    X, site, args = argtypes[2], argtypes[3], argtypes[4:end]
+    t = X isa Const ? X.val : (t = widenconst(X); t isa DataType && t.name === Type.body.name ? t.parameters[1] : nothing)
+    ft = CC.argtypes_to_type(args)
+    kft = (u = Base.unwrap_unionall(ft); u isa DataType && !isempty(u.parameters) ? u.parameters[1] : Any)
+    kft === typeof(Core.kwcall) && length(u.parameters) >= 3 && (kft = u.parameters[3])
+    text = site isa Const && site.val isa TW.AssumptionSite ? site.val.text : "@assume"
+    if !(t isa Type) || Base.has_free_typevars(t) || args[1] isa Core.TypeofVararg
+        fault!(st, sv, :notyet, TW, Msg("not yet: an assumption whose type or function is not known: ", text))
+        return done(Any)
+    end
+    fm = fn_module(kft)
+    if within(fm, st.root)
+        fault!(st, sv, :assumed, fm, Msg("an assumption about the module's own function, which the check reads (declare its result): ", text))
+        return done(t)
+    end
+    n = frame_notes(st, sv)
+    q = Any[t, text, ft, kft, fm, (length(n.faults), length(n.residuals), length(n.obligations), length(n.record), length(n.consts), length(n.linked))]
+    from = length(st.pass) + 1
+    call = CC.abstract_call(interp, CC.ArgInfo(nothing, args), CC.StmtInfo(true, false), sv, max_methods)::CC.Future
+    return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        st.sv = sv
+        local n = frame_notes(st, sv)
+        local t, text, ft, kft, fm, at = q
+        fs = n.faults[at[1]+1:end]
+        if isempty(fs) && ask_below(st, widenconst(call.rt), t)
+            row!(st, sv, :assumed_settled, ft)
+            return call
+        end
+        given = first_given(st, kft, args)
+        whole = holds_standin(st, ft)
+        keep = filter(f -> given !== nothing ? !(f.kind in ASSUMED_KINDS) : !whole && f.kind === :dispatch, fs)
+        # (every run raises; a callee that is a value of no known function; an argument of no known type)
+        call.rt === Union{} && append!(keep, fs)
+        (fm === nothing || callee_unknown(st, kft)) && append!(keep, isempty(fs) ? [BoundsFault(:openvalue, Msg("an assumption about a function that is not known: ", text), nothing, place(sv)...)] : fs)
+        resize!(n.faults, at[1]); append!(n.faults, unique(keep))
+        for a in args[2:end]
+            whole && leaves_dispatch(st, a) && fault!(st, sv, :dispatch, fm, Msg("an assumed call left to dispatch at an argument of type ", widenconst(Base.unwrapva(a)), ": ", text))
+        end
+        if ask_meet(st, holds_standin(st, t) ? first(generalize(st, t)) : t, widenconst(call.rt)) === Union{} && call.rt !== Union{}
+            fault!(st, sv, :result, fm, Msg("an assumption that holds at no type: the call returns ", widenconst(call.rt), ": ", text))
+        end
+        if given === nothing
+            # (what the call was asked for is no part of the verdict)
+            es = Any[]; CC.add_edges!(es, call.info); dropped!(st, es, from)
+            foreach((v, k) -> length(v) > k && resize!(v, k), (n.residuals, n.obligations, n.record, n.consts, n.linked), at[2:end])
+        end
+        why = isempty(fs) ? Msg("its result is known as ", widenconst(call.rt)) : fs[1].what
+        fault!(st, sv, :residual, fm, Msg("assumes ", text, ": ", why); residual = true)
+        row!(st, sv, :assumed, ft)
+        return CC.CallMeta(call.rt === Union{} ? Union{} : t, Any, CC.Effects(), given === nothing ? CC.NoCallInfo() : call.info)
+    end
+end
+# an argument of no known type: neither a value's own type, an open one, nor one known by its trait
+function leaves_dispatch(st::State, @nospecialize(a))
+    a isa Core.TypeofVararg && return true
+    t = widenconst(a)
+    (a isa Const || holds(st, a) || known_by_set(st, a) || (t isa DataType && t.name === Type.body.name)) && return false
+    return !all(isconcretetype, Base.uniontypes(t))
 end
 
 # a branch needs a `Bool` (traits §14.1): in the module's own code, a condition typed by anything wider is a fault
@@ -4321,6 +4392,30 @@ function show_bounds_error(io::IO, r::BoundsReport)
         print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
     end
 end
+# the assumptions the verdicts rest on (`@assume`), and those the check does not need: each where it is written
+function assumed_places(r::BoundsReport)
+    at(kind) = unique(Any[(c.method, c.pc) for v in r.verdicts for c in v.record if c.kind === kind])
+    used = at(:assumed)
+    return used, filter(x -> !(x in used), at(:assumed_settled))
+end
+function assumed_text((m, pc))
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    ss = pc <= length(code) ? TW._sites_in(code[pc]) : TW.AssumptionSite[]
+    return isempty(ss) ? string(m.name, " (", m.file, ":", m.line, ")") : string(ss[1].text, " (", ss[1].file, ":", ss[1].line, ")")
+end
+function Base.show(io::IO, ::MIME"text/plain", r::BoundsReport)
+    used, idle = assumed_places(r)
+    carried = passes(r) ? count(a -> !within(a.mod, r.mod), TW.assumptions(r.mod)) : 0
+    if passes(r)
+        n = length(used) + carried
+        print(io, r.mod, ": fully typed", n == 0 ? "" : string(", given ", n, " assumption", n == 1 ? "" : "s"),
+              carried == 0 ? "" : string(" (", carried, " of the packages it uses)"), "; ", length(r.verdicts), " entries")
+    else
+        show_bounds_error(io, r)
+    end
+    foreach(x -> print(io, "\n  assumed: ", assumed_text(x)), used)
+    foreach(x -> print(io, "\n  not needed, the check settles the call: @assume ", assumed_text(x)), idle)
+end
 Base.showerror(io::IO, e::BoundsCheckError) = e.report isa BoundsReport ? show_bounds_error(io, e.report) : print(io, "BoundsCheckError")
 
 # At a module's end and while an image is written, the check's code is not recorded for the image, and at the check's end
@@ -4418,6 +4513,8 @@ function check_at_end(M::Module, mode::Int)
                 " s, of which compiling ", round((c1[1] - c0[1]) / 1e9; digits = 2), " s (recompiling ",
                 round((c1[2] - c0[2]) / 1e9; digits = 2), " s); the drop ", round(time() - t1; digits = 2), " s")
     end
+    idle = last(assumed_places(r))
+    isempty(idle) || @warn string(M, ": assumptions the check does not need (it settles the call): ", join(assumed_text.(idle), "; "))
     passes(r) && return nothing
     mode == 2 && throw(BoundsCheckError(r))
     @warn sprint(showerror, BoundsCheckError(r))

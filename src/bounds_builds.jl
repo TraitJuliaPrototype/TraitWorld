@@ -97,7 +97,7 @@ function calls_out(v::BoundsVerdict, world::UInt)
     add(@nospecialize(s)) = any(x -> x === s, out) || push!(out, s)
     foreach(o -> add(o.sig), v.obligations)
     for r in v.record
-        if r.kind === :residual
+        if r.kind === :residual || r.kind === :assumed
             add(r.sig)
         elseif r.kind === :declared || r.kind === :library || r.kind === :own
             F = (Base.unwrap_unionall(r.sig)::DataType).parameters[1]

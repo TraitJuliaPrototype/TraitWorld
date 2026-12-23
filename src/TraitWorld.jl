@@ -77,6 +77,7 @@ include("surface.jl")
 include("package.jl")
 include("recordshadow.jl")
 include("composing.jl")
+include("assume.jl")
 @static if _BOUNDS_COMPILED
     include("bounds.jl")
 end
