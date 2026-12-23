@@ -747,6 +747,8 @@ function _module_end_hook(m::Module)
         end
         # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
         _net_on() && _runtime_site(_second_net_at_end, m)
+        # where an image is written, the checks kept for a session's next call go with the end's (traits §14.1)
+        ccall(:jl_generating_output, Cint, ()) == 0 || _runtime_site(_drop_kept_checks!)
         # and any code at a stand-in the end's checks left in Julia's caches goes with them (traits §14.1; T-194)
         _runtime_site(_drop_standin_code!)
     end
