@@ -973,6 +973,15 @@ function some_method(st::State, @nospecialize(atype))
     return !(ms isa Vector && isempty(ms))
 end
 
+# a call at a value known by its trait and no more: some method takes it at every member (each split of its unions)
+function covers_set!(st::State, sv, @nospecialize(fm), @nospecialize(atype))
+    covered(@nospecialize(s)) = (ms = ask_lookup(st, s, 60); !(ms isa Vector) || covers_bound(ms))
+    covered(atype) && return nothing
+    ss = splits_of(atype)
+    ss isa Vector && all(covered, ss) && return nothing
+    return fault!(st, sv, :nomethod, fm, Msg("no method for some member of a trait: ", atype))
+end
+
 # Julia's own result of a call it infers (plain, in the session's cache): the check never reads the callee. Typed as Julia
 # types the call: where more methods may take it than Julia's limit for the call (`max_methods`, the function's or the
 # module's override, else the interpreter's), Julia's answer is `Any` and no method is inferred; else each method at the
@@ -2048,6 +2057,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     end
     inner(rule::Symbol) = dflt(; allow = true)
     reader(@nospecialize(f)) = dflt(arginfo, atype, read_si(si); read = f)
+    # (Julia's own split of an operation's call over its members: the call it is a part of has been asked, and has the
+    # contract's result)
+    get(kws, :operation, true) || return inner(:declared)
     argtypes = arginfo.argtypes
     u = Base.unwrap_unionall(atype)
     (u isa DataType && !isempty(u.parameters)) || return dflt()
@@ -2120,8 +2132,11 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             return dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si))
         end
         # at concrete types a call no method takes raises
-        any(a -> !(a isa Core.TypeofVararg) && known_by_set(st, a) && !is_box(a), argtypes[2:end]) ||
+        if any(a -> !(a isa Core.TypeofVararg) && known_by_set(st, a) && !is_box(a), argtypes[2:end])
+            covers_set!(st, sv, fm, atype)
+        else
             some_method(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
+        end
         return dflt(arginfo, atype, read_si(si))
     end
     # whether a member forwards the trait: a default body serves those that do not (the method of one that does is the other's)
@@ -2270,6 +2285,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     if !quiet && !settled(st, atype) && !any(p -> known_by_set(st, p) || is_box(p), u.parameters[2:end])
         fault!(st, sv, :dispatch, fm, Msg("left to dispatch: ", atype))
     end
+    !quiet && any(p -> known_by_set(st, p) && !is_box(p), u.parameters[2:end]) && covers_set!(st, sv, fm, atype)
     # a test by methods runs none of them: at a box it is not the same at every member, as at an open value
     if isfn(kft, BY_METHODS_FNS)
         !quiet && any(a -> !(a isa Core.TypeofVararg) && names_box(widenconst(a)), argtypes[2:end]) &&
