@@ -1714,8 +1714,10 @@ end
 function given_code(st::State, @nospecialize(t))
     h = get(st.tabs.given, t, nothing)
     if h === nothing
-        out = Any[]
-        _, R = noting(() -> _given!(out, st, t, 0), st)
+        # (no closure over the type: each type would be a closure type of its own, compiled at its first call)
+        prev, out, R = st.sink, Any[], Any[]
+        st.sink = R
+        try _given!(out, st, t, 0) finally st.sink = prev end
         h = st.tabs.given[t] = (out, R)
     end
     isempty(h[2]) || push!(reads_of(st), h[2])
@@ -1735,9 +1737,9 @@ function _given!(out::Vector{Any}, st::State, @nospecialize(t), d::Int)
         return
     end
     if !is_julias(t.name.module) && (t <: Function || (isconcretetype(t) && !isstandin(st, t) && callable(st, t)))
-        any(x -> x === t, out) || push!(out, t)
+        push!(out, t)
     end
-    foreach(q -> _given!(out, st, q, d + 1), t.parameters)
+    for q in t.parameters; _given!(out, st, q, d + 1); end
     return
 end
 callable(st::State, @nospecialize(t)) = (ms = matches(ask_lookup(st, Tuple{t, Vararg{Any}}, 60)); !(ms isa Vector && isempty(ms)))
@@ -1749,7 +1751,8 @@ function names(@nospecialize(t), @nospecialize(g), d::Int = 0)
     t isa UnionAll && return names(t.body, g, d + 1)
     t isa DataType || return false
     g isa DataType && g.name === Type.body.name && t.name !== g.name && t === g.parameters[1] && return true
-    return any(q -> names(q, g, d + 1), t.parameters)
+    for q in t.parameters; names(q, g, d + 1) && return true; end
+    return false
 end
 names_box(@nospecialize(t), d::Int = 0) = d < 8 && (t isa Union ? names_box(t.a, d + 1) || names_box(t.b, d + 1) : t isa UnionAll ? names_box(t.body, d + 1) :
     t isa DataType && (t.name === DYNAMIC || any(q -> names_box(q, d + 1), t.parameters)))
@@ -1830,15 +1833,27 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         return nothing
     end
     for g in given
-        any(r -> any(c -> c === g || (c isa DataType && c.name === Type.body.name && names(g, c)), r.called), rs) && continue
+        reached(rs, g) && continue
         t = widenconst(rt)
         (all(r -> r.keeps_none, rs) && (names(t, g) || !holds_unseen(t))) && continue
         # (a callable struct as a value: an argument beside it that names its type is where it is kept)
-        !(g <: Function) && g.name !== Type.body.name && count(a -> !(a isa Core.TypeofVararg) && names(widenconst(a), g), argtypes) > 1 && continue
+        !(g <: Function) && g.name !== Type.body.name && named_by(argtypes, g) > 1 && continue
         fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", kft, " may keep ", g, " and run it later, where no check asks for it (call it from the module's own code): ", atype))
         return nothing
     end
     return nothing
+end
+# whether the code reached calls the function (or the type) given; how many of the arguments' types name it
+function reached(rs::Vector{Reach}, @nospecialize(g))
+    for r in rs, c in r.called
+        (c === g || (c isa DataType && c.name === Type.body.name && names(g, c))) && return true
+    end
+    return false
+end
+function named_by(argtypes, @nospecialize(g))
+    n = 0
+    for a in argtypes; n += !(a isa Core.TypeofVararg) && names(widenconst(a), g); end
+    return n
 end
 # whether a check read every method of a function: whatever it is called at, what runs is read
 function wholly_read(st::State, @nospecialize(g))
