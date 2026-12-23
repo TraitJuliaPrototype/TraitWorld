@@ -19,12 +19,13 @@ end
 # the box's type parameter for a declared argument type, or nothing where the argument is not at a trait:
 # a trait or an intersection; a kept-form union `Union{Dynamic{<:X}, Compiled{<:X}}` (a forwarded method)
 function _box_trait(@nospecialize(p))
-    p isa TypeVar && (p = p.ub)
+    p = _upper(p)
     if p isa Union
         for c in Base.uniontypes(p)
+            c = _upper(c)
             u = Base.unwrap_unionall(c)
             if u isa DataType && u.name === Base.unwrap_unionall(Dynamic).name && c isa UnionAll
-                return c.var.ub
+                return _upper(c.var)
             end
         end
         return nothing
@@ -32,25 +33,44 @@ function _box_trait(@nospecialize(p))
     return _trait_of(p)
 end
 
-# a free variable's stand-in: the first of a few common concrete types its bounds allow
+# a free variable's stand-in: the first of a few common concrete types its bounds allow, else a bound that is concrete
+# (both bounds are types: a bound that names another variable has it at its stand-in, `box_signature`)
 const _STAND_INS = (Float64, Int, Symbol, String)
-function _stand_in(v::TypeVar, @nospecialize(ub))
+function _stand_in(@nospecialize(lb), @nospecialize(ub))
+    (lb isa Type && ub isa Type) || return nothing
     for T in _STAND_INS
-        (v.lb <: T && T <: ub) && return T
+        (lb <: T && T <: ub) && return T
     end
-    return ub isa Type && isconcretetype(ub) ? ub : nothing
+    isconcretetype(ub) && lb <: ub && return ub
+    return isconcretetype(lb) && lb <: ub ? lb : nothing
 end
 # a trait with open parameters, closed at a stand-in where its bounds allow (the reading needs a concrete box)
 function _close_params(@nospecialize(X))
     while X isa UnionAll
-        T = _stand_in(X.var, X.var.ub)
+        T = _stand_in(X.var.lb, X.var.ub)
         T === nothing && return nothing
         X = X{T}
     end
     return X
 end
 _substv(@nospecialize(t), v::TypeVar, @nospecialize(x)) =
-    t === v ? x : t isa Core.TypeofVararg ? t : (try (UnionAll(v, t)){x} catch; t end)
+    t === v ? x : t isa Type && Base.has_free_typevars(t) && _names_var(t, v) ? (try (UnionAll(v, t)){x} catch; t end) : t
+function _names_var(@nospecialize(t), v::TypeVar)       # whether `v` itself is free in `t` (one that only bounds such a variable is not)
+    for w in _free_vars(t)       # erasing.jl
+        w === v && return true
+    end
+    return false
+end
+
+# whether `v` is the type of one argument, and occurs in no other
+function _types_one_only(v::TypeVar, ps)
+    _types_one(v, ps) || return false       # erasing.jl
+    for i in 1:length(ps)
+        p = ps[i]
+        p !== v && _names_var(p, v) && return false
+    end
+    return true
+end
 
 """
     box_signature(m::Method) -> Type or nothing
@@ -70,10 +90,11 @@ function box_signature(m::Method)
     ps = collect(sig.parameters)
     vals = Any[]
     for v in vars
-        ub = v.ub
+        # (an untyped argument whose variable is above another, `y::Z` with `Z>:S`, takes every value: it is read untyped)
+        lb, ub = v.ub === Any && _types_one_only(v, ps) ? Union{} : v.lb, v.ub
         for k in 1:length(vals)        # by index: Base's `zip` and `enumerate` over a `Vector{Any}` are code outside the deep class (W-167)
             w, x = vars[k], vals[k]
-            ub = ub isa Type || ub isa TypeVar ? _substv(ub, w, x) : ub
+            lb, ub = _substv(lb, w, x), _substv(ub, w, x)
         end
         X = _box_trait(ub)
         val = if X !== nothing
@@ -81,7 +102,7 @@ function box_signature(m::Method)
             Xc === nothing && return nothing
             try Dynamic{Xc} catch; return nothing end
         else
-            T = _stand_in(v, ub)
+            T = _stand_in(lb, ub)
             T === nothing && return nothing
             T
         end

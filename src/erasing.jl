@@ -155,7 +155,7 @@ function _expand_definition(argdata::Core.SimpleVector, code::Core.CodeInfo, mod
         via = nothing
         if T isa TypeVar && _svec_index(T, tvars) !== nothing
             via = T
-            T = T.ub
+            T = _upper(T)                 # (`S<:X, X<:Tr`: the trait its chain of bounds ends at)
         end
         X = _erasing_trait(T)
         X === nothing && continue
@@ -166,13 +166,15 @@ function _expand_definition(argdata::Core.SimpleVector, code::Core.CodeInfo, mod
     # the method as written, at the kept forms: an argument's type, or a `where` variable's bound
     katypes = Any[atypes...]
     ktvars = Any[tvars...]
+    _detach_plain!(katypes, ktvars, tvars, vias)
     for (k, i) in enumerate(pos)
         v = vias[k]
         if v === nothing
             katypes[i] = _kept_forms(fatypes[i] === atypes[i] ? traits[k] : atypes[i])
         else
-            # the variable as it stands now (an earlier replacement may have rebuilt it), with its bound replaced
-            vi = _svec_index(v, tvars)::Int
+            # the variable at its chain's end, whose bound the trait is, as it stands now (an earlier replacement may have
+            # rebuilt it), with that bound replaced: the variables below it keep their links
+            vi = _svec_index(_chain_end(v), tvars)::Int
             cur = ktvars[vi]::TypeVar
             X = traits[k]
             X = foldl((t, j) -> ktvars[j] === tvars[j] ? t : _subst(t, tvars[j]::TypeVar, ktvars[j]), eachindex(ktvars); init = X)
@@ -277,7 +279,18 @@ end
 # `T{F}(f::F)`): the call fixes it to the member's type, which the box is not.
 function _box_formable(@nospecialize(X), i::Int, @nospecialize(via), atypes)
     others = _others_vars(atypes, i)
-    via isa TypeVar && any(v -> v === via, others) && return false
+    if via isa TypeVar
+        any(v -> v === via, others) && return false
+        # a variable with a lower bound (`Int<:S<:X`, `S>:T`) lies above that type, which the box's type does not; and one
+        # below a variable that another argument fixes (`v::Vector{T}, x::S` with `S<:T`) is a member of that type
+        v = via
+        while true
+            v.lb === Union{} || return false
+            v.ub isa TypeVar || break
+            v = v.ub
+            _limits_below(v, atypes) && return false
+        end
+    end
     for C in _components(X)      # classify.jl
         _is_callable(C) || continue
         for v in _free_vars(C)
@@ -286,6 +299,49 @@ function _box_formable(@nospecialize(X), i::Int, @nospecialize(via), atypes)
     end
     via isa TypeVar && any(v -> v === via, _free_vars(X)) && return false
     return true
+end
+# the last variable of a chain of bounds (`X` of `S<:X, X<:Tr`)
+function _chain_end(v::TypeVar)
+    while v.ub isa TypeVar
+        v = v.ub
+    end
+    return v
+end
+# Whether the arguments fix the variable `v`, so that what lies under it is under one type: it occurs in an invariant
+# position, in a tuple or a vararg, or types two arguments (Julia's rule of the diagonal). Where it types one argument, or
+# none, `S<:v` asks of `S` what `v`'s own bound does.
+function _limits_below(v::TypeVar, atypes)
+    n = 0
+    vs = TypeVar[]
+    for t in atypes
+        if t === v
+            n += 1
+        elseif t isa TypeVar
+            _collect_bounds!(vs, t)
+        else
+            _collect_vars_deep!(vs, t)
+        end
+    end
+    n > 1 && return true
+    for w in vs
+        w === v && return true
+    end
+    return false
+end
+# An argument that takes its value as it is (its variable occurs elsewhere) may share a chain with one that is boxed
+# (`x::S, y::R, z::Vector{R}` with `S<:X, R<:X, X<:Tr`): its variable is put at the chain's bound itself, the same
+# signature, before the chain's end is put at the kept forms.
+function _detach_plain!(katypes::Vector{Any}, ktvars::Vector{Any}, tvars::Core.SimpleVector, vias::Vector{Any})
+    atypes = copy(katypes)
+    for j in 1:length(tvars)
+        w = tvars[j]::TypeVar
+        w.ub isa TypeVar && !any(v -> v === w, vias) || continue
+        any(v -> v isa TypeVar && _chain_end(v) === _chain_end(w), vias) || continue
+        any(t -> t === w, atypes) || _limits_below(w, atypes) || continue
+        cur = ktvars[j]::TypeVar
+        _replace_var!(katypes, ktvars, cur, TypeVar(cur.name, cur.lb, _upper(cur)))
+    end
+    return nothing
 end
 # `old` replaced by `new` in the argument types and the variables' bounds; a variable whose bound names `old` is
 # rebuilt, and replaced in turn
@@ -309,19 +365,41 @@ function _others_vars(atypes, i::Int)
     others = TypeVar[]
     for j in 1:length(atypes)
         j == i && continue
-        _collect_vars_deep!(others, atypes[j])
+        t = atypes[j]
+        if t isa TypeVar && t.ub === Any && _types_one(t, atypes)
+            # an untyped argument whose variable is above another (`y::Z` with `Z>:S`) takes every value: it fixes nothing
+            any(w -> w === t, others) || push!(others, t)
+        else
+            _collect_vars_deep!(others, t)
+        end
     end
     return others
 end
+function _types_one(v::TypeVar, atypes)       # whether `v` is the type of one argument (by index: W-167)
+    n = 0
+    for j in 1:length(atypes)
+        atypes[j] === v && (n += 1)
+    end
+    return n == 1
+end
 _is_callable(@nospecialize(C)) = (u = Base.unwrap_unionall(C); u isa DataType && u.name === Base.unwrap_unionall(Core.Callable).name)
-# the variables of `t`, with those their bounds name
+# the variables of `t`, with those their bounds name; a variable that is only another's upper bound (`X` of `S<:X`) is
+# none of them, as `S` does not fix it, and the bounds of its own are read
 function _collect_vars_deep!(vs, @nospecialize(t))
     for v in _free_vars(t)
         any(w -> w === v, vs) && continue
         push!(vs, v)
-        _collect_vars_deep!(vs, v.ub); _collect_vars_deep!(vs, v.lb)
+        _collect_bounds!(vs, v)
     end
     return vs
+end
+function _collect_bounds!(vs, v::TypeVar)
+    while true
+        _collect_vars_deep!(vs, v.lb)
+        v.ub isa TypeVar || break
+        v = v.ub
+    end
+    return _collect_vars_deep!(vs, v.ub)
 end
 
 # the free variables of `t`: those no `UnionAll` inside `t` binds

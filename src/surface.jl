@@ -120,7 +120,7 @@ function _machinery(m::Method, @nospecialize(f))
     return _is_trait_method(m) || _is_forwarder(m)
 end
 function _kept_family(@nospecialize(p))
-    p isa TypeVar && (p = p.ub)
+    p = _upper(p)
     p isa UnionAll || return false
     u = Base.unwrap_unionall(p)
     return u isa DataType && u.name in _KEPT_NAMES
@@ -308,7 +308,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     f = _function_of_method(m)
     fname = f isa Function ? string(nameof(f)) : ts(f)
     allvars = vcat(wvars, implicit)
-    wh = isempty(allvars) ? "" : string(" where {", join([v.ub === Any ? string(v.name) : string(v.name, " <: ", ts(v.ub)) for v in allvars], ", "), "}")
+    wh = isempty(allvars) ? "" : string(" where {", join([_written_var(v, ts) for v in allvars], ", "), "}")
     text = string(fname, "(", join(args, ", "), ")::", ts(R), wh)
     note = ""
     if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under, :member), cs.vars)
@@ -319,6 +319,9 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     return text, note
 end
 
+# a variable of a signature as a `where` writes it, with both its bounds
+_written_var(v::TypeVar, ts) = v.lb === Union{} ? (v.ub === Any ? string(v.name) : string(v.name, " <: ", ts(v.ub))) :
+                               v.ub === Any ? string(v.name, " >: ", ts(v.lb)) : string(ts(v.lb), " <: ", v.name, " <: ", ts(v.ub))
 # a type as written in a signature: a variable by its name, `Vector{T}` for `Array{T, 1}`
 function _written(@nospecialize(T), io)
     T isa TypeVar && return string(T.name)

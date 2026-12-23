@@ -41,6 +41,7 @@ _classify_interp(mod::Module; world::UInt = Base.get_world_counter(), method::Un
 # the trait a value of type T is known by: a trait instance or an intersection, not a concrete member
 function _trait_of(@nospecialize(T))
     T isa Core.TypeofVararg && (T = Base.unwrapva(T))   # a splatted call's tail: its element's type
+    T isa TypeVar && (T = _upper(T))                    # a signature's variable: the type its chain of bounds ends at
     T = CC.widenconst(T)
     (isconcretetype(T) || !(T isa Type)) && return nothing
     u = Base.unwrap_unionall(T)
@@ -75,7 +76,7 @@ function _type_bound(@nospecialize(t))
     u = Base.unwrap_unionall(w)
     (u isa DataType && u.name === Type.body.name) || return nothing
     a = u.parameters[1]
-    a isa TypeVar && return a.ub
+    a = _upper(a)
     return a isa Type ? a : nothing
 end
 
@@ -146,8 +147,7 @@ function _in_contract(interp::ClassifyInterp, @nospecialize(f), argtypes::Vector
         m = (match::Core.MethodMatch).method
         sig = Base.unwrap_unionall(m.sig)::DataType
         p = k <= length(sig.parameters) ? sig.parameters[k] : sig.parameters[end]
-        p isa Core.TypeofVararg && (p = p.T)
-        p isa TypeVar && (p = p.ub)
+        p = _upper(Base.unwrapva(p))
         pu = Base.unwrap_unionall(p)
         # the parameter with the callee's own variables bound (`getter(ip::IndexProvider{I}, …) where {I}`)
         if pu isa DataType && istrait(pu) && X <: Base.rewrap_unionall(p, m.sig)
@@ -306,7 +306,7 @@ function _argument_traits(m::Method)
     for k in 2:length(sig.parameters)                       # by index: `svec[2:end]` (W-170)
         p = sig.parameters[k]
         Base.isvarargtype(p) && (p = Base.unwrapva(p))
-        X = _trait_of(p isa TypeVar ? p.ub : p)
+        X = _trait_of(p)
         X === nothing && continue
         for c in _components(X)
             push!(out, bare(c))
@@ -315,7 +315,7 @@ function _argument_traits(m::Method)
     return out
 end
 _components(@nospecialize(X)) = (u = Base.unwrap_unionall(X); u isa DataType && u.name === Base.unwrap_unionall(Core.All).name ?
-    Any[c for c in (u.parameters[1]::DataType).parameters] : Any[X])
+    Any[_upper(c) for c in (u.parameters[1]::DataType).parameters] : Any[X])   # (`All{S, Y} where {S<:X}`: `S` at its bound)
 # whether a value known by the trait `X` may be one of the classified method's trait arguments
 function _related(interp::ClassifyInterp, @nospecialize(X))
     _state(interp).method === nothing && return true
@@ -335,7 +335,7 @@ function _trait_arguments(m::Method)
     for k in 2:length(sig.parameters)                       # by index: `svec[2:end]` (W-170)
         p = sig.parameters[k]
         Base.isvarargtype(p) && (p = Base.unwrapva(p))      # a varargs tail: its element type
-        _trait_of(p isa TypeVar ? p.ub : p) === nothing || return true
+        _trait_of(p) === nothing || return true
     end
     return false
 end

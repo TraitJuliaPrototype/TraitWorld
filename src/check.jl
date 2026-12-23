@@ -368,7 +368,7 @@ function _call_types(c::Contract, op::OperationDecl, env, @nospecialize(R))
             catch
                 return nothing
             end
-            t isa TypeVar && (t = t.ub)
+            t = _upper(t)
             t isa Type || return nothing
             push!(ts, (op.vararg && i == length(op.args)) ? Vararg{t} : t)
         end
@@ -401,9 +401,7 @@ function _untyped_receiver(m::Method, op::OperationDecl)
     sig = Base.unwrap_unionall(m.sig)
     (sig isa DataType && op.receiver + 1 <= length(sig.parameters)) || return false
     p = sig.parameters[op.receiver + 1]
-    Base.isvarargtype(p) && (p = Base.unwrapva(p))
-    p isa TypeVar && (p = p.ub)
-    return p === Any
+    return _upper(Base.unwrapva(p)) === Any
 end
 function _first_serving(@nospecialize(T), world::UInt, covers::Bool = true)
     ms = Base._methods_by_ftype(T, -1, world)
