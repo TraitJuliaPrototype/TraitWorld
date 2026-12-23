@@ -3259,9 +3259,9 @@ function body_method(m::Method)
     end
     f = value(x.args[1])
     f === Core._apply_iterate && (f = value(x.args[3]))      # (a vararg passed on)
-    (f isa Function && startswith(string(nameof(f)), "#")) || return nothing
-    ms = methods(f)
-    return length(ms) == 1 ? first(ms) : nothing
+    (f isa Function && count(==('#'), string(typeof(f).name.name)) >= 2) || return nothing      # (a name lowering made)
+    ms = filter(x -> !is_forwarder(x), collect(Method, methods(f)))
+    return length(ms) == 1 ? ms[1] : nothing
 end
 # the signatures an entry is read at
 function check_signatures_of(m::Method)
