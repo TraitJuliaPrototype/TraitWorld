@@ -365,8 +365,7 @@ function _classify_method!(at, alls, other, m::Method, @nospecialize(S), own, tr
     _names_kept(ps) && return                               # a kept form's method: the machinery's
     for i in 2:length(ps)
         p = ps[i]
-        Base.isvarargtype(p) && (p = p.T)
-        for c in _alternatives(p)
+        for c in _alternatives(Base.unwrapva(p))
             cu = Base.unwrap_unionall(c)
             cu isa DataType || continue
             if istrait(cu)
@@ -396,16 +395,12 @@ end
 
 # the type an argument's declaration names: itself, or a variable's bound. A union names none of its members: a
 # method at `Union{Nothing, String}` is no method at `String` here, as for `methodswith`
-function _alternatives(@nospecialize(p))
-    p isa TypeVar && (p = p.ub)
-    return Any[p]
-end
+_alternatives(@nospecialize(p)) = Any[_upper(p)]
 function _names_kept(ps)
     for p in ps
-        Base.isvarargtype(p) && (p = p.T)
-        p isa TypeVar && (p = p.ub)
+        p = _upper(Base.unwrapva(p))
         for c in (p isa Union ? Base.uniontypes(p) : Any[p])
-            cu = Base.unwrap_unionall(c)
+            cu = Base.unwrap_unionall(_upper(c))
             cu isa DataType && _is_kept_name(cu.name) && return true
         end
     end
@@ -478,7 +473,7 @@ function _pick_doc(docs::Vector{Tuple{Any,String}}, @nospecialize(X))
             for t in (u isa Union ? Base.uniontypes(u) : Any[u])
                 t isa DataType && t <: Tuple || continue
                 for p in t.parameters
-                    pu = Base.unwrap_unionall(p isa TypeVar ? p.ub : p)
+                    pu = Base.unwrap_unionall(_upper(p))
                     pu isa DataType && pu.name === Base.unwrap_unionall(X).name && return _first_line(text)
                 end
             end

@@ -241,7 +241,7 @@ end
 # an argument's type at the check: the box at a trait, a stand-in at an implicit variable, a type under an abstract type
 function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
     depth > 6 && return p
-    p isa TypeVar && return p.ub
+    p isa TypeVar && return _upper(p)
     p isa DataType && p <: Core.Dynamic && return p
     X = _box_trait(p)
     if X !== nothing
@@ -253,7 +253,10 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         return D
     end
     p === Any && return _newvar!(b, label, :open, Any).standin
-    p isa Union && return Union{Any[_check_arg!(b, t, label, depth + 1) for t in Base.uniontypes(p)]...}
+    if p isa Union
+        arms = Any[_check_arg!(b, t, label, depth + 1) for t in Base.uniontypes(p)]
+        return any(x -> x === nothing, arms) ? nothing : Union{arms...}      # (an arm that cannot be formed: `b.unhandled` says why)
+    end
     if p isa UnionAll
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
@@ -307,7 +310,10 @@ CheckSignature(m::Method, @nospecialize(sig), vars, unhandled) = CheckSignature(
 opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
 parameter written bare, a trait's parameter left open); a fresh `mutable struct <: S` for a variable or an argument
 bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) as written, read at its contract;
-concrete types as written; a vararg as one value. `overrides` replaces the stand-in of the variable numbered `k` (a
+concrete types as written; a vararg as one value. A variable that only bounds others from above (`X` of `x::S where {X,
+S<:X}`) is read out of the signature: `S` is at `X`'s own bound. One that another argument fixes, with a variable below it
+(`v::Vector{X}, x::S`), is at the union of its own stand-in and that one's: `S` is one of the types under `X`, not `X`; so
+is a variable with a lower bound (`v::Vector{S}` with `S>:T`). `overrides` replaces the stand-in of the variable numbered `k` (a
 narrowed variable).
 """
 function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
@@ -322,12 +328,51 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
     for p in ps
         _countvars!(countvars, p)
     end
-    vals = Any[]
     for v in vars
-        ub = v.ub
-        for i in 1:length(vals)
-            ub = ub isa Type || ub isa TypeVar ? _substv(ub, vars[i], vals[i]) : ub
+        _countvars!(countvars, v.lb); _countvars!(countvars, v.ub)
+    end
+    vals = IdDict{TypeVar,Any}()         # a variable => its value; `nothing` while it is computed, or where it is read out
+    failed = false
+    substituted(@nospecialize(t)) = (for w in vars
+        x = get(vals, w, nothing)
+        x === nothing || (t = _substv(t, w, x))
+    end; t)
+    # the first variable of `v`'s chain above it that the arguments fix, or nothing
+    function limit(v::TypeVar)
+        while v.ub isa TypeVar
+            v = v.ub
+            _limits_below(v, ps) && return v
         end
+        return nothing
+    end
+    # The bound of `v`, with the variables it names at their values. Where `v` is bounded by a family written bare and is a
+    # parameter of a type whose own bound there says more, the part of the family under that bound: `W{T,A}` with `A<:Vector`
+    # is a type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
+    function implied(v::TypeVar)
+        ub = substituted(_upper(v))
+        ub isa UnionAll || return ub
+        for p in ps
+            d = _declared_bound(v, p)
+            d === nothing && continue
+            for w in _free_vars(d)
+                w !== v && any(x -> x === w, vars) || continue
+                value!(w)                         # (`T` may stand after `A` in the `where`)
+                failed && return ub
+            end
+            d = substituted(d)
+            _has_free(d) && continue
+            t = typeintersect(ub, d)
+            t === Union{} || return t
+        end
+        return ub
+    end
+    function value!(v::TypeVar)
+        haskey(vals, v) && return
+        vals[v] = nothing
+        # read out: it only bounds others from above
+        !any(p -> p === v, ps) && any(w -> w.ub === v, vars) && !_limits_below(v, ps) && return
+        ub = implied(v)
+        failed && return
         val = if v in countvars
             b.sampled = true
             _newvar!(b, v.name, :count, 1).standin
@@ -343,25 +388,43 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
             _newvar!(b, v.name, :concrete, ub).standin
         elseif ub isa Type && _has_contract(ub)
             _newvar!(b, v.name, :contract, ub).standin
-        elseif ub isa Type && isabstracttype(ub) && !_has_free(ub)
+        elseif ub isa Type && isabstracttype(ub) && !(ub isa UnionAll) && !_has_free(ub)
             _newvar!(b, v.name, :under, ub).standin
         elseif ub isa Union && all(Base.isdispatchelem, Base.uniontypes(ub))
             _newvar!(b, v.name, :concrete, ub).standin
         elseif ub isa Type && !_has_free(ub)
-            # a family as a bound (`T <: AbstractVector{S}`, `T <: Tuple`): an argument built from it
+            # a family as a bound (`T <: AbstractVector`, `T <: Tuple`): an argument built from it
             vv = _newvar!(b, v.name, :under, ub)
             vv.standin = _check_arg!(b, ub, string(v.name))
         else
             push!(b.unhandled, "variable $(v.name) <: $ub"); nothing
         end
-        val === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
-        push!(vals, val)
+        val === nothing && (failed = true; return)
+        if val isa Type && _limits_below(v, ps)      # (a variable that counts is read at a number)
+            # what lies below it: the variables whose chain it is the first fixed one of, and its lower bound
+            for w in vars
+                limit(w) === v || continue
+                value!(w)
+                x = vals[w]
+                x isa Type && (val = Union{val, x})
+            end
+            for w in _free_vars(v.lb)
+                value!(w)
+            end
+            lb = substituted(v.lb)
+            lb isa Type && !_has_free(lb) ? (val = Union{val, lb}) :
+                (push!(b.unhandled, "variable $(v.name) >: $(v.lb)"); failed = true; return)
+        end
+        vals[v] = val
+        return
+    end
+    for v in vars
+        value!(v)
+        failed && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
     end
     out = Any[]
     for (i, p) in enumerate(ps)
-        for k in 1:length(vals)
-            p = _substv(p, vars[k], vals[k])
-        end
+        p = p isa Core.TypeofVararg && isdefined(p, :T) ? Vararg{substituted(p.T)} : substituted(p)
         if i == 1
             push!(out, p); continue
         end
@@ -379,6 +442,31 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
     (S === nothing || Base.has_free_typevars(S)) && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
     return CheckSignature(m, S, b.vars, b.unhandled, b.sampled)
 end
+# The bound that a type declares for its parameter where `p` has the variable `v` there, in the variables of `p`'s other
+# parameters; nothing where no type in `p` declares one
+function _declared_bound(v::TypeVar, @nospecialize(p))
+    p = Base.unwrap_unionall(Base.unwrapva(p))
+    if p isa Union
+        b = _declared_bound(v, p.a)
+        return b === nothing ? _declared_bound(v, p.b) : b
+    end
+    p isa DataType || return nothing
+    for i in 1:length(p.parameters)
+        q = p.parameters[i]
+        if q !== v
+            b = _declared_bound(v, q)
+            b === nothing || return b
+        elseif p.name !== Tuple.name
+            W = p.name.wrapper
+            for j in 1:i-1
+                W isa UnionAll || break
+                W = try W{p.parameters[j]} catch; nothing end
+            end
+            W isa UnionAll && W.var.ub !== Any && W.var.ub isa Type && return W.var.ub
+        end
+    end
+    return nothing
+end
 function _in_kept_form(v::TypeVar, ps)
     for p in ps
         p isa DataType && p.name in _KEPT_NAMES && !isempty(p.parameters) && p.parameters[1] === v && return true
@@ -394,6 +482,8 @@ function _countvars!(acc, @nospecialize(p), depth = 0)
         for q in p.parameters; _countvars!(acc, q, depth + 1); end
     elseif p isa Union
         _countvars!(acc, p.a, depth + 1); _countvars!(acc, p.b, depth + 1)
+    elseif p isa UnionAll
+        _countvars!(acc, p.var.ub, depth + 1); _countvars!(acc, p.body, depth + 1)
     end
 end
 
@@ -1322,11 +1412,7 @@ function _dispatch_binding(@nospecialize(msig), @nospecialize(Gc), v::TypeVar)
     (i === nothing || i > length(env[2])) && return nothing
     b = env[2][i]
     b === v && return nothing
-    S = b
-    n = 0
-    while S isa TypeVar && n < 8
-        S = S.ub; n += 1
-    end
+    S = _upper(b)
     S isa Type || return nothing
     S = _close_free(S)
     # an exact binding is the type itself, its bound too (`Vector{Any}` binds `Any`): the review of FT-S1, S6

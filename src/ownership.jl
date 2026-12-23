@@ -181,10 +181,9 @@ function _owner_only_ftype(@nospecialize(sig))
     b = Base.unwrap_unionall(sig)
     b isa DataType && b <: Tuple && !isempty(b.parameters) || return nothing
     F = b.parameters[1]
-    F isa TypeVar && (F = F.ub)
+    F = _upper(F)
     if F === typeof(Core.kwcall) && length(b.parameters) >= 3
-        F = b.parameters[3]
-        F isa TypeVar && (F = F.ub)
+        F = _upper(b.parameters[3])
     end
     F isa Type || return nothing
     F = Base.unwrap_unionall(F)
@@ -258,51 +257,26 @@ macro owner_only(names...)
                     nothing))
 end
 
-# one signature per Union member at the top level of each argument, at most `limit` combinations; a
-# `Vararg` tail that may be empty gives the alternative without it too
-const _NO_ARG = Ref(:no_arg)
 _may_be_empty(@nospecialize(v)) = !isdefined(v, :N) || v.N isa TypeVar || v.N == 0
-function _sig_alternatives(@nospecialize(sig), limit::Int = 256)
-    body = Base.unwrap_unionall(sig)
-    body isa DataType || return Any[sig]
-    alts = Any[]
-    for p in body.parameters
-        if p isa Union
-            push!(alts, Base.uniontypes(p))
-        elseif p isa TypeVar && p.ub isa Union
-            push!(alts, Base.uniontypes(p.ub))
-        elseif p isa Core.TypeofVararg && _may_be_empty(p)
-            push!(alts, Any[p, _NO_ARG])
-        else
-            push!(alts, Any[p])
-        end
-    end
-    # plain loops, so that the hooks' precompiled code holds all of it (no `collect` of a closure's
-    # generator compiled at a session's loads)
-    n = 1
-    for a in alts
-        n *= length(a::Vector{Any})
-    end
-    n <= limit || return Any[sig]
-    combos = Vector{Any}[Any[]]
-    for a in alts
-        next = Vector{Any}[]
-        for c in combos, x in a::Vector{Any}
-            c2 = copy(c)
-            push!(c2, x)
-            push!(next, c2)
-        end
-        combos = next
-    end
-    out = Any[]
-    for c in combos
-        ps = Any[]
-        for x in c
-            x === _NO_ARG || push!(ps, x)
-        end
-        push!(out, Tuple{ps...})
+# the members of an argument's type where it is a union: written so, a variable's bound at the end of its chain, a member
+# that is itself such a variable, or a union under its own variables (`Union{Vector{T}, Set{T}} where T`)
+function _union_arms!(out::Vector{Any}, @nospecialize(p))
+    u = Base.unwrap_unionall(_upper(p))
+    if u isa Union
+        _union_arms!(out, u.a); _union_arms!(out, u.b)
+    else
+        push!(out, p)
     end
     return out
+end
+# Whether an argument at `p` makes each alternative of the signature the definer's: each member of the union it is names one
+# of the definer's types, and the argument is there in every call (a `Vararg` tail may be empty)
+function _owns_argument(@nospecialize(definer), @nospecialize(p))
+    p isa Core.TypeofVararg && _may_be_empty(p) && return false
+    for q in _union_arms!(Any[], p)
+        _owns_any(definer, _owners!(Base.IdSet{Any}(), q)::Base.IdSet{Any}) || return false
+    end
+    return true
 end
 
 """
@@ -318,10 +292,14 @@ function owned_method(m::Method)
     # a method of an owner-only function is its owner's only, whatever types it names (traits §12.2)
     fo = _owner_only_owner(m.sig)
     fo === nothing || return owns(definer, fo)
-    for s in _sig_alternatives(m.sig)
-        _owns_any(definer, sig_owners(s)::Base.IdSet{Any}) || return false
+    # an alternative takes one member of the union at each argument, each on its own: every alternative has an own type
+    # exactly where one argument has it in all its members
+    u = Base.unwrap_unionall(m.sig)
+    u isa DataType || return _owns_any(definer, sig_owners(m.sig)::Base.IdSet{Any})
+    for p in u.parameters
+        _owns_argument(definer, p) && return true
     end
-    return true
+    return false
 end
 
 # loops rather than `any` with a closure: a closure over an untyped value is compiled per the value's

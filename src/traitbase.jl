@@ -253,7 +253,7 @@ function surface_uses(M::Module, S::Module = TraitBase)
             # (a function's method, or a constructor's, `Base.IteratorSize(::Type{W})`: the callable `_callee_object` names)
             fo = _callee_object(ft)
             if (fo isa Function || fo isa Type) && _julias_own(_callee_module(fo)) && !(fo in objs) && !_is_language(fo)
-                add!(m, string(_callee_module(fo), ".", nameof(fo)), :method, "", m.file, Int(m.line))
+                add!(m, string(_callee_module(fo), ".", (u = Base.unwrap_unionall(fo); u isa Union ? u : nameof(fo))), :method, "", m.file, Int(m.line))
             end
         end
         src = try Base.uncompressed_ast(m) catch; nothing end

@@ -82,11 +82,11 @@ function _ahead_sig(m::Method, @nospecialize(Xs), @nospecialize(S))
     for i in 2:length(ps)
         p = ps[i]
         Base.isvarargtype(p) && return nothing
-        _trait_of(p isa TypeVar ? p.ub : p) === nothing || push!(tpos, i)
+        _trait_of(p) === nothing || push!(tpos, i)
     end
     length(tpos) == 1 || return nothing                     # several trait arguments: at the first call
     k = tpos[1]
-    d = ps[k] isa TypeVar ? ps[k].ub : ps[k]
+    d = _upper(ps[k])
     bare(d) === Xs || return nothing
     S <: (Base.has_free_typevars(d) ? bare(d) : d) || return nothing
     for i in 1:length(ps)

@@ -110,9 +110,10 @@ end
 # whether the signature names a type of the package `root` (its own types: rule 19 checks there)
 function _names_own_type(@nospecialize(T), root::Module, depth::Int = 0)
     depth > 8 && return false
-    T isa UnionAll && return _names_own_type(T.var.ub, root, depth + 1) || _names_own_type(T.body, root, depth + 1)
-    T isa Union && return _names_own_type(T.a, root, depth + 1) || _names_own_type(T.b, root, depth + 1)
-    T isa TypeVar && return _names_own_type(T.ub, root, depth + 1)
+    # (the depth counts nested types, not the signature's variables or a union's members)
+    T isa UnionAll && return _names_own_type(T.var.ub, root, depth) || _names_own_type(T.body, root, depth)
+    T isa Union && return _names_own_type(T.a, root, depth) || _names_own_type(T.b, root, depth)
+    T isa TypeVar && return _names_own_type(_upper(T), root, depth + 1)
     T isa DataType || return false
     _within_module(T.name.module, root) && !istrait(T) && return true
     return any(p -> _names_own_type(p, root, depth + 1), T.parameters)
@@ -353,7 +354,7 @@ end
 # the trait a position names at its top (its type, a union's arm, a variable's bound), or nothing
 function _sets_at(@nospecialize(p), acc::Vector{Any} = Any[], depth::Int = 0)
     depth > 6 && return acc
-    p isa TypeVar && return _sets_at(p.ub, acc, depth + 1)
+    p isa TypeVar && return _sets_at(_upper(p), acc, depth + 1)
     p isa Union && (_sets_at(p.a, acc, depth + 1); _sets_at(p.b, acc, depth + 1); return acc)
     p isa UnionAll && return _sets_at(Base.unwrap_unionall(p), acc, depth + 1)
     p isa DataType && istrait(p) && push!(acc, bare(p))

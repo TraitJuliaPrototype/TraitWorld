@@ -61,7 +61,7 @@ end
 function _sig_arg(@nospecialize(p))
     t = Base.unwrap_unionall(p)
     t = t isa DataType && !isempty(t.parameters) ? t.parameters[1] : t
-    return t isa TypeVar ? t.ub : t
+    return _upper(t)
 end
 
 # a fact as a message names it: a call, or a non-membership that code relied on

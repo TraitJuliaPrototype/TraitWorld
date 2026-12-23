@@ -87,6 +87,17 @@ function _image_contract(tn::Core.TypeName, c::Core.SimpleVector)
     end
 end
 
+# The type a signature's position is read at (traits §7.3). A `where` variable is read at its upper bound, and where the
+# bound is a variable, at that one's, to the chain's end: `f(x::S) where {X<:Tr, S<:X}` is the signature `f(x::Tr)`. A
+# lower bound asks nothing of a value: `f(x::S) where {T, S>:T}` is `f(x)`. Every reading of an argument's type, of a
+# callee's type and of a type parameter in a signature goes through here; a type is its own upper bound.
+function _upper(@nospecialize(p))
+    while p isa TypeVar
+        p = p.ub
+    end
+    return p
+end
+
 "the trait's bare type: `X` for `X{Int}`"
 bare(@nospecialize(X)) = (Base.unwrap_unionall(X)::DataType).name.wrapper
 

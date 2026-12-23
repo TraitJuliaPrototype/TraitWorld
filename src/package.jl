@@ -231,7 +231,7 @@ function _boundary_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), 
             S = Base.unwrap_unionall(f)
             if S isa DataType && isstructtype(S) && !isabstracttype(S) && k - 1 <= fieldcount(S)
                 FT = fieldtype(S, k - 1)
-                FT isa TypeVar && (FT = FT.ub)
+                FT = _upper(FT)
                 (FT isa Type && X <: FT) && (classes[k-1] = :none; continue)
             end
         end
@@ -1166,7 +1166,7 @@ function _edit_keys(m::Method)
     if F === typeof(getproperty) || F === typeof(setproperty!)
         u = Base.unwrap_unionall(_positional_sig(m))
         if u isa DataType && length(u.parameters) >= 2
-            X = Base.unwrap_unionall(u.parameters[2])
+            X = Base.unwrap_unionall(_upper(u.parameters[2]))
             if X isa DataType
                 # (a typed index and builtins: the library's hooks stay in the deep class, gate n36)
                 pv = get(_PROPERTY_KEYS, X.name, nothing)

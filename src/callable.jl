@@ -133,9 +133,9 @@ end
 const _CALLABLE_NAME = (Base.unwrap_unionall(Core.Callable)::DataType).name
 function _mentions_callable(@nospecialize(t), depth::Int = 0)
     depth > 12 && return false
-    t isa UnionAll && return _mentions_callable(t.var.ub, depth + 1) || _mentions_callable(t.body, depth + 1)
+    t isa UnionAll && return _mentions_callable(t.var.ub, depth + 1) || _mentions_callable(t.body, depth)   # (however many variables)
     t isa Union && return _mentions_callable(t.a, depth + 1) || _mentions_callable(t.b, depth + 1)
-    t isa TypeVar && return _mentions_callable(t.ub, depth + 1)
+    t isa TypeVar && return _mentions_callable(_upper(t), depth + 1)
     t isa DataType || return false
     t.name === _CALLABLE_NAME && return true
     ps = t.parameters
@@ -166,7 +166,7 @@ function _callable_occurs!(bound, loose, @nospecialize(t), top::Bool, depth::Int
     depth > 12 && return
     if t isa TypeVar
         push!(bound, t)
-        _callable_occurs!(bound, loose, t.ub, top, depth + 1)
+        _callable_occurs!(bound, loose, t.ub, top, t.ub isa TypeVar ? depth : depth + 1)
     elseif t isa Union
         _callable_occurs!(bound, loose, t.a, top, depth + 1)
         _callable_occurs!(bound, loose, t.b, top, depth + 1)
@@ -191,7 +191,10 @@ end
 function _callable_loose!(loose, @nospecialize(t), depth::Int)
     depth > 12 && return
     if t isa TypeVar
+        t in loose && return
         push!(loose, t)
+        # what only its bounds name is left as unbound as it is (`Callable{A, Z}` with `Z<:R`)
+        _callable_loose!(loose, t.lb, depth + 1); _callable_loose!(loose, t.ub, depth + 1)
     elseif t isa Union
         _callable_loose!(loose, t.a, depth + 1); _callable_loose!(loose, t.b, depth + 1)
     elseif t isa UnionAll

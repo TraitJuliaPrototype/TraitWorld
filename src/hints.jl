@@ -20,7 +20,7 @@ end
 
 # the trait an argument is declared with: a trait's instance (`X`, `X{P}`, `X{T}` with `T` a where variable)
 function _declared_trait(@nospecialize(d))
-    d isa TypeVar && (d = d.ub)
+    d = _upper(d)
     istrait(d) || return nothing
     contract(d) === nothing && return nothing
     return d
@@ -106,7 +106,7 @@ function _trait_hints!(lines, @nospecialize(f), args, world::UInt)
             T = typeof(v)
             nm = i + 1 <= length(names) ? names[i + 1] : Symbol("#", i)
             # where variables shared between trait arguments: each argument's value of them
-            dd = Base.unwrap_unionall(d isa TypeVar ? d.ub : d)
+            dd = Base.unwrap_unionall(_upper(d))
             inst = _instance_at(X, T)
             if dd isa DataType && inst isa DataType
                 for (k, p) in enumerate(dd.parameters)
@@ -114,7 +114,7 @@ function _trait_hints!(lines, @nospecialize(f), args, world::UInt)
                         push!(get!(Vector{Tuple{Symbol,Any}}, shared, p), (nm, inst.parameters[k]))
                 end
             end
-            dtest = d isa TypeVar ? d.ub : d
+            dtest = _upper(d)
             free = Base.has_free_typevars(dtest)
             # with a where variable, a member at any value of it passes here (the shared-variable hint below)
             (free ? v isa bare(X) : v isa dtest) && continue
@@ -137,7 +137,7 @@ end
 
 # a function with no method at the signature of the Callable{A, S} a method takes: its methods (traits §9; lowering §9)
 function _callable_hint!(lines, @nospecialize(d), @nospecialize(v))
-    dd = Base.unwrap_unionall(d isa TypeVar ? d.ub : d)
+    dd = Base.unwrap_unionall(_upper(d))
     (dd isa DataType && dd.name === Base.unwrap_unionall(Core.Callable).name) || return
     A = dd.parameters[1]
     (A isa DataType && !Base.has_free_typevars(A)) || return

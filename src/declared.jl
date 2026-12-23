@@ -62,7 +62,8 @@ _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
 _callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
 # the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
 # `DataType`, whose module is `Core`: never the callee's owner)
-_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : parentmodule(f)) :
+# (`(::Type{U})(x)` at a union `U`: its first member's module; `Union{}` is Core's)
+_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : u isa Union ? _callee_module(u.a) : Core) :
                                                 typeof(f).name.module
 # the callable a callee type names, or nothing: a function, or the type a constructor's `Type{X}` names
 function _callee_object(@nospecialize(F))
@@ -536,8 +537,7 @@ function _method_names_open_position(m::Method, @nospecialize(msig), @nospeciali
         p = mu.parameters[i]
         q = eu.parameters[i]
         Base.isvarargtype(q) && (q = Base.unwrapva(q))
-        q isa TypeVar && (q = q.ub)
-        qq = Base.rewrap_unionall(q, esig)
+        qq = Base.rewrap_unionall(_upper(q), esig)
         (qq isa Type && isconcretetype(qq)) && continue
         _owns_any(definer, _owners!(Base.IdSet{Any}(), p)) && return true
     end
@@ -786,6 +786,7 @@ function _implicit_declaration!(m::Method)
     F = u.parameters[1]
     f = _callee_object(F)
     (f !== nothing && _callee_module(f) === m.module) || return nothing
+    f isa Type && !(Base.unwrap_unionall(f) isa DataType) && return nothing      # a union has no name to be public by
     nm = nameof(f)
     Base.ispublic(m.module, nm) || return nothing
     for e in _entries(f)
@@ -985,8 +986,9 @@ function _member_for_set(@nospecialize(T), tn::Core.TypeName, @nospecialize(M))
     T isa TypeVar && return T
     if T isa UnionAll
         v = T.var
-        if v.ub isa DataType && (v.ub::DataType).name === tn
-            # a variable bounded by the set: at the member, the member itself
+        if v.ub === M || (v.ub isa DataType && (v.ub::DataType).name === tn)
+            # a variable bounded by the set, or by a variable that is (read before it, at the member): at the member, the
+            # member itself
             # (substituted without the bound's check: the member is not one yet)
             body = ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), T.body, T, Ref{Any}(M))
             return _member_for_set(body, tn, M)
@@ -1073,15 +1075,14 @@ function _written_of_form(m::Method)
     sig isa DataType || return _written_method(m)
     traits = Dict{Int,Any}(); forms = String[]
     for k in 2:length(sig.parameters)
-        p = sig.parameters[k]
+        p = _upper(sig.parameters[k])
         u = p isa Union ? Base.uniontypes(p) : Any[p]
         X = nothing
         for q in u
-            q isa TypeVar && (q = q.ub)
-            q = Base.unwrap_unionall(q)
+            q = Base.unwrap_unionall(_upper(q))
             (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || (X = nothing; break)
             a = q.parameters[1]
-            X = a isa TypeVar ? a.ub : a
+            X = a isa TypeVar ? a.ub : a       # (as written: `d::X` of `Dynamic{Y}` with `Y<:X`)
         end
         X === nothing && continue
         traits[k] = X
