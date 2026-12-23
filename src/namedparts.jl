@@ -358,7 +358,7 @@ end
 const _NAMED_IMAGE_METHODS = Method[]
 const _NAMED_CURSOR = Ref(0)
 # The image hook's walk over an image's methods, each function's together, so a function is asked about once: those the
-# report asks about after the load are kept; a method that replaces another package's is said now (traits §12.2).
+# report asks about after the load are kept. Returns the methods that replace another package's, each with it (traits §12.2).
 function _image_methods_seen!(ms::Vector{Any})
     last = nothing
     asks = scoped = false
@@ -382,8 +382,7 @@ function _image_methods_seen!(ms::Vector{Any})
         old = _replaced_breaker(m, world)
         old === nothing || push!(twice, (old, m))
     end
-    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice)
-    return nothing
+    return twice
 end
 
 function _named_parts_at_load!()
