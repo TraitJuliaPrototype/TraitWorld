@@ -2164,9 +2164,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     if !open && lm isa Vector && !isempty(lm) && all(mm -> is_forwarder((mm::Core.MethodMatch).method), lm) && first_given(st, kft, argtypes) !== nothing
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
+        was = Any[fm, first_given(st, kft, argtypes)]
         return read_call(identity, interp, st, sv, kft, lm, reader, function (why)
             st.sv = sv
-            fault!(st, sv, :notyet, fm, Msg("not yet: a package's function given ", first_given(st, kft, argtypes), " for a box: ", atype, why))
+            fault!(st, sv, :notyet, was[1], Msg("not yet: a package's function given ", was[2], " for a box: ", atype, why))
             return done(Any)
         end)
     end
@@ -2213,15 +2214,15 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : CC.declared_call_result(interp, atype, sv, argtypes)) catch; Any end
         (given === nothing && (isop || isconcretetype(d)) && !tests_union(argtypes, d)) && return declared("")
         ms = matches(under_bound(st, atype)[3])
+        kept = Any[given, d, fm]        # (the closures hold no type of their own: `OpenCall`)
         function without(why)
-            given === nothing && return declared(why)
+            kept[1] === nothing && return declared(why)
             st.sv = sv
-            fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given ", given, ": ", atype, why))
+            fault!(st, sv, :notyet, kept[3], Msg("not yet: a declared function given ", kept[1], ": ", atype, why))
             return done(Any)
         end
         return read_call(interp, st, sv, kft, ms, reader, without) do call
-            t = widenconst(call.rt)
-            return ask_below(st, t, d) ? call : CC.CallMeta(d, call.exct, call.effects, call.info)
+            return ask_below(st, widenconst(call.rt), kept[2]) ? call : CC.CallMeta(kept[2], call.exct, call.effects, call.info)
         end
     end
     # the library's function at no open value (an owner like any other: the review of ne4, A4): at a value of no known
@@ -2405,29 +2406,53 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     known = known_args(st, gen, argtypes)
     rt, exct, by = julia_known(st, gen, known, max_methods)
     given = first_given(st, kft, argtypes)
-    # what Julia's own inference says at the bound, where that settles the call: a concrete result, no code given
-    function at_bound(why)
-        st.sv = sv
-        if given !== nothing
-            fault!(st, sv, :notyet, fm, Msg("not yet: another owner's ", fm === nothing ? "callee of no known owner" : "undeclared function",
-                                            " given ", given, " at an open value: ", atype, why))
-            return done(Any)
-        end
-        asks!(st, sv, fm, kft, atype, methods_of(ms), code_of(gen), argtypes[2:end], rt; open = true)
-        split_raise_rule!(st, sv, fm, atype, gen, max_methods, known)
-        # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
-        isconcretetype(widenconst(rt)) || rt === Union{} || quiet ||
-            fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", fm === nothing ? "callee that holds a stand-in" : string("undeclared ", kft),
-                                            " at an open value, its result at the bound ", widenconst(rt), " (no declaration states it in the variable's terms)", why))
-        return raise_checked(interp, st, sv, done(rt, exct), atype, fm, by, gen)
-    end
-    given === nothing && (isconcretetype(widenconst(rt)) || rt === Union{}) && !tests_union(argtypes, rt) && return at_bound("")
+    q = OpenCall(interp, st, sv, kft, fm, atype, gen, argtypes, max_methods, ms, known, rt, exct, by, given, quiet)
+    given === nothing && (isconcretetype(widenconst(rt)) || rt === Union{}) && !tests_union(argtypes, rt) && return at_bound(q, "")
     # else the call is read
-    return read_call(interp, st, sv, kft, ms, reader, at_bound; raises = rt === Union{}) do call
-        split_raise_rule!(st, sv, fm, atype, gen, max_methods, known)
-        rt === Union{} && raise_rule!(st, sv, fm, atype, gen, exct, by)
-        return isconcretetype(widenconst(rt)) && !isconcretetype(widenconst(call.rt)) ? CC.CallMeta(rt, call.exct, call.effects, call.info) : call
+    return read_call(call -> as_read(q, call), interp, st, sv, kft, ms, reader, why -> at_bound(q, why); raises = rt === Union{})
+end
+# What such a call was asked with, for the rules that answer it after it was read (a struct: a closure over a type is a type
+# of its own, compiled for each call)
+struct OpenCall
+    interp::BoundsInterp
+    st::State
+    sv::Any
+    kft::Any
+    fm::Any
+    atype::Any
+    gen::Any
+    argtypes::Vector{Any}
+    max_methods::Int
+    ms::Any
+    known::Any
+    rt::Any
+    exct::Any
+    by::Any
+    given::Any
+    quiet::Bool
+end
+# what Julia's own inference says at the bound, where that settles the call: a concrete result, no code given
+function at_bound(q::OpenCall, @nospecialize(why))
+    st, sv, fm, rt = q.st, q.sv, q.fm, q.rt
+    st.sv = sv
+    if q.given !== nothing
+        fault!(st, sv, :notyet, fm, Msg("not yet: another owner's ", fm === nothing ? "callee of no known owner" : "undeclared function",
+                                        " given ", q.given, " at an open value: ", q.atype, why))
+        return done(Any)
     end
+    asks!(st, sv, fm, q.kft, q.atype, methods_of(q.ms), code_of(q.gen), q.argtypes[2:end], rt; open = true)
+    split_raise_rule!(st, sv, fm, q.atype, q.gen, q.max_methods, q.known)
+    # Julia's result at the bound states nothing in the variable's terms: the code after it is typed at the bound
+    isconcretetype(widenconst(rt)) || rt === Union{} || q.quiet ||
+        fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", fm === nothing ? "callee that holds a stand-in" : string("undeclared ", q.kft),
+                                        " at an open value, its result at the bound ", widenconst(rt), " (no declaration states it in the variable's terms)", why))
+    return raise_checked(q.interp, st, sv, done(rt, q.exct), q.atype, fm, q.by, q.gen)
+end
+# the result of its reading, met with what Julia's own inference says
+function as_read(q::OpenCall, call::CC.CallMeta)
+    split_raise_rule!(q.st, q.sv, q.fm, q.atype, q.gen, q.max_methods, q.known)
+    q.rt === Union{} && raise_rule!(q.st, q.sv, q.fm, q.atype, q.gen, q.exct, q.by)
+    return isconcretetype(widenconst(q.rt)) && !isconcretetype(widenconst(call.rt)) ? CC.CallMeta(q.rt, call.exct, call.effects, call.info) : call
 end
 
 # ------------------------------------------------------------------------- Julia's code read as the module's own
@@ -2606,6 +2631,7 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
     st.marking = false
     call = CC.Future(CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo()))
     for (A, S) in sigs
+        sig = Any[A, S]
         c = CC.abstract_call(interp, CC.ArgInfo(nothing, Any[f, A.parameters...]), CC.StmtInfo(true, false), sv, max_methods)::CC.Future
         n = length(frame_notes(st, sv).consts)
         call = CC.Future{CC.CallMeta}(c, interp, sv) do c, interp, sv
@@ -2614,7 +2640,7 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
             CC.add_edges!(es, c.info)
             isempty(es) || link!(st, sv, es)
             t = widenconst(c.rt)
-            ask_below(st, t, S) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", A, ", ", S, "}` returns ", t, " there: ", widenconst(f)))
+            ask_below(st, t, sig[2]) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", sig[1], ", ", sig[2], "}` returns ", t, " there: ", widenconst(f)))
             return CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo())
         end
     end
@@ -2861,20 +2887,17 @@ function note_edges!(me::CC.InferenceState, st::State, cycleid::Int)
     end
     return nothing
 end
+finish_frame!(me::CC.InferenceState, st::State) = (branch_needs_bool!(me, st); tripwire!(me, st); note_frame!(me, st))
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
     TRACE[] && trace(:frame, CC.frame_instance(me).specTypes)
-    branch_needs_bool!(me, interp.st)
-    tripwire!(me, interp.st)
-    note_frame!(me, interp.st)
+    finish_frame!(me, interp.st)
     # (Julia's own method goes on to the next one, with the cycle's results: the edges are noted there)
     return @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance})
 end
 function CC.finishinfer!(me::CC.InferenceState, interp::BoundsInterp, cycleid::Int, opt_cache::IdDict{_MI,Core.CodeInstance},
                          cycle_results::IdDict{_MI,CC.InferenceResult})
     TRACE[] && trace(:frame, CC.frame_instance(me).specTypes)
-    branch_needs_bool!(me, interp.st)
-    tripwire!(me, interp.st)
-    note_frame!(me, interp.st)
+    finish_frame!(me, interp.st)
     r = @invoke CC.finishinfer!(me::CC.InferenceState, interp::AbstractInterpreter, cycleid::Int,
                                 opt_cache::IdDict{_MI,Core.CodeInstance}, cycle_results::IdDict{_MI,CC.InferenceResult})
     note_edges!(me, interp.st, cycleid)
