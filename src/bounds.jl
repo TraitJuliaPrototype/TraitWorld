@@ -1161,11 +1161,11 @@ end
 # or propagate less)
 function raise_checked_known(interp::BoundsInterp, st::State, sv, call::CC.Future, @nospecialize(atype), @nospecialize(fm),
                              max_methods::Int, known)
-    known === nothing && return raise_checked(interp, st, sv, call, atype, fm)
+    # (where nothing is known past the types, Julia's result at them: that rule reads the owner's code in the check's frames,
+    # where a declaration's result hides a call no method takes)
     return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
         st.sv = sv
         rt, exct, by = julia_known(st, atype, known, max_methods)
-        by === nothing && (rt = Any)
         if rt === Union{} || call.rt === Union{}
             raise_rule!(st, sv, fm, atype, atype, rt === Union{} ? exct : call.exct, rt === Union{} ? by : nothing)
         end
