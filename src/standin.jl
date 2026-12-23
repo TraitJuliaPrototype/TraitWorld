@@ -67,7 +67,7 @@ end
 "The number of the variable a stand-in stands for, or 0."
 function standin_id(@nospecialize(T))
     T isa DataType || return 0
-    (T.name === _OPAQUE_NAME || T.name === _BITS_NAME) && return T.parameters[1]::Int
+    (T.name === _OPAQUE_NAME || T.name === _BITS_NAME) && return (k = T.parameters[1]; k isa Int ? k : 0)   # (two joined: no number)
     u = get(_UNDER_OF, T, nothing)
     return u === nothing ? 0 : u[2]
 end
