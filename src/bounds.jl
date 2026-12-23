@@ -122,11 +122,12 @@ struct WorldTables
     known::IdDict{Any,Vector{Any}}                      # another owner's call => its results at what a caller knows (`KnownRow`)
     given::IdDict{Any,Tuple{Vector{Any},Vector{Any}}}   # a type => the code it gives a call (`given_code`); its reads
     entries::IdDict{Any,IdSet{Any}}                     # the checked package's root => its entries (`read_here`)
+    ahead::IdDict{Any,Any}                              # a call on another owner's code => whether it builds (`Answer`)
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
                             IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}(),
-                            IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}())
+                            IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}(), IdDict{Any,Any}())
 
 mutable struct State
     root::Module
@@ -3837,7 +3838,9 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     return nothing
 end
 
+include("bounds_builds.jl")
+
 end # module Bounds
 
-using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict
-export check_bounds, bounds_engine!, BoundsReport
+using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict, builds_ahead, program_report, promised
+export check_bounds, bounds_engine!, BoundsReport, builds_ahead, program_report, promised
