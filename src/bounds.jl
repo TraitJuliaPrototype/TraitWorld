@@ -1580,6 +1580,14 @@ function CC.abstract_call_unknown(interp::BoundsInterp, @nospecialize(ft), argin
         st.marking = prev
     end
 end
+# a call of a value known by a `Callable{A, S}` alone (`Z`) at arguments that may lie outside `A`: the box raises there
+function outside_signature!(st::State, sv, @nospecialize(Z), argtypes::Vector{Any}, gargs::Vector{Any} = argtypes)
+    As = Any[A for (A, _) in TW._signatures_of(Z) if A isa Type && !Base.has_free_typevars(A)]
+    isempty(As) && return nothing
+    T, G = CC.argtypes_to_type(argtypes[2:end]), CC.argtypes_to_type(gargs[2:end])
+    any(A -> ask_below(st, T, A) || ask_below(st, G, A), As) && return nothing
+    return fault!(st, sv, :nomethod, nothing, Msg("a call outside its Callable's signature ", length(As) == 1 ? As[1] : Tuple(As), ": ", CC.argtypes_to_type(argtypes)))
+end
 function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                     sv::AbsIntState, max_methods::Int)
     if !any(a -> holds(st, a), arginfo.argtypes)
@@ -1608,10 +1616,7 @@ function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo:
     S = B === nothing ? nothing : (try something(CC.callable_result(B, arginfo.argtypes), CC.callable_result(B, gargs), Some(nothing)) catch; nothing end)
     if S !== nothing
         mark!(st, sv, :declared)
-        A = try CC.callable_args(B) catch; nothing end
-        if A !== nothing && !ask_below(st, CC.argtypes_to_type(arginfo.argtypes[2:end]), A) && ask_meet(st, CC.argtypes_to_type(gargs[2:end]), A) === Union{}
-            fault!(st, sv, :nomethod, nothing, Msg("a call outside its Callable's signature ", A, ": ", CC.argtypes_to_type(arginfo.argtypes)))
-        end
+        outside_signature!(st, sv, B, arginfo.argtypes, gargs)
         row!(st, sv, :declared, CC.argtypes_to_type(arginfo.argtypes))
         return done(S)
     end
@@ -2090,6 +2095,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # a function given to a box of a `Callable`
     boxed = boxed_callable(st, kft, argtypes)
     boxed === nothing || return box_call(interp, st, sv, boxed..., atype, max_methods)
+    is_box_type(kft) && outside_signature!(st, sv, kft.parameters[1], argtypes)
     if open && kft === typeof(convert) && converts_to_own(st, atype, argtypes)
         mark!(st, sv, :residual)
         fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
