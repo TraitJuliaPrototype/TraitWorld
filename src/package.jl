@@ -1062,6 +1062,22 @@ end
 # caches, by whatever reading made it, is ended and taken out, as `closed_drop!` takes out the closed check's own; the
 # count is kept (`_STANDIN_DROPPED`), a gate's to read
 const _STANDIN_DROPPED = Ref(0)
+# Whether a signature is at a stand-in the check made. The check's stand-ins have a number; a signature that names the
+# family alone (`Type{OpaqueBits{N}} where N`) is the library's own code that makes one (`OpaqueBits{k}` as a value), which
+# no check read: ended, it takes the check's compiled code with it, its callers, at every module's end
+function _at_standin(@nospecialize(p), depth::Int = 0)
+    depth > 8 && return false
+    p isa Union && return _at_standin(p.a, depth + 1) || _at_standin(p.b, depth + 1)
+    p isa UnionAll && return _at_standin(p.body, depth + 1)
+    Base.isvarargtype(p) && return isdefined(p, :T) && _at_standin(Base.unwrapva(p), depth + 1)
+    p isa DataType || return false
+    (p.name === _OPAQUE_NAME || p.name === _BITS_NAME) && return !(p.parameters[1] isa TypeVar)
+    CC.has_standin(p.name.wrapper) && return true
+    for x in p.parameters
+        _at_standin(x, depth + 1) && return true
+    end
+    return false
+end
 function _drop_standin_code!()
     world = Base.get_world_counter()
     n = 0
@@ -1070,7 +1086,7 @@ function _drop_standin_code!()
         for mi in Base.specializations(m)
             mi isa Core.MethodInstance || continue
             isdefined(mi, :cache) || continue
-            CC.has_standin(mi.specTypes) || continue
+            CC.has_standin(mi.specTypes) && _at_standin(mi.specTypes) || continue
             ci = mi.cache
             drop = Any[]
             while ci isa Core.CodeInstance

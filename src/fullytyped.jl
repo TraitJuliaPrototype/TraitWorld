@@ -144,6 +144,16 @@ end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
 const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package) => the closed check kept for it
+# The kept checks ended, their code taken out of the caches: a session keeps them for the next call; a process that writes
+# an image has none, and the image would hold their code (traits §14.1, the check leaves nothing in the world)
+function _drop_kept_checks!()
+    world = Base.get_world_counter()
+    for c in values(_CHECKS_KEPT)
+        CC.closed_drop!(c, world)
+    end
+    empty!(_CHECKS_KEPT)
+    return nothing
+end
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
     "unresolved argument to call" => :splat,
