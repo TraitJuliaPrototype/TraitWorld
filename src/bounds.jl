@@ -867,7 +867,10 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
             wide = ccall(:jl_type_intersection, Any, (Any, Any), spec, m.sig) === Union{}
             if spec !== sig && st.invoked === nothing && !wide
                 chk = ask_lookup(st, spec, 4)
-                (chk isa Vector && !ambiguous(chk) && length(chk) == 1 && (chk[1]::Core.MethodMatch).method === m) ||
+                one = chk isa Vector && !ambiguous(chk) && length(chk) == 1 ? (chk[1]::Core.MethodMatch).method : nothing
+                # (at types that hold no stand-in, another method of the split takes the call: it is that method's arm)
+                one !== nothing && one !== m && !holds_standin(st, spec) && any(x -> (x::Core.MethodMatch).method === one, matches(G)) && continue
+                one === m ||
                     fault!(st, sv, :dispatch, fm, Msg("at ", spec, " dispatch does not choose ", m.sig, " (an ambiguity or another method)"))
             end
             x = arm_match(st, spec, m, mm, vars)
