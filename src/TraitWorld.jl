@@ -122,6 +122,7 @@ precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package lo
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
+precompile(_rule10_after_definition, (Method,))   # reached through a run-time site: a method of a declared function of Base's at the prompt
 precompile(_expand_definition, (Core.SimpleVector, Core.CodeInfo, Module))
 precompile(_image_methods_hook, (Vector{Any}, String))
 precompile(_module_end_hook, (Module,))
