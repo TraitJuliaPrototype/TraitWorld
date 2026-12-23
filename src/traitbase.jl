@@ -259,7 +259,9 @@ function surface_uses(M::Module, S::Module = TraitBase)
         src = try Base.uncompressed_ast(m) catch; nothing end
         src isa Core.CodeInfo || continue
         code = src.code
+        taken = _assumed_callees(code)
         for (i, st) in enumerate(code)
+            Core.SSAValue(i) in taken && continue
             ex = Meta.isexpr(st, :(=)) ? st.args[2] : st
             if Meta.isexpr(ex, :call) && !isempty(ex.args)
                 f = ex.args[1]
@@ -285,6 +287,7 @@ function surface_uses(M::Module, S::Module = TraitBase)
             end
             # every global the statement names
             _foreach_globalref(ex) do gr, callee
+                (i, gr) in taken && return
                 b = owned(gr)
                 b === nothing && return
                 isdefined(gr.mod, gr.name) || return
@@ -310,6 +313,19 @@ function surface_uses(M::Module, S::Module = TraitBase)
         end
     end
     sort!(out; by = u -> (string(u.file), u.line, u.name))
+    return out
+end
+# The function an `@assume` names is taken from outside the surface on purpose, and listed as such (`assumptions(M)`): the
+# statement that reads it, or its name in the call's own statement `(i, name)`
+function _assumed_callees(code::Vector{Any})
+    out = Set{Any}()
+    is(x, f) = (x isa Core.SSAValue && (x = code[x.id]); x isa GlobalRef && isdefined(x.mod, x.name) && getglobal(x.mod, x.name) === f)
+    for (i, st) in enumerate(code)
+        ex = Meta.isexpr(st, :(=)) ? st.args[2] : st
+        (Meta.isexpr(ex, :call) && length(ex.args) >= 4 && is(ex.args[1], assumed)) || continue
+        c = is(ex.args[4], Core.kwcall) && length(ex.args) >= 6 ? ex.args[6] : ex.args[4]
+        push!(out, c isa GlobalRef ? (i, c) : c)
+    end
     return out
 end
 # a statement's value at `i` called by a later statement (a constructor from a qualified type)
