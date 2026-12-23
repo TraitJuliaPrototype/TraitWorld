@@ -1712,13 +1712,12 @@ end
 # The code a type gives a call: the functions, types (their constructors) and callable structs of any package in it, the
 # module's own among them, at any depth of its parameters
 function given_code(st::State, @nospecialize(t))
-    h = get!(st.tabs.given, t) do
-        noting(st) do
-            out = Any[]
-            _given!(out, st, t, 0)
-            out
-        end
-    end::Tuple{Vector{Any},Vector{Any}}
+    h = get(st.tabs.given, t, nothing)
+    if h === nothing
+        out = Any[]
+        _, R = noting(() -> _given!(out, st, t, 0), st)
+        h = st.tabs.given[t] = (out, R)
+    end
     isempty(h[2]) || push!(reads_of(st), h[2])
     return h[1]
 end
