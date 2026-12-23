@@ -514,7 +514,11 @@ end
 
 # a type with each stand-in of `vars` printed as its variable: what the author wrote
 function _standins_named(@nospecialize(T), vars::Vector)
-    any(v -> v.standin !== nothing && v.standin isa Type && mentions_standin(T), vars) || return T
+    named = false
+    for v in vars
+        v.standin isa Type && (named = true)
+    end
+    named && mentions_standin(T) || return T
     str = string(T)
     for v in vars
         v.standin isa Type || continue

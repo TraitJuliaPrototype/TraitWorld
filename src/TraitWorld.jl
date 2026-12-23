@@ -122,7 +122,6 @@ precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package lo
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
-precompile(_rule10_after_definition, (Method,))   # reached through a run-time site: a method of a declared function of Base's at the prompt
 precompile(_expand_definition, (Core.SimpleVector, Core.CodeInfo, Module))
 precompile(_image_methods_hook, (Vector{Any}, String))
 precompile(_module_end_hook, (Module,))
@@ -148,6 +147,9 @@ precompile(Base.getproperty, (TypeVar, Symbol))     # a pattern's bound, read at
 # a member's check instances (traits §5.10): made through run-time sites by intent, since they handle any call signature
 precompile(Tuple{typeof(_runtime_site), typeof(_check_instance), Any, UInt64})
 precompile(Tuple{typeof(_runtime_site), typeof(_anchor_mi), Any})
+# rule 10 after a definition (traits §6.8): a method of a declared function of Base's at the prompt or in a program
+precompile(_rule10_after_definition, (Method,))
+precompile(Tuple{typeof(_runtime_site), typeof(_rule10_after_definition), Method})
 
 function __init__()
     # the member hook (compiler §10.4): a member of a pattern is checked at its first use
