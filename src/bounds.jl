@@ -1092,13 +1092,14 @@ function julia_known(st::State, @nospecialize(sig), known, maxm::Int, invoked::U
         return k.rt, k.exct, k
     end
     rt, exct = julia_rtx(st, sig, maxm)
-    (known === nothing || rt isa Const) && return rt, exct, nothing
+    # (a constant result is that of the runs that return: at what the caller knows, every run may raise)
+    (known === nothing || (rt isa Const && exct === Union{})) && return rt, exct, nothing
     ms = matches(lookup(sig, 60, st.world))
     (ms isa Vector && !isempty(ms) && length(ms) <= maxm) || return rt, exct, nothing
     k = known_row(st, sig, known, ms)
     asked!(st, :known, k)
-    ask_below(st, widenconst(k.rt), rt) || return rt, exct, nothing
-    return k.rt, ask_below(st, k.exct, exct) ? k.exct : exct, k
+    ask_below(st, widenconst(k.rt), widenconst(rt)) || return rt, exct, nothing
+    return rt isa Const && k.rt !== Union{} ? rt : k.rt, ask_below(st, k.exct, exct) ? k.exct : exct, k
 end
 done(@nospecialize(rt), @nospecialize(exct = Any)) = CC.Future(CC.CallMeta(rt, exct, CC.Effects(), CC.NoCallInfo()))
 
