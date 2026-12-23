@@ -168,8 +168,9 @@ mutable struct _SigBuild
     overrides::Dict{Int,Any}
     unhandled::Vector{String}
     members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
+    sampled::Bool       # a number of elements is read at one (a vararg, anywhere in the signature or a bound; a count variable)
 end
-_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members)
+_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members, false)
 
 # Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
 # result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
@@ -271,7 +272,7 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
     if p <: Tuple
         ps = Any[]
         for q in p.parameters
-            q isa Core.TypeofVararg && (q = isdefined(q, :T) ? q.T : Any)
+            q isa Core.TypeofVararg && (b.sampled = true; q = isdefined(q, :T) ? q.T : Any)
             push!(ps, _check_arg!(b, q, label, depth + 1))
         end
         any(x -> x === nothing, ps) && return nothing
@@ -287,14 +288,17 @@ end
     CheckSignature
 
 What [`check_signature`](@ref) returns: the method, its signature for the check (`sig`, `nothing` where it cannot be
-formed: `unhandled` says why), and its variables with their stand-ins.
+formed: `unhandled` says why), and its variables with their stand-ins. `sampled`: a number of elements is read at one, so
+what a check makes of that number holds at it only.
 """
 struct CheckSignature
     method::Method
     sig::Any
     vars::Vector{StandInVar}
     unhandled::Vector{String}
+    sampled::Bool
 end
+CheckSignature(m::Method, @nospecialize(sig), vars, unhandled) = CheckSignature(m, sig, vars, unhandled, false)
 
 """
     check_signature(m::Method; overrides) -> CheckSignature
@@ -325,6 +329,7 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
             ub = ub isa Type || ub isa TypeVar ? _substv(ub, vars[i], vals[i]) : ub
         end
         val = if v in countvars
+            b.sampled = true
             _newvar!(b, v.name, :count, 1).standin
         elseif _istrait_type(ub)
             vv = _newvar!(b, v.name, :trait, ub)
@@ -349,7 +354,7 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         else
             push!(b.unhandled, "variable $(v.name) <: $ub"); nothing
         end
-        val === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled)
+        val === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
         push!(vals, val)
     end
     out = Any[]
@@ -362,16 +367,17 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         end
         label = "arg $(i - 1)"
         if p isa Core.TypeofVararg
+            b.sampled = true
             p = isdefined(p, :T) ? p.T : Any
             label *= " (vararg)"
         end
         q = _check_arg!(b, p, label)
-        q === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled)
+        q === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
         push!(out, q)
     end
     S = try Tuple{out...} catch; push!(b.unhandled, "the tuple"); nothing end
-    (S === nothing || Base.has_free_typevars(S)) && return CheckSignature(m, nothing, b.vars, b.unhandled)
-    return CheckSignature(m, S, b.vars, b.unhandled)
+    (S === nothing || Base.has_free_typevars(S)) && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
+    return CheckSignature(m, S, b.vars, b.unhandled, b.sampled)
 end
 function _in_kept_form(v::TypeVar, ps)
     for p in ps

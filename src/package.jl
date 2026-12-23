@@ -388,7 +388,7 @@ function _served_check_signature(m::Method, cs::CheckSignature)
             msig.parameters[k] === Any && (out[k] = I.parameters[k])
         end
         sig = try Tuple{out...} catch; continue end
-        return CheckSignature(cs.method, sig, cs.vars, cs.unhandled)
+        return CheckSignature(cs.method, sig, cs.vars, cs.unhandled, cs.sampled)
     end
     return cs
 end
