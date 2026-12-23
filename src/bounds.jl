@@ -708,7 +708,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
         if p isa Type && isstandin(st, p)
-            I = ask_meet(st, get(() -> bound_of(st, p), met, p), place_type(m, i))
+            I = ask_meet(st, haskey(met, p) ? met[p] : bound_of(st, p), place_type(m, i))
             met[p] = I
         elseif holds_standin(st, p)
             # a stand-in at a nested place: the method's type at the place met with the place's generalization; each
@@ -1548,7 +1548,9 @@ function CC.abstract_call_method(interp::BoundsInterp, method::Method, @nospecia
                                  hardlimit::Bool, si::CC.StmtInfo, sv::AbsIntState; kws...)
     st = interp.st
     candidate = st.allow_inner          # (a member's method at a call its contract types: no part of this frame's verdict)
-    r = @invoke CC.abstract_call_method(interp::AbstractInterpreter, method, sig, sparams, hardlimit, si, sv; kws...)
+    # (each argument's type stated: `@invoke` looks up and keeps a signature for every `sig` otherwise)
+    r = @invoke CC.abstract_call_method(interp::AbstractInterpreter, method::Method, sig::Any, sparams::Core.SimpleVector, hardlimit::Bool,
+                                        si::CC.StmtInfo, sv::AbsIntState; kws...)
     limited = sv in st.limited
     limited && delete!(st.limited, sv)
     candidate && return r
@@ -2056,14 +2058,22 @@ function in_variables(call::CC.CallMeta, interp::BoundsInterp, sv)
     info = call.info isa CC.ConstCallInfo ? call.info.call : call.info
     (call.rt isa Union && info isa CC.MethodMatchInfo && holds_standin(st, call.rt) && holds_standin(st, info.atype) && all(e -> e isa Core.CodeInstance, info.edges)) || return call
     Cs = Base.uniontypes(call.rt)
-    out = filter(Cs) do C
-        by = [i for (i, e) in enumerate(info.edges) if any(X -> typeintersect(X, C) !== Union{}, Base.uniontypes((e::Core.CodeInstance).rettype))]
-        return holds_standin(st, C) || isempty(by) || !all(by) do i
+    # (loops, as no closure is made over a type: each would be compiled for its own)
+    out = Any[]
+    for C in Cs
+        arms = swapped = 0
+        for i in (holds_standin(st, C) ? (1:0) : eachindex(info.edges))
+            meets = false
+            for X in Base.uniontypes((info.edges[i]::Core.CodeInstance).rettype); meets |= typeintersect(X, C) !== Union{}; end
+            meets || continue
+            arms += 1
             sub = IdDict{Any,Any}()
-            swaps!(st, sub, info.atype, (info.results[i]::Core.MethodMatch).spec_types) || return false
+            swaps!(st, sub, info.atype, (info.results[i]::Core.MethodMatch).spec_types) || continue
             D = try substitute(C, sub) catch; C end
-            return D !== C && any(x -> x === D, Cs)
+            D === C && continue
+            for x in Cs; x === D && (swapped += 1; break); end
         end
+        arms > 0 && arms == swapped || push!(out, C)
     end
     return length(out) == length(Cs) ? call : CC.CallMeta(Union{out...}, call.exct, call.effects, call.info)
 end
@@ -2084,7 +2094,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         prev = (st.allow_inner, st.reading, st.invoked)
         st.allow_inner = allow; st.reading = read; st.invoked = nothing
         try
-            return @invoke CC.abstract_call_gf_by_type(interp::AbstractInterpreter, func, ai::CC.ArgInfo, si, at, sv, max_methods; kws...)
+            return @invoke CC.abstract_call_gf_by_type(interp::AbstractInterpreter, func::Any, ai::CC.ArgInfo, si::CC.StmtInfo, at::Any,
+                                                       sv::AbsIntState, max_methods::Int; kws...)
         finally
             st.allow_inner, st.reading, st.invoked = prev
         end
@@ -2301,8 +2312,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
             rt, exct, by = julia_known(st, atype, known, max_methods)
             rt === Union{} && raise_rule!(st, sv, fm, atype, atype, exct, by)
-            # (a constant every run returns, known past the declared type)
-            rt isa Const && ask_below(st, widenconst(rt), drt) && return done(rt)
+            # (in Julia's code read: a constant every run returns, known past the declared type. In the module's own code a branch
+            # stays read at both: at a recursion Julia follows no constant into, the branch not taken now is taken later)
+            rt isa Const && julia_frame(st, sv) && ask_below(st, widenconst(rt), drt) && return done(rt)
         end
         return done(drt)
     end
