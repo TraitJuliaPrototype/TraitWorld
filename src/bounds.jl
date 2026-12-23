@@ -3007,7 +3007,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
     st.mod = M; st.ms = IdSet{Any}(ms)
     out = BoundsVerdict[]
     checked = IdSet{Method}()
-    active = CC.CLOSED_ACTIVE[]
+    active = CC.closed_active()
     mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
     try
         for m in ms
@@ -3029,7 +3029,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 register!(st, cs.vars); register!(st, pvars); register_all!(st, sig)
                 assumed = Any[Mx => X for (X, Mx) in seeds]
                 cc = CC.ClosedCheck(base; package = true, hook = nothing, assumed, unopt = false, modular = true, root)
-                CC.CLOSED_ACTIVE[] = cc
+                CC.closed_active!(cc)
                 for a in assumed
                     CC.note_used_type!(a.first, a.second)
                 end
@@ -3093,8 +3093,8 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
         end
         keep isa Kept && all(v -> v.verdict === :pass, out) && foreach(v -> keep_entry!(keep, st, v), out)
     finally
+        CC.closed_active!(active)
         empty!(st.marks); empty!(st.views); empty!(st.pass); empty!(st.cands)
-        CC.CLOSED_ACTIVE[] = active
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
     return BoundsReport(M, out, time() - t0)
