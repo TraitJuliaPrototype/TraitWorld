@@ -2492,6 +2492,14 @@ CC.bail_out_apply(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.Inf
 # a gain in the result's type: its calls of other owners are typed at them.
 CC.force_const_prop(interp::BoundsInterp, @nospecialize(f), method::Method) =
     (!interp.st.sampled && within(method.module, interp.st.root)) || @invoke CC.force_const_prop(interp::AbstractInterpreter, f, method)
+# A call of the module's own whose result is not used is read as one whose result is: where Julia's recursion limit widens
+# an unused call it answers `Any` with no edge, and the code called is never read (finding 487).
+function CC.abstract_call_method(interp::BoundsInterp, method::Method, @nospecialize(sig), sparams::Core.SimpleVector, hardlimit::Bool,
+                                 si::CC.StmtInfo, sv::AbsIntState; kw...)
+    within(method.module, interp.st.root) && (si = CC.StmtInfo(true, si.saw_latestworld))
+    return @invoke CC.abstract_call_method(interp::AbstractInterpreter, method::Method, sig::Any, sparams::Core.SimpleVector, hardlimit::Bool,
+                                           si::CC.StmtInfo, sv::AbsIntState; kw...)
+end
 # Not where Julia is still inferring the callee at its types, a recursive call (`edge`): below the attempt that frame's result
 # would be `Any`, for "not known yet". (The caller's notes name the inference used, or those Julia gave up.)
 function CC.const_prop_call(interp::BoundsInterp, mi::Core.MethodInstance, result::CC.MethodCallResult, arginfo::CC.ArgInfo,
@@ -2719,11 +2727,8 @@ function check_bounds(M::Module; ms::Vector{Method} = TW.package_entries(M), roo
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
             mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
             PROGRESS[] && (println(stderr, "[bounds] ", m.name, " at ", m.file, ":", m.line, " (", round(time() - t0; digits = 1), " s)"); flush(stderr))
-            # (the entry's own frame is inferred again: its rows start empty. What it noted at another entry's constants stays,
-            # the faults and the reads: a frame between, kept under the owner, is not inferred again, and that entry's kept
-            # verdict is read from here)
-            old = get(st.notes, mi, nothing)
-            old === nothing || (st.notes[mi] = FrameNotes(old.faults, BoundsFault[], Obligation[], CallRow[], old.reads))
+            # (the entry's own frame: its notes start empty, as the frame is inferred again)
+            haskey(st.notes, mi) && delete!(st.notes, mi)
             empty!(st.pass); empty!(st.cands); empty!(st.loose); st.sv = nothing
             # (an operation's method is read at the operation's types for its member where it states none of its own: the
             # membership says which)
