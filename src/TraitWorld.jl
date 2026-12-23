@@ -148,6 +148,9 @@ precompile(Base.getproperty, (TypeVar, Symbol))     # a pattern's bound, read at
 # a member's check instances (traits §5.10): made through run-time sites by intent, since they handle any call signature
 precompile(Tuple{typeof(_runtime_site), typeof(_check_instance), Any, UInt64})
 precompile(Tuple{typeof(_runtime_site), typeof(_anchor_mi), Any})
+# rule 10 after a definition (traits §6.8): a method of a declared function of Base's at the prompt or in a program
+precompile(_rule10_after_definition, (Method,))
+precompile(Tuple{typeof(_runtime_site), typeof(_rule10_after_definition), Method})
 
 function __init__()
     # the member hook (compiler §10.4): a member of a pattern is checked at its first use

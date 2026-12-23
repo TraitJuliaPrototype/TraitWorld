@@ -502,7 +502,7 @@ function _open_places(@nospecialize(sig))
         T in seen && continue
         push!(seen, T)
         if T isa UnionAll
-            _istrait_type(T) && !any(x -> x === T, out) && push!(out, T)
+            _istrait_type(T) && !_in_by_identity(T, out) && push!(out, T)
             continue
         end
         T isa Union && (append!(queue, Base.uniontypes(T)); continue)

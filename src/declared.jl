@@ -514,7 +514,11 @@ end
 
 # a type with each stand-in of `vars` printed as its variable: what the author wrote
 function _standins_named(@nospecialize(T), vars::Vector)
-    any(v -> v.standin !== nothing && v.standin isa Type && mentions_standin(T), vars) || return T
+    named = false
+    for v in vars
+        v.standin isa Type && (named = true)
+    end
+    named && mentions_standin(T) || return T
     str = string(T)
     for v in vars
         v.standin isa Type || continue
@@ -572,8 +576,10 @@ function _act_on(v::DeclaredVerdict, m::Method; at_declaration::Bool = false)
     _runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
     return nothing
 end
-# a plain module's author sees a report while the package is precompiled, or at the prompt (rule 3)
-_author_sees(m::Method) = ccall(:jl_generating_output, Cint, ()) == 1 || Base.moduleroot(m.module) === Main
+# a plain module's author sees a report while the package is precompiled, or at the prompt (rule 3); in a trimmed build
+# as in a session: the program's own methods (`Main`), not the methods of Base's the build's script replaces
+_author_sees(m::Method) = Base.moduleroot(m.module) === Main ||
+                          (ccall(:jl_generating_output, Cint, ()) == 1 && Base.JLOptions().trim == 0)
 
 function _verdict_message(v::DeclaredVerdict)
     m = v.method
@@ -714,12 +720,13 @@ function _function_type_of(m::Method)
     return u.parameters[1]
 end
 
-# whether a definition asks rule 10 after it: a method of a declared function, or of a function a judged method's result
-# rested on
+# whether a definition asks rule 10 after it: a method of a declared function whose result is judged now
+# (`_judged_after`), or of a function a judged method's result rested on
+_judged_after(m::Method, @nospecialize(F)) = !_module_open(m.module) && _has_declared(F) && (_method_mode(m) != 0 || _author_sees(m))
 function _rule10_after_needed(m::Method)
     F = _function_type_of(m)
     F isa DataType || return false
-    _has_declared(F) && return true
+    _judged_after(m, F) && return true
     key = _reach_lookup_key(F)
     return (key !== nothing && haskey(_RULE10_REACH, key)) || haskey(_RULE10_REACH, :any)
 end
@@ -737,7 +744,7 @@ function _rule10_after_definition(m::Method)
     F isa DataType || return nothing
     world = Base.get_world_counter()
     refuse(msg) = (ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m); throw(DeclarationError(msg)))
-    if !_module_open(m.module) && _has_declared(F) && (_method_mode(m) != 0 || _author_sees(m))
+    if _judged_after(m, F)
         reqs = _result_requests(Method[m])
         if !isempty(reqs)
             for v in _judge_results(reqs; world, reach = _RULE10_REACH)
