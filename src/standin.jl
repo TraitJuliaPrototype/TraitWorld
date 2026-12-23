@@ -345,12 +345,34 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         end
         return nothing
     end
+    # The bound of `v`, with the variables it names at their values. Where `v` is bounded by a family written bare and is a
+    # parameter of a type whose own bound there says more, the part of the family under that bound: `W{T,A}` with `A<:Vector`
+    # is a type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
+    function implied(v::TypeVar)
+        ub = substituted(_upper(v))
+        ub isa UnionAll || return ub
+        for p in ps
+            d = _declared_bound(v, p)
+            d === nothing && continue
+            for w in _free_vars(d)
+                w !== v && any(x -> x === w, vars) || continue
+                value!(w)                         # (`T` may stand after `A` in the `where`)
+                failed && return ub
+            end
+            d = substituted(d)
+            _has_free(d) && continue
+            t = typeintersect(ub, d)
+            t === Union{} || return t
+        end
+        return ub
+    end
     function value!(v::TypeVar)
         haskey(vals, v) && return
         vals[v] = nothing
         # read out: it only bounds others from above
         !any(p -> p === v, ps) && any(w -> w.ub === v, vars) && !_limits_below(v, ps) && return
-        ub = substituted(_implied_bound(_upper(v), v, ps))
+        ub = implied(v)
+        failed && return
         val = if v in countvars
             b.sampled = true
             _newvar!(b, v.name, :count, 1).standin
@@ -420,35 +442,28 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
     (S === nothing || Base.has_free_typevars(S)) && return CheckSignature(m, nothing, b.vars, b.unhandled, b.sampled)
     return CheckSignature(m, S, b.vars, b.unhandled, b.sampled)
 end
-# The bound of `v`, or, where `v` is bounded by a family written bare and is a parameter of a type whose own bound there is
-# narrower, that one: `W{T,A}` with `A<:AbstractVector` is a type only where `A<:AbstractVector{T}`, as
-# `struct W{T, A<:AbstractVector{T}}` says
-function _implied_bound(@nospecialize(ub), v::TypeVar, ps)
-    ub isa UnionAll || return ub
-    for p in ps
-        b = _implied_at(ub, v, p)
-        b === nothing || return b
+# The bound that a type declares for its parameter where `p` has the variable `v` there, in the variables of `p`'s other
+# parameters; nothing where no type in `p` declares one
+function _declared_bound(v::TypeVar, @nospecialize(p))
+    p = Base.unwrap_unionall(Base.unwrapva(p))
+    if p isa Union
+        b = _declared_bound(v, p.a)
+        return b === nothing ? _declared_bound(v, p.b) : b
     end
-    return ub
-end
-function _implied_at(@nospecialize(ub), v::TypeVar, @nospecialize(p))
-    p = Base.unwrap_unionall(p)
-    p isa Union && return something(_implied_at(ub, v, p.a), Some(_implied_at(ub, v, p.b)))
     p isa DataType || return nothing
     for i in 1:length(p.parameters)
         q = p.parameters[i]
-        if q === v && p.name !== Tuple.name
+        if q !== v
+            b = _declared_bound(v, q)
+            b === nothing || return b
+        elseif p.name !== Tuple.name
             W = p.name.wrapper
             for j in 1:i-1
-                W isa UnionAll || return nothing
-                W = try W{p.parameters[j]} catch; return nothing end
+                W isa UnionAll || break
+                W = try W{p.parameters[j]} catch; nothing end
             end
-            W isa UnionAll || return nothing
-            b = W.var.ub
-            return b !== Any && b isa Type && b <: ub ? b : nothing
+            W isa UnionAll && W.var.ub !== Any && W.var.ub isa Type && return W.var.ub
         end
-        b = _implied_at(ub, v, q)
-        b === nothing || return b
     end
     return nothing
 end

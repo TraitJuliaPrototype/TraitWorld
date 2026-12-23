@@ -162,11 +162,25 @@ function _expand_definition(argdata::Core.SimpleVector, code::Core.CodeInfo, mod
         _box_formable(X, i, via, fatypes) || continue
         push!(pos, i); push!(traits, X); push!(vias, via)
     end
+    # an argument typed by a variable above one that an argument not boxed is under (`v::Vector{S}, x::X` with `S<:X`): at the
+    # kept forms, `X` would be above the box and above a plain member's type, which its bound there is not. Such an argument
+    # is not boxed; it is then itself one that others may lie under.
+    plain = _above_plain(fatypes, pos)
+    k = 1
+    while k <= length(pos)
+        v = vias[k]
+        if v isa TypeVar && _in_vars(v, plain)
+            deleteat!(pos, k); deleteat!(traits, k); deleteat!(vias, k)
+            plain = _above_plain(fatypes, pos)
+            k = 1
+        else
+            k += 1
+        end
+    end
     isempty(pos) && return nothing
     # the method as written, at the kept forms: an argument's type, or a `where` variable's bound
     katypes = Any[atypes...]
     ktvars = Any[tvars...]
-    plain = _above_plain(fatypes, pos)
     for (k, i) in enumerate(pos)
         v = vias[k]
         if v === nothing
@@ -332,6 +346,12 @@ function _box_end(v::TypeVar, plain::Vector{TypeVar})
         v = v.ub
     end
     return v
+end
+function _in_vars(v::TypeVar, vs::Vector{TypeVar})
+    for w in vs
+        w === v && return true
+    end
+    return false
 end
 function _above_plain(atypes, pos::Vector{Int})
     vs = TypeVar[]

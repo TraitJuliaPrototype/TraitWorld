@@ -53,6 +53,19 @@ function _close_params(@nospecialize(X))
     end
     return X
 end
+# a family as a variable's bound (`V<:Vector`, `V<:Vector{<:Sh}`), closed: its own variables at the box of a trait or at
+# stand-ins; nothing where no concrete type comes of it
+function _close_family(@nospecialize(lb), @nospecialize(t))
+    t isa UnionAll || return nothing
+    (u = Base.unwrap_unionall(t); u isa DataType && u.name in _KEPT_NAMES) && return nothing       # a box, or a wrapper, of any member
+    while t isa UnionAll
+        X = _box_trait(t.var)
+        T = X === nothing ? _stand_in(t.var.lb, t.var.ub) : _close_params(X)
+        T === nothing && return nothing
+        t = try t{X === nothing ? T : Dynamic{T}} catch; return nothing end
+    end
+    return isconcretetype(t) && lb isa Type && lb <: t ? t : nothing
+end
 _substv(@nospecialize(t), v::TypeVar, @nospecialize(x)) =
     t === v ? x : t isa Type && Base.has_free_typevars(t) && _names_var(t, v) ? (try (UnionAll(v, t)){x} catch; t end) : t
 function _names_var(@nospecialize(t), v::TypeVar)       # whether `v` itself is free in `t` (one that only bounds such a variable is not)
@@ -103,6 +116,7 @@ function box_signature(m::Method)
             try Dynamic{Xc} catch; return nothing end
         else
             T = _stand_in(lb, ub)
+            T === nothing && (T = _close_family(lb, ub))
             T === nothing && return nothing
             T
         end
