@@ -313,7 +313,7 @@ function _pirate_sites(keep, world::UInt)
             T = sigx isa CC.CallSigBackedge ? sigx.sig : sigx isa Type ? sigx : e.specTypes
             _owned_or_julia(m) && continue
             definer = owner(m.module)
-            _stakeholder(definer, T) && continue
+            (_stakeholder(definer, T) || _no_pirate(m)) && continue
             file, line = _edge_place(ci, caller, e)
             any(p -> p.file === file && p.line == line, pirates) && continue
             push!(pirates, RuntimeSite(:pirate, caller, file, line, _callform(T),

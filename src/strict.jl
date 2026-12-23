@@ -224,7 +224,7 @@ end
 
 "The fact `(sig, caller)` a pirate `m` would win at, by a definer that holds no stake there, or `nothing`."
 function _strict_violation(m::Method)
-    _owned_or_julia(m) && return nothing
+    _no_pirate(m, Base.get_world_counter()) && return nothing
     return _winning_fact(m, _NoStake(owner(m.module)))
 end
 
@@ -289,7 +289,7 @@ end
 function _strict_after!(m::Method)
     log = _strict_log_stop!()
     log isa Vector || return nothing
-    _owned_or_julia(m) && return nothing
+    _no_pirate(m) && return nothing
     definer = owner(m.module)
     v = _strict_log_hit(log, definer)
     if v !== nothing
@@ -610,7 +610,7 @@ function _load_pirates(log::Vector{Any})
         m = (ms[1]::Core.MethodMatch).method
         (m, s) in seen && continue
         push!(seen, (m, s))
-        _owned_or_julia(m) && continue
+        _no_pirate(m) && continue
         d = owner(m.module)
         _stakeholder(d, s) && continue
         push!(out, PirateAtLoadError(m, d, s, ci))

@@ -106,13 +106,13 @@ function _report_endings!(es::Vector{Any})
             if _is_membership_method(cause)
                 _membership_method_pirate(cause) || continue
             else
-                _owned_or_julia(cause) && continue
+                _no_pirate(cause) && continue
             end
             key = cause
         elseif kind === :validation
             s = cause isa Core.MethodInstance ? cause.specTypes : cause isa Type ? cause : continue
             m = _selected_at(s, world)
-            (m === nothing || _owned_or_julia(m)) && continue
+            (m === nothing || _no_pirate(m)) && continue
             _stakeholder(owner(m.module), s) && continue
             key = m
             haskey(sigs, m) || (sigs[m] = s)

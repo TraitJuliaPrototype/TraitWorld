@@ -443,6 +443,16 @@ function _ambiguity_text(m::Method, m2::Method, @nospecialize(at))
     return string("method ", _callform(m.sig), " of ", where_(m), " is ambiguous with ", _callform(m2.sig), " of ",
                   where_(m2), " at ", _callform(at), "; a method at ", _callform(at), " would resolve it")
 end
+# who may write the methods the report names: whoever loads both, where they take only calls that are ambiguous; else the
+# owners (traits §12.2)
+function _who_may_resolve(ats::Vector{Any}, world::UInt)
+    for at in ats
+        _owner_only_owner(at) === nothing && _only_ambiguous(at, nothing, world) ||
+            return "\n  The owner of the function, or of a type in the signature, can define that method."
+    end
+    return "\n  Any module that loads both may define that method, a script or a package of your own: it takes only calls " *
+           "that are ambiguous without it, so it is no pirate's (traits §12.2)."
+end
 
 # After a package's load (`Base.package_callbacks`): the ambiguities the image's methods meet with methods of the packages
 # loaded before (rule 17), reported once each. A member whose membership this load activated is the runtime's report.
@@ -461,7 +471,7 @@ function _ambiguities_at_load!(_pkg = nothing)
         end
     end
     world = Base.get_world_counter()
-    msgs = String[]
+    rs = Tuple{Method,Method,Any}[]
     for m in ms
         m = m::Method
         # a method of a function that has a method at a trait, or in a module in a fully typed mode
@@ -471,11 +481,26 @@ function _ambiguities_at_load!(_pkg = nothing)
             key = (objectid(a) < objectid(b) ? (a, b) : (b, a), at)
             key in _AMBIG_SEEN && continue
             push!(_AMBIG_SEEN, key)
-            push!(msgs, _ambiguity_text(a, b, at))
+            push!(rs, (a, b, at))
         end
     end
-    isempty(msgs) || _runtime_site(() -> @warn("an ambiguity between two packages loaded together (rule 17): " *
-        join(msgs, "\n  ") * "\n  The one who loads both can resolve it by defining that method."))
+    isempty(rs) && return nothing
+    # while a package is built, at its end: the package that loads both may break the tie itself
+    ccall(:jl_generating_output, Cint, ()) == 1 ? append!(_AMBIG_AT_END, rs) : _warn_ambiguities(rs, world)
+    return nothing
+end
+const _AMBIG_AT_END = Tuple{Method,Method,Any}[]
+function _ambiguities_at_end!()
+    rs = copy(_AMBIG_AT_END)
+    empty!(_AMBIG_AT_END)
+    world = Base.get_world_counter()
+    filter!(r -> _ambiguous_at(r[1], r[2], r[3], world), rs)
+    isempty(rs) || _warn_ambiguities(rs, world)
+    return nothing
+end
+_warn_ambiguities(rs::Vector{Tuple{Method,Method,Any}}, world::UInt) = _runtime_site() do
+    @warn "an ambiguity between two packages loaded together (rule 17): " *
+        join([_ambiguity_text(a, b, at) for (a, b, at) in rs], "\n  ") * _who_may_resolve(Any[r[3] for r in rs], world)
     return nothing
 end
 
@@ -485,14 +510,15 @@ function _ambiguities_at_definition!(m::Method)
     _scope_function!(m)
     _names_set(m.sig) || return nothing
     msgs = String[]
+    ats = Any[]
     for (a, b, at) in method_ambiguities(m)
         key = (objectid(a) < objectid(b) ? (a, b) : (b, a), at)
         key in _AMBIG_SEEN && continue
         push!(_AMBIG_SEEN, key)
-        push!(msgs, _ambiguity_text(a, b, at))
+        push!(msgs, _ambiguity_text(a, b, at)); push!(ats, at)
     end
     isempty(msgs) || @warn("an ambiguity between two packages (rule 17): " * join(msgs, "\n  ") *
-        "\n  Define that method to resolve it.")
+        _who_may_resolve(ats, Base.get_world_counter()))
     return nothing
 end
 

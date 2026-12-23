@@ -681,6 +681,8 @@ end
 function _image_methods_hook(ms::Vector{Any}, pkg::String)
     _ambiguities_pending!(ms)            # rule 17: reported after the load
     _named_parts_pending!(ms)            # and the types these methods' unions name that lose their calls (traits §6.3)
+    twice = _replaced_breakers(ms)       # two packages' methods at one signature (traits §12.2)
+    isempty(twice) || _runtime_site(_warn_replaced_breakers, twice)
     drop = Any[]
     for m in ms
         m isa Method || continue
@@ -729,6 +731,8 @@ function _module_end_hook(m::Module)
     end
     # what its methods and memberships hide of a type another method names, where no later method decided it (traits §6.3)
     haskey(_NAMED_PENDING, m) && _runtime_site(_named_parts_at_end, m)
+    # the ties of the packages it loads that it did not break (rule 17), at the end of the package being built
+    isempty(_AMBIG_AT_END) || Base.moduleroot(m) !== m || _runtime_site(_ambiguities_at_end!)
     # a module in a fully typed mode: the package check, all its entries in one check (traits §14.3), rule 10's results
     # with them; any other module: rule 10's results at its end (traits §6.8)
     # (the check is the library's tool over any code: reached through a run-time site, W-167)

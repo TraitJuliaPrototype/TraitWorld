@@ -302,6 +302,83 @@ function owned_method(m::Method)
     return false
 end
 
+# --- a tie broken by whoever loads both (traits §12.2) --------------------------------------------------------------------
+
+# Whether every call that a method at `sig` takes is ambiguous without it, in the world `world`: two methods take all of
+# `sig`, neither before the other, and each third method that comes before both, so that it wins somewhere in `sig`, comes
+# before `sig` too and keeps those calls. A call that worked is then answered as before, and a call with no method is none of
+# `sig`'s. `m`, where the method exists, is left out. A signature whose calls are tied by a different pair in each part is
+# not decided: false.
+function _only_ambiguous(@nospecialize(sig), m::Union{Method,Nothing}, world::UInt)
+    ms = _matches(sig, world)
+    ms isa Vector || return false
+    all = Method[]
+    for x in ms
+        t = (x::Core.MethodMatch).method
+        t === m || push!(all, t)
+    end
+    cover = Method[]
+    for t in all
+        sig <: t.sig && push!(cover, t)
+    end
+    for i in 2:length(cover), j in 1:i-1
+        a, b = cover[i], cover[j]
+        (_sig_before(a.sig, b.sig) || _sig_before(b.sig, a.sig)) && continue
+        kept = true
+        for t in all
+            (t === a || t === b) && continue
+            _sig_before(t.sig, a.sig) && _sig_before(t.sig, b.sig) && !_sig_before(t.sig, sig) && (kept = false; break)
+        end
+        kept && return true
+    end
+    return false
+end
+
+# Whether `m` breaks a tie and does nothing else: it takes only calls that were ambiguous before it, so it is no pirate,
+# whoever defines it. A method of an owner-only function is judged by its owner alone: its calls are settled at any
+# signature (facts §3), not only at the tie. `world`: the one before the method's definition, in every question: a tie that
+# came later was none when the method took its calls.
+# A method that its own package writes again takes what the one it replaces took: judged as that one was.
+function _breaks_tie(m::Method, world::UInt)
+    _owner_only_owner(m.sig) === nothing || return false
+    while true
+        old = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), m.sig, nothing, world)
+        (old isa Method && old !== m && _same_signature(old.sig, m.sig) &&
+         _package_root(old.module) === _package_root(m.module)) || break
+        m = old
+        world = _world_before(old)
+    end
+    return _only_ambiguous(m.sig, m, world)
+end
+# the world before an installed method's definition; the present one for a method on its way in
+_world_before(m::Method) = (w = m.primary_world; w == typemax(UInt) || w <= 1 ? Base.get_world_counter() : UInt(w) - 1)
+# whether a method defined, or on its way in, is no pirate's
+_no_pirate(m::Method, world::UInt = _world_before(m)) = _owned_or_julia(m) || _runtime_site(_breaks_tie, m, world)::Bool
+
+# Two packages that each break one tie: the image loaded last replaces the other's method, at the same signature. Said at
+# the load, before the image's methods are activated: neither owns the call, and no code need rest on it for its answer to change.
+function _replaced_breakers(ms::Vector{Any})
+    out = Tuple{Method,Method}[]
+    world = Base.get_world_counter()
+    for m in ms
+        (m isa Method && !_is_membership_method(m)) || continue
+        f = _function_of_method(m)
+        (f !== nothing && f in _AMBIG_SCOPED) || continue
+        old = ccall(:jl_gf_invoke_lookup, Any, (Any, Any, UInt), m.sig, nothing, world)
+        (old isa Method && old !== m && _same_signature(old.sig, m.sig)) || continue
+        _package_root(old.module) === _package_root(m.module) && continue
+        _owned_or_julia(m) || push!(out, (old, m))
+    end
+    return out
+end
+function _warn_replaced_breakers(rs::Vector{Tuple{Method,Method}})
+    at(x) = string(_owner_name(_package_root(x.module)), " (", basename(string(x.file)), ":", x.line, ")")
+    @warn "two packages define one method that the later does not own; the later's is in force (traits §12.2):\n  " *
+        join([string(_callform(m.sig), " of ", at(m), " replaces that of ", at(old)) for (old, m) in rs], "\n  ") *
+        "\n  Load only one of the two: which answers depends on the order of the loads."
+    return nothing
+end
+
 # loops rather than `any` with a closure: a closure over an untyped value is compiled per the value's
 # type where a run-time site reaches it, in every session (E-322)
 function _owns_any(@nospecialize(definer), owners::Base.IdSet{Any})
@@ -673,7 +750,7 @@ _no_pirates(m::Module) = (ccall(:jl_get_module_trait_options, Cint, (Any,), m) &
 
 function _check_pirate(m::Method)
     _no_pirates(m.module) || return nothing
-    owned_method(m) && return nothing
+    _no_pirate(m, Base.get_world_counter()) && return nothing
     definer = owner(m.module)
     head = "$(_callform(m.sig)) in $(m.module) is a pirate, and the scope declares `no_pirates`: "
     _owner_only_owner(m.sig) === nothing &&

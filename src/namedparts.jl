@@ -59,11 +59,15 @@ function _method_twin(m::Method)
     return c === nothing || c === m.sig || c == m.sig ? nothing : c
 end
 
-# A function's methods with a twin, `(method, twin)`: read from the runtime's list of the function's methods at sets, which
+# A function's methods with a twin: read from the runtime's list of the function's methods at sets, which
 # only grows, so each method is looked at once. Keyed by the function's TypeName, as that list is (all constructors share one).
-const _TWINS = IdDict{Any,Tuple{Int,Vector{Tuple{Method,Any}}}}()
+struct _Twin
+    u::Method
+    C::Any
+end
+const _TWINS = IdDict{Any,Tuple{Int,Vector{_Twin}}}()
 const _NAMED_LOCK = ReentrantLock()
-const _NO_TWINS = Tuple{Method,Any}[]
+const _NO_TWINS = _Twin[]
 _methods_at_sets(@nospecialize(ft)) = ccall(:jl_func_methods_at_sets, Any, (Any,), ft)::Core.SimpleVector
 function _twins_of(@nospecialize(ft))
     ms = _methods_at_sets(ft)
@@ -77,7 +81,7 @@ function _twins_of(@nospecialize(ft))
         for i in n+1:length(ms)
             u = ms[i]::Method
             c = _method_twin(u)
-            c === nothing || push!(v, (u, c))
+            c === nothing || push!(v, _Twin(u, c))
         end
         _TWINS[key] = (length(ms), v)
         return v
@@ -125,7 +129,8 @@ function _named_parts_of(m::Method, world::UInt)
     out = _NamedPart[]
     ft = _function_type(m)
     (ft === nothing || ft === typeof(Core.kwcall)) && return out     # (a keyword method's positional one says it)
-    for (u, C) in _twins_of(ft)
+    for t in _twins_of(ft)
+        u, C = t.u, t.C
         (u === m || _same_signature(u.sig, m.sig)) && continue
         at = _hides(m, u, C, world)
         at === nothing || !_live(u) || push!(out, _NamedPart(m, u, C, at))
@@ -171,7 +176,8 @@ function _named_parts_since(@nospecialize(X), since::UInt, world::UInt)
             push!(done, m)
             ft = _function_type(m)
             (ft === nothing || ft === typeof(Core.kwcall)) && continue
-            for (u, C) in _twins_of(ft)
+            for t in _twins_of(ft)
+                u, C = t.u, t.C
                 (u === m || !_sig_before(m.sig, u.sig)) && continue
                 at = _hides(m, u, C, world)
                 at === nothing && continue
@@ -267,10 +273,14 @@ function _warn_named_parts(rs::Vector{_NamedPart})
     return nothing
 end
 
-# whether a definition asks: its function has a method at a trait
-_named_parts_needed(m::Method) = (ft = _function_type(m); ft !== nothing && !isempty(_methods_at_sets(ft)))
-# (before it is in the table the runtime's list does not hold it)
-_named_parts_asked_before(m::Method) = STRICT[] && !_module_open(m.module) && (_named_parts_needed(m) || !_names_no_set(m.sig))
+# whether a definition asks: its function has a method with a twin, or it may have one itself (before it is in the table
+# the runtime's list does not hold it)
+function _named_parts_needed(m::Method)
+    ft = _function_type(m)
+    ft === nothing && return false
+    return !_names_no_set(m.sig) || !isempty(_twins_of(ft))
+end
+_named_parts_asked_before(m::Method) = STRICT[] && !_module_open(m.module) && _named_parts_needed(m)
 
 function _named_parts_before(m::Method)
     rs = _named_parts_of(m, Base.get_world_counter())
@@ -328,7 +338,9 @@ const _NAMED_IMAGE_METHODS = Method[]
 const _NAMED_CURSOR = Ref(0)
 function _named_parts_pending!(ms::Vector{Any})
     for m in ms
-        m isa Method && _named_parts_needed(m) && push!(_NAMED_IMAGE_METHODS, m)
+        m isa Method || continue
+        ft = _function_type(m)
+        ft === nothing || isempty(_methods_at_sets(ft)) || push!(_NAMED_IMAGE_METHODS, m)
     end
     return nothing
 end
