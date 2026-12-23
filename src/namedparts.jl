@@ -14,7 +14,7 @@
 # It asks the runtime's own order and keeps nothing of its own but the twins.
 
 # whether a union's part is a trait: a set, or a variable bounded by one (`Union{Nothing, T} where T<:Shape`)
-_trait_part(@nospecialize(t)) = istrait(t isa TypeVar ? t.ub : t)
+_trait_part(@nospecialize(t)) = istrait(t isa TypeVar ? getfield(t, :ub) : t)
 
 # the twin of a type at a place where a narrower type gives a narrower signature; `nothing` where no part is left
 function _closed_twin(@nospecialize(t))
@@ -25,14 +25,16 @@ function _closed_twin(@nospecialize(t))
         b === nothing && return a
         return a === t.a && b === t.b ? t : Union{a, b}
     elseif t isa UnionAll
-        ub = _closed_twin(t.var.ub)
+        var = getfield(t, :var)::TypeVar
+        ub0 = getfield(var, :ub)
+        ub = _closed_twin(ub0)
         ub === nothing && return nothing
         body = _closed_twin(t.body)
         body === nothing && return nothing
-        ub === t.var.ub && body === t.body && return t
-        body = UnionAll(t.var, body)
-        (ub === t.var.ub || !(body isa UnionAll)) && return body
-        v = TypeVar(t.var.name, t.var.lb, ub)
+        ub === ub0 && body === t.body && return t
+        body = UnionAll(var, body)
+        (ub === ub0 || !(body isa UnionAll)) && return body
+        v = TypeVar(getfield(var, :name), getfield(var, :lb), ub)
         return UnionAll(v, body{v})
     elseif t isa Core.TypeofVararg
         isdefined(t, :T) || return t
@@ -226,7 +228,7 @@ end
 function _part_named(r::_NamedPart)
     us, cs, as = (Base.unwrap_unionall(x) for x in (r.u.sig, r.C, r.at))
     parts = String[]
-    top(@nospecialize(p)) = (p isa Core.TypeofVararg && (p = Base.unwrapva(p)); p isa TypeVar ? p.ub : p)
+    top(@nospecialize(p)) = (p isa Core.TypeofVararg && (p = Base.unwrapva(p)); p isa TypeVar ? getfield(p, :ub) : p)
     n = min(length(us.parameters), length(cs.parameters), length(as.parameters))
     for i in 2:n
         c, a = top(cs.parameters[i]), top(as.parameters[i])

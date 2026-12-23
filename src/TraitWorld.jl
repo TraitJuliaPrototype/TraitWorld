@@ -105,6 +105,8 @@ precompile(_image_methods_seen!, (Vector{Any},))
 precompile(_named_parts_after, (Method,))          # at a definition, and at a membership
 precompile(_named_parts_at_membership!, (Any, Any, Module, Any, UInt))
 precompile(_named_parts_at_end, (Module,))
+precompile(_constructors_twins, (Any, Vector{_Twin}))      # (at a load of a package with a constructor at a mixed union)
+precompile(_constructed_name, (Any,))
 precompile(isempty, (Vector{_NamedPart},))
 precompile(iterate, (Vector{_NamedPart},))
 precompile(isempty, (Vector{_Twin},))
