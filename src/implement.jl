@@ -149,7 +149,11 @@ const _CheckError = Union{ImplementError,TraitUseError,OwnershipError,Declaratio
 function _implement_caught!(mod::Module, traits::Vector{Any}, @nospecialize(body), tvs::Vector{Any},
                             by::Union{Nothing,Symbol}, block)
     try
+        # an interrupt is held until the declaration is made and checked, as the runtime holds it for a first use's check
+        # (compiler §10.4): a `catch` of the check's would take it for "nothing known", and the member would stand unchecked
+        Base.sigatomic_begin()
         _implement_vars!(mod, traits, body, tvs, by, block)
+        Base.sigatomic_end()
         return nothing
     catch e
         (e isa _CheckError || e isa PirateError) || rethrow()
