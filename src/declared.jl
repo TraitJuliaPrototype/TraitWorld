@@ -62,7 +62,8 @@ _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
 _callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
 # the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
 # `DataType`, whose module is `Core`: never the callee's owner)
-_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : parentmodule(f)) :
+# (`(::Type{U})(x)` at a union `U`: its first member's module; `Union{}` is Core's)
+_callee_module(@nospecialize(f)) = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : u isa Union ? _callee_module(u.a) : Core) :
                                                 typeof(f).name.module
 # the callable a callee type names, or nothing: a function, or the type a constructor's `Type{X}` names
 function _callee_object(@nospecialize(F))
@@ -785,6 +786,7 @@ function _implicit_declaration!(m::Method)
     F = u.parameters[1]
     f = _callee_object(F)
     (f !== nothing && _callee_module(f) === m.module) || return nothing
+    f isa Type && !(Base.unwrap_unionall(f) isa DataType) && return nothing      # a union has no name to be public by
     nm = nameof(f)
     Base.ispublic(m.module, nm) || return nothing
     for e in _entries(f)

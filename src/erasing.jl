@@ -166,15 +166,15 @@ function _expand_definition(argdata::Core.SimpleVector, code::Core.CodeInfo, mod
     # the method as written, at the kept forms: an argument's type, or a `where` variable's bound
     katypes = Any[atypes...]
     ktvars = Any[tvars...]
-    _detach_plain!(katypes, ktvars, tvars, vias)
+    plain = _above_plain(fatypes, pos)
     for (k, i) in enumerate(pos)
         v = vias[k]
         if v === nothing
             katypes[i] = _kept_forms(fatypes[i] === atypes[i] ? traits[k] : atypes[i])
         else
-            # the variable at its chain's end, whose bound the trait is, as it stands now (an earlier replacement may have
-            # rebuilt it), with that bound replaced: the variables below it keep their links
-            vi = _svec_index(_chain_end(v), tvars)::Int
+            # the variable whose bound becomes the kept forms (its own, or its chain's end), as it stands now (an earlier
+            # replacement may have rebuilt it): the variables below it keep their links
+            vi = _svec_index(_box_end(v, plain), tvars)::Int
             cur = ktvars[vi]::TypeVar
             X = traits[k]
             X = foldl((t, j) -> ktvars[j] === tvars[j] ? t : _subst(t, tvars[j]::TypeVar, ktvars[j]), eachindex(ktvars); init = X)
@@ -300,13 +300,6 @@ function _box_formable(@nospecialize(X), i::Int, @nospecialize(via), atypes)
     via isa TypeVar && any(v -> v === via, _free_vars(X)) && return false
     return true
 end
-# the last variable of a chain of bounds (`X` of `S<:X, X<:Tr`)
-function _chain_end(v::TypeVar)
-    while v.ub isa TypeVar
-        v = v.ub
-    end
-    return v
-end
 # Whether the arguments fix the variable `v`, so that what lies under it is under one type: it occurs in an invariant
 # position, in a tuple or a vararg, or types two arguments (Julia's rule of the diagonal). Where it types one argument, or
 # none, `S<:v` asks of `S` what `v`'s own bound does.
@@ -328,20 +321,31 @@ function _limits_below(v::TypeVar, atypes)
     end
     return false
 end
-# An argument that takes its value as it is (its variable occurs elsewhere) may share a chain with one that is boxed
-# (`x::S, y::R, z::Vector{R}` with `S<:X, R<:X, X<:Tr`): its variable is put at the chain's bound itself, the same
-# signature, before the chain's end is put at the kept forms.
-function _detach_plain!(katypes::Vector{Any}, ktvars::Vector{Any}, tvars::Core.SimpleVector, vias::Vector{Any})
-    atypes = copy(katypes)
-    for j in 1:length(tvars)
-        w = tvars[j]::TypeVar
-        w.ub isa TypeVar && !any(v -> v === w, vias) || continue
-        any(v -> v isa TypeVar && _chain_end(v) === _chain_end(w), vias) || continue
-        any(t -> t === w, atypes) || _limits_below(w, atypes) || continue
-        cur = ktvars[j]::TypeVar
-        _replace_var!(katypes, ktvars, cur, TypeVar(cur.name, cur.lb, _upper(cur)))
+# The variable whose bound is put at the kept forms for a boxed argument typed by `v`: the last of its chain that no
+# argument taking its value as it is lies under (`x::S, y::R, z::Vector{R}` with `S<:X, R<:X, X<:Tr`: `S`, as `X` bounds
+# `R`; where every argument under `X` is boxed, `X`). `plain`: the variables above the arguments not boxed.
+function _box_end(v::TypeVar, plain::Vector{TypeVar})
+    while v.ub isa TypeVar
+        for w in plain
+            w === v.ub && return v
+        end
+        v = v.ub
     end
-    return nothing
+    return v
+end
+function _above_plain(atypes, pos::Vector{Int})
+    vs = TypeVar[]
+    for j in 1:length(atypes)
+        j in pos || _arg_vars!(vs, atypes[j], atypes)
+    end
+    for k in 1:length(vs)                  # with the links of their chains
+        v = vs[k]
+        while v.ub isa TypeVar
+            v = v.ub
+            push!(vs, v)
+        end
+    end
+    return vs
 end
 # `old` replaced by `new` in the argument types and the variables' bounds; a variable whose bound names `old` is
 # rebuilt, and replaced in turn
@@ -365,15 +369,19 @@ function _others_vars(atypes, i::Int)
     others = TypeVar[]
     for j in 1:length(atypes)
         j == i && continue
-        t = atypes[j]
-        if t isa TypeVar && t.ub === Any && _types_one(t, atypes)
-            # an untyped argument whose variable is above another (`y::Z` with `Z>:S`) takes every value: it fixes nothing
-            any(w -> w === t, others) || push!(others, t)
-        else
-            _collect_vars_deep!(others, t)
-        end
+        _arg_vars!(others, atypes[j], atypes)
     end
     return others
+end
+# the variables the argument type `t` fixes or limits
+function _arg_vars!(vs::Vector{TypeVar}, @nospecialize(t), atypes)
+    if t isa TypeVar && t.ub === Any && _types_one(t, atypes)
+        # an untyped argument whose variable is above another (`y::Z` with `Z>:S`) takes every value: it fixes nothing
+        any(w -> w === t, vs) || push!(vs, t)
+    else
+        _collect_vars_deep!(vs, t)
+    end
+    return vs
 end
 function _types_one(v::TypeVar, atypes)       # whether `v` is the type of one argument (by index: W-167)
     n = 0

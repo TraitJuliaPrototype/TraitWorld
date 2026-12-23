@@ -253,7 +253,10 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         return D
     end
     p === Any && return _newvar!(b, label, :open, Any).standin
-    p isa Union && return Union{Any[_check_arg!(b, t, label, depth + 1) for t in Base.uniontypes(p)]...}
+    if p isa Union
+        arms = Any[_check_arg!(b, t, label, depth + 1) for t in Base.uniontypes(p)]
+        return any(x -> x === nothing, arms) ? nothing : Union{arms...}      # (an arm that cannot be formed: `b.unhandled` says why)
+    end
     if p isa UnionAll
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
@@ -375,13 +378,13 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
             push!(b.unhandled, "variable $(v.name) <: $ub"); nothing
         end
         val === nothing && (failed = true; return)
-        if _limits_below(v, ps)
+        if val isa Type && _limits_below(v, ps)      # (a variable that counts is read at a number)
             # what lies below it: the variables whose chain it is the first fixed one of, and its lower bound
             for w in vars
                 limit(w) === v || continue
                 value!(w)
                 x = vals[w]
-                x === nothing || (val = Union{val, x})
+                x isa Type && (val = Union{val, x})
             end
             for w in _free_vars(v.lb)
                 value!(w)

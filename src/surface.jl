@@ -95,7 +95,7 @@ function _default_ctor(m::Method)
     T = Base.unwrap_unionall(F.parameters[1])
     (T isa DataType && !isabstracttype(T) && isstructtype(T) && T.name.module === m.module) || return :none
     n = length(u.parameters) - 1
-    n == fieldcount(T) || return :none
+    n == Base.datatype_fieldcount(T) || return :none       # (nothing where the count is open: a `Tuple`, a `NamedTuple`)
     args = u.parameters[2:end]
     n > 0 && all(a -> a === Any, args) && return :untyped
     ft = Base.unwrap_unionall(T.name.wrapper)
