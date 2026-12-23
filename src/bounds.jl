@@ -1774,6 +1774,8 @@ function owner_asks!(st::State, sv, @nospecialize(fm), @nospecialize(atype), m::
     (is_julias(m.module) || of_library(m)) && return true
     if within(m.module, st.root)
         read_here(st, m) && return true
+        (Base.unwrap_unionall(atype)::DataType).parameters[1] isa Union &&
+            (fault!(st, sv, :notyet, fm, Msg("not yet: a call of one of several functions, one of them the module's own (write each function's call in its branch): ", atype)); return false)
         fault!(st, sv, :notyet, fm, Msg("not yet: a method of the module's own, no entry of its check, run by another owner's code (call it from the module's own code, a loop in place of `map`): ",
                                         m.sig, ", at ", atype))
         return false
