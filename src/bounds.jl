@@ -120,13 +120,13 @@ struct WorldTables
     reads::IdDict{Any,Vector{Any}}                      # a frame => what its calls' information names past Julia's edges
     placed::IdSet{Any}                                  # the fresh stand-ins a settled own call read its abstract places at
     known::IdDict{Any,Vector{Any}}                      # another owner's call => its results at what a caller knows (`KnownRow`)
-    given::IdDict{Any,Vector{Any}}                      # a type => the code it gives a call (`given_code`)
+    given::IdDict{Any,Tuple{Vector{Any},Vector{Any}}}   # a type => the code it gives a call (`given_code`); its reads
     entries::IdDict{Any,IdSet{Any}}                     # the checked package's root => its entries (`read_here`)
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
                             IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,String,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}(),
-                            IdDict{Any,Vector{Any}}(), IdDict{Any,IdSet{Any}}())
+                            IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}())
 
 mutable struct State
     root::Module
@@ -1712,11 +1712,15 @@ end
 # The code a type gives a call: the functions, types (their constructors) and callable structs of any package in it, the
 # module's own among them, at any depth of its parameters
 function given_code(st::State, @nospecialize(t))
-    return get!(st.tabs.given, t) do
-        out = Any[]
-        _given!(out, st, t, 0)
-        out
-    end::Vector{Any}
+    h = get!(st.tabs.given, t) do
+        noting(st) do
+            out = Any[]
+            _given!(out, st, t, 0)
+            out
+        end
+    end::Tuple{Vector{Any},Vector{Any}}
+    isempty(h[2]) || push!(reads_of(st), h[2])
+    return h[1]
 end
 function _given!(out::Vector{Any}, st::State, @nospecialize(t), d::Int)
     d > 8 && return
@@ -1748,6 +1752,8 @@ function names(@nospecialize(t), @nospecialize(g), d::Int = 0)
     g isa DataType && g.name === Type.body.name && t.name !== g.name && t === g.parameters[1] && return true
     return any(q -> names(q, g, d + 1), t.parameters)
 end
+names_box(@nospecialize(t), d::Int = 0) = d < 8 && (t isa Union ? names_box(t.a, d + 1) || names_box(t.b, d + 1) : t isa UnionAll ? names_box(t.body, d + 1) :
+    t isa DataType && (t.name === DYNAMIC || any(q -> names_box(q, d + 1), t.parameters)))
 # whether a value of this type can hold a function or a type no one sees in it
 holds_unseen(@nospecialize(t)) = !(isbitstype(t) || t === String || t === Symbol || t === Union{} ||
     (t isa Union && !holds_unseen(t.a) && !holds_unseen(t.b)) ||
@@ -1758,9 +1764,11 @@ holds_unseen(@nospecialize(t)) = !(isbitstype(t) || t === String || t === Symbol
 read_here(st::State, m::Method) = m in st.ms || read_by_check(m) ||
     m in (get!(() -> IdSet{Any}(bounds_entries(st.mod)), st.tabs.entries, st.mod)::IdSet{Any})
 
+# a method the library's macros wrote: a membership (`Core.implements`), a box's forwarder
+of_library(m::Method) = (Base.unwrap_unionall(m.sig)::DataType).parameters[1] === typeof(Core.implements) || is_forwarder(m)
 # One method a call runs, asked of its owner (`fm`: the owner of the called function; `by`: how the call reaches it)
 function owner_asks!(st::State, sv, @nospecialize(fm), @nospecialize(atype), m::Method, by = "")
-    is_julias(m.module) && return true
+    (is_julias(m.module) || of_library(m)) && return true
     if within(m.module, st.root)
         read_here(st, m) && return true
         fault!(st, sv, :notyet, fm, Msg("not yet: a method of the module's own, no entry of its check, run by another owner's code (call it from the module's own code, a loop in place of `map`): ",
@@ -2075,8 +2083,12 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     if !settled(st, atype) && !any(p -> known_by_set(st, p) || is_box(p), u.parameters[2:end])
         fault!(st, sv, :dispatch, fm, Msg("left to dispatch: ", atype))
     end
+    # a test by methods runs none of them: at a box it is not the same at every member, as at an open value
+    if isfn(kft, BY_METHODS_FNS)
+        any(a -> !(a isa Core.TypeofVararg) && names_box(widenconst(a)), argtypes[2:end]) &&
+            fault!(st, sv, :bymethods, fm, Msg("a test by methods, ", kft, ", at a box: ", atype))
     # each method the call runs is asked of its owner (a function's owner none of whose methods is known: at its pass)
-    if ms isa Vector
+    elseif ms isa Vector
         jrt = first(julia_rtx(st, atype, max_methods))
         asks!(st, sv, fm, kft, atype, methods_of(ms), code_of(atype), argtypes[2:end], jrt)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
@@ -3235,8 +3247,18 @@ function _keywords(km::Method)
     slurps = any(x -> endswith(string(x), "..."), Base.kwarg_decl(m))
     return Keywords(Base.method_argnames(b)[2:1+n], Base.rewrap_unionall(Tuple{ps[2+n], ps[2:1+n]..., ps[3+n:2+n+npos]...}, b.sig), slurps)
 end
+# the method of a method's body, which takes its keywords as arguments: the callee of the last call of its code
 function body_method(m::Method)
-    f = try Base.bodyfunction(m) catch; nothing end
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    x = length(code) >= 2 ? code[end-1] : nothing
+    x isa Expr && x.head === :call || return nothing
+    function value(f)
+        f isa Core.SSAValue && (f = code[f.id])
+        f isa GlobalRef && isdefinedglobal(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+        return f isa QuoteNode ? f.value : f
+    end
+    f = value(x.args[1])
+    f === Core._apply_iterate && (f = value(x.args[3]))      # (a vararg passed on)
     (f isa Function && startswith(string(nameof(f)), "#")) || return nothing
     ms = methods(f)
     return length(ms) == 1 ? first(ms) : nothing
