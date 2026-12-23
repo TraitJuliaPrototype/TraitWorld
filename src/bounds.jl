@@ -781,6 +781,14 @@ mkmatch(@nospecialize(spec), m::Method, covers::Bool) =
 function arm_match(st::State, @nospecialize(spec), m::Method, mm::Core.MethodMatch, vars)
     e = ccall(:jl_type_intersection_with_env, Any, (Any, Any), spec, m.sig)::Core.SimpleVector
     e[1] === Union{} || return Core.MethodMatch(spec, e[2], m, mm.fully_covers)
+    # (a variable that a stand-in's bound names, `F` of `x::Tr{F}` at a stand-in under `Tr{S}`: read from the bound)
+    at = IdDict{Any,Any}(S => st.bound[S] for S in keys(vars) if haskey(st.bound, S) && TW._istrait_type(st.bound[S]))
+    b = isempty(at) ? spec : try substitute(spec, at) catch; spec end
+    if b !== spec
+        e = ccall(:jl_type_intersection_with_env, Any, (Any, Any), b, m.sig)::Core.SimpleVector
+        e[1] === Union{} || any(x -> x isa TypeVar || (x isa Type && (Base.has_free_typevars(x) || x in values(at))), e[2]) ||
+            return Core.MethodMatch(spec, e[2], m, mm.fully_covers)
+    end
     back = IdDict{Any,Any}(v => S for (S, v) in vars)
     ps = Any[]
     for x in mm.sparams
@@ -1527,9 +1535,11 @@ read_si(si::CC.StmtInfo) = CC.StmtInfo(true, si.saw_latestworld)
 function CC.abstract_call_method(interp::BoundsInterp, method::Method, @nospecialize(sig), sparams::Core.SimpleVector,
                                  hardlimit::Bool, si::CC.StmtInfo, sv::AbsIntState; kws...)
     st = interp.st
+    candidate = st.allow_inner          # (a member's method at a call its contract types: no part of this frame's verdict)
     r = @invoke CC.abstract_call_method(interp::AbstractInterpreter, method, sig, sparams, hardlimit, si, sv; kws...)
     limited = sv in st.limited
     limited && delete!(st.limited, sv)
+    candidate && return r
     (own_frame(st, sv) ? within(method.module, st.root) || !isempty(given_code(st, sig)) && st.reading !== nothing :
      julia_frame(st, sv) && !isempty(given_code(st, sig))) || return r
     return CC.Future{CC.MethodCallResult}(r, interp, sv) do r, interp, sv
@@ -2009,12 +2019,23 @@ opaque_callee(@nospecialize(ft)) = !(ft isa CC.PartialOpaque) && (t = widenconst
 #   Julia's and the library's, typed at the bound by Julia's own inference; a fault for another package's; the module's
 #   code given to them not yet); at concrete types an obligation; at a value of no known type settled, else a fault.
 # The owners differ only in where a callee's verdict comes from (read here, or an obligation), never in which rules apply.
+# (what a call lets its own lookup do is that call's alone: a call of a frame inferred inside it starts with neither)
 function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                                      @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
     st = interp.st
+    prev = (st.allow_inner, st.reading)
+    st.allow_inner = false; st.reading = nothing
+    try
+        return call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...)
+    finally
+        st.allow_inner, st.reading = prev
+    end
+end
+function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
+                   @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
+    st = interp.st
     st.sv = sv
-    # (the module's own function is read whether its result is used or not: `read_si`. What a call lets its own lookup do
-    # is that call's alone: an inference at constants made inside it starts with neither)
+    # (the module's own function is read whether its result is used or not: `read_si`)
     function dflt(ai = arginfo, at = atype, si = si; allow::Bool = false, @nospecialize(read = nothing))
         st.sv = sv
         prev = (st.allow_inner, st.reading, st.invoked)
@@ -2104,7 +2125,7 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
         return dflt(arginfo, atype, read_si(si))
     end
     # whether a member forwards the trait: a default body serves those that do not (the method of one that does is the other's)
-    if open && kft === typeof(TW._fwd)
+    if kft === typeof(TW._fwd) && (open || (known_by_set(st, argtypes[2]) && !is_box(argtypes[2])))
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
         return done(Const(TW.NOFWD), Union{})
@@ -2775,6 +2796,12 @@ function note_frame!(me::CC.InferenceState, st::State)
     any(x -> x === key, st.pass) || push!(st.pass, key)
     n = frame_notes(st, me)
     extra = nothing
+    if at_forwarding(st, CC.frame_instance(me))
+        for info in me.stmt_info; CC.add_edges!(st.cands, info); end
+        foreach(c -> push!(st.cands, c[2]), n.consts)
+        empty!(n.consts)
+        return nothing
+    end
     for (pc, info) in enumerate(me.stmt_info)
         if info isa CC.FinalizerInfo
             extra === nothing && (extra = Any[])
@@ -2787,6 +2814,17 @@ function note_frame!(me::CC.InferenceState, st::State)
     end
     extra === nothing || (st.tabs.reads[key] = extra; push!(n.reads, Core.svec(extra...)))
     return nothing
+end
+# An operation's method of the module at the box, which calls it at the box's value: what that runs is a member's method, held to
+# the contract and an entry of its own, no part of the verdict of who calls at the box
+function at_forwarding(st::State, @nospecialize(mi))
+    mi isa Core.MethodInstance && mi.def isa Method || return false
+    m = mi.def::Method
+    within(m.module, st.root) || return false
+    is_kept_forwarding(m) && return true
+    is_default(m) || return false
+    s, u = Base.unwrap_unionall(mi.specTypes), Base.unwrap_unionall(m.sig)
+    return length(s.parameters) == length(u.parameters) && any(i -> has_open(u.parameters[i]) && is_box_type(s.parameters[i]), 2:length(s.parameters))
 end
 # Julia's edges of an inference of a frame, complete once it is finished (`compute_edges!`): every inference of it, at
 # constants and a limited one too. A frame of a cycle rests on every frame of it (a call inside a cycle has no code
@@ -3097,6 +3135,7 @@ function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo
     st = interp.st
     (; fargs, argtypes) = arginfo
     julia_frame(st, sv) && store_escapes!(st, sv, f, argtypes[2:end])
+    f === isa && length(argtypes) == 3 && forwards_box(st, sv, argtypes[2]) && (st.table_hits += 1; return Const(false))
     any(a -> lat_holds(st, a), argtypes) || return @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
     if f === Core.ifelse && length(argtypes) == 4
         st.table_hits += 1
@@ -3108,22 +3147,19 @@ function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo
         c = argtypes[2]::CC.Conditional
         return CC.Conditional(c.slot, c.elsetype, c.thentype)
     end
-    f === isa && length(argtypes) == 3 && forwards_box(st, sv, argtypes[2], argtypes[3]) && (st.table_hits += 1; return Const(false))
     rt = CC.builtin_tfunction(interp, f, argtypes[2:end], sv)
     ((f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any} && !(rt isa Const)) || return rt
     c = f === isa ? isa_branch(st, sv, fargs[2], argtypes[2], argtypes[3]) :
         something(egal_branch(st, sv, fargs[2], argtypes[2], argtypes[3]), egal_branch(st, sv, fargs[3], argtypes[3], argtypes[2]), Some(nothing))
     return c === nothing ? rt : c
 end
-# a default body's first test, whether its receiver is a box (the box forwards the operation, and what it runs is the member's)
-function forwards_box(st::State, sv, @nospecialize(x), @nospecialize(c))
+# a default body's first test, whether a member is a box, which `@trait` puts before the body (it ends where `_fwd` is read):
+# the box forwards the operation, and what it runs is the member's
+function forwards_box(st::State, sv, @nospecialize(x))
     m = frame_method(sv)
-    (m !== nothing && within(m.module, st.root) && is_default(m) && c isa Const && c.val isa Type) || return false
-    C = Base.unwrap_unionall(c.val)
-    (C isa DataType && C.name === DYNAMIC) || return false
-    ps = (CC.frame_instance(sv).specTypes::DataType).parameters
-    i = findfirst(p -> p isa Type && isstandin(st, p) && TW._istrait_type(st.bound[p]), ps)
-    return i !== nothing && widenconst(x) === ps[i]
+    t = widenconst(x)
+    (m !== nothing && sv isa CC.InferenceState && within(m.module, st.root) && is_default(m) && (isstandin(st, t) || !isconcretetype(t))) || return false
+    return sv.currpc < something(findfirst(TW._names_fwd, sv.src.code), 0)
 end
 # each member of the value's type apart: in the test's branch what of it `T` holds, in the other what `T` does not hold
 function test_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(T))
@@ -3444,7 +3480,7 @@ function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[], 
                within(x.def.module, st.root)
                 any(y -> y === x.def, read) || push!(read, x.def)
             end
-            ci === nothing || push_edges!(work, ci.edges, nt)
+            ci === nothing || at_forwarding(st, x) || push_edges!(work, ci.edges, nt)
             r = get(st.tabs.reads, x, nothing)
             r === nothing || push_edges!(work, r)
         end
@@ -3460,6 +3496,7 @@ function reach_notes(st::State, mi, fr, owner, read::Vector{Method} = Method[], 
         x = pop!(cwork)
         (x in seen || x in cseen) && continue
         push!(cseen, x)
+        x isa CC.InferenceResult && push!(cwork, x.linfo)       # (a candidate at constants: the same one at its types)
         ci = owned_ci(x, owner)
         ci === nothing || push_edges!(cwork, ci.edges)
         nt = get(st.notes, x, nothing)
@@ -3556,7 +3593,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 fr = nothing
                 rt = try
                     fr = CC.typeinf_frame(interp, mi, false)
-                    fr === nothing ? Any : widenconst(fr.result.result)
+                    fr === nothing ? Any : widenconst(CC.ignorelimited(fr.result.result))
                 catch e
                     TRACE[] && trace(:raised, (m, sprint(showerror, e, catch_backtrace())))
                     push!(get!(FrameNotes, st.notes, mi).faults,
@@ -3721,8 +3758,20 @@ end
 function check_signature_of(m::Method)
     cs = TW._served_check_signature(m, TW.check_signature(m))
     (cs.sig isa DataType && is_default(m)) || return cs
-    # an operation's default body runs at a member, never at the box: read at a stand-in under the trait
+    # an operation's default body runs at a member, never at the box: read at a stand-in under the trait, and an argument
+    # it states no type of at the operation's
     ps = Any[cs.sig.parameters...]
+    F, ms = ps[1], (Base.unwrap_unionall(m.sig)::DataType).parameters
+    r = findfirst(is_box_type, ps)
+    es = Any[]
+    r === nothing || CC.operation_entries!(es, F, ps[r].parameters[1], 0)
+    for e in es
+        S = Base.unwrap_unionall((e::Core.SimpleVector)[2])
+        S isa DataType && length(S.parameters) == length(ps) || continue
+        for i in 2:length(ps)
+            i != r && ms[i] === Any && S.parameters[i] isa Type && !Base.has_free_typevars(S.parameters[i]) && (ps[i] = S.parameters[i])
+        end
+    end
     for i in 2:length(ps)
         is_box_type(ps[i]) || continue
         k = length(cs.vars) + 1
