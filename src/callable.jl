@@ -30,10 +30,15 @@ end
 # `A` and `S` are the box's own parameters, known where the call is compiled, and the result is checked in the
 # method's body: in code compiled by facts a call of a helper with the result, whose type is not known, is a
 # run-time site (E-442: Julia's dynamic call, against 166 ns a call).
+#
+# **A function given at `Callable{A, Nothing}` is called for its effect:** the signature says that its caller reads no
+# result, so what the function returns is dropped, and the call's value is `nothing`: in a box's call, at a wrapper
+# (`_for_effect`, below), and in the check of a package. At any other result type the result is held to it.
 function (d::Dynamic{Core.Callable{A, S}})(args...) where {A, S}
     args isa A || throw(MethodError(getfield(d, :object), args))
     r = getfield(d, :object)(args...)
-    r isa S || throw(TypeError(:Callable, S === Nothing ? "end the function with `nothing`" : "", S, r))
+    S === Nothing && return nothing
+    r isa S || throw(TypeError(:Callable, "", S, r))
     return r::S
 end
 # Boxed at several signatures (`Dynamic{All{Callable{A, S}, Callable{B, S}}}`, traits §7.7), the call takes the one
@@ -44,7 +49,8 @@ function (d::Dynamic{Z})(args...) where {A, S, Z <: Core.Callable{A, S}}
     sigs === () || return _call_at_signatures(d, args, sigs)
     args isa A || throw(MethodError(getfield(d, :object), args))     # a trait below `Callable{A, S}`: its bound's
     r = getfield(d, :object)(args...)
-    r isa S || throw(TypeError(:Callable, S === Nothing ? "end the function with `nothing`" : "", S, r))
+    S === Nothing && return nothing
+    r isa S || throw(TypeError(:Callable, "", S, r))
     return r::S
 end
 # the signatures taken one by one, each `A2` and `S2` a constant where the call is compiled: a loop over the tuple
@@ -54,9 +60,13 @@ end
     A2, S2 = sigs[1]
     args isa A2 || return _call_at_signatures(d, args, Base.tail(sigs))
     r = _call_object(getfield(d, :object), args)
-    r isa S2 || throw(TypeError(:Callable, S2 === Nothing ? "end the function with `nothing`" : "", S2, r))
+    S2 === Nothing && _no_result(args, Base.tail(sigs)) && return nothing
+    r isa S2 || throw(TypeError(:Callable, "", S2, r))
     return r::S2
 end
+# (dropped where every signature that takes the arguments states `Nothing`: a caller at another reads the result)
+@inline _no_result(args::Tuple, ::Tuple{}) = true
+@inline _no_result(args::Tuple, sigs::Tuple) = (sigs[1][2] === Nothing || !(args isa sigs[1][1])) && _no_result(args, Base.tail(sigs))
 # The object of such a box called at its arguments one by one: Julia types a call of a value known by an intersection
 # with another type in it (`All{Function, Callable{A, S}}`) by the signature where the arguments are written, and not
 # where they are splatted (finding 662).
@@ -103,12 +113,24 @@ end
 @inline function _callable_entry_check(::Type{Z}, @nospecialize(f), @nospecialize(self), args::Tuple) where {Z}
     _callable_met(Z, f) || throw(MethodError(self, args))
     for (A, S) in _signatures(Z)
+        S === Nothing && continue
         rt = Core.Compiler.return_type(Tuple{Core.Typeof(f), (A::DataType).parameters...})
         (rt === Union{} || typeintersect(rt, S) !== Union{}) ||
             throw(TypeError(:Callable, "the result of the function at $(A) infers as $(rt)", S, f))
     end
     return nothing
 end
+
+# The wrapper a method at `Callable{A, Nothing}` is entered with: a wrapper's call is the function's own, compiled for its
+# type, so a function whose result at `A` is not known to be `nothing` enters in a function that drops it. One whose
+# result is `nothing` enters as it is, at its own type.
+struct _ForEffect{F} <: Function
+    object::F
+end
+@inline (e::_ForEffect)(args...) = (getfield(e, :object)(args...); nothing)
+# (`A`: the arguments' tuple of one signature; a parameter at several enters through each, `_wrapper_entry`)
+@inline _for_effect(::Type{A}, w::Core.Compiled{F}) where {A <: Tuple, F} =
+    Core.Compiler.return_type(Tuple{F, A.parameters...}) <: Nothing ? w : Core.Compiled(_ForEffect{F}(getfield(w, :object)))
 
 # `Dynamic{Callable{A, S}}(f)` written out: the signature checked, the MethodError of a call at `A` (traits §9)
 function (::Type{D})(f::Function) where {Z <: Core.Callable, D <: Dynamic{Z}}
