@@ -63,11 +63,17 @@ function ask_build(@nospecialize(sig), world::UInt, base)
     mm === nothing && (mm = first(CC._findsup(sig, nothing, world)))
     mm === nothing && return Answer(:unbacked, "no one method takes it")      # (the check's own fault where none does)
     ASKED[] += 1
+    # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
+    keep = CC.ClosedCheck(base)
+    CC.closed_errors!(keep.tables)
     errors, parents, members, _ = try
-        TW._with_build_settings(() -> CC.closed_check(Any[CC.specialize_method(mm::Core.MethodMatch)], world, base))
+        TW._with_build_settings(() -> CC.closed_check(Any[CC.specialize_method(mm::Core.MethodMatch)], world, base; keep))
     catch e
         return Answer(:fails, string("the closed check raised ", first(sprint(showerror, e), 200)))
+    finally
+        CC.closed_drop!(keep, world)
     end
+    filter!(p -> !(p.first in (Exception, AbstractString, CC.ClosedRaised)), members)      # no trait's: any program's errors print
     V = CC.TrimVerifier
     for (warn, e) in errors
         # what a build accepts: a call that only raises, a call no method takes (it raises as a session does), a member's
@@ -117,6 +123,13 @@ function ahead_entry(C::WorldTables, v::BoundsVerdict, world::UInt, base)
     v.verdict === :pass || return AheadEntry(v, v.verdict, Pair{Any,Answer}[], 0)
     out, n = calls_out(v, world)
     asked = Pair{Any,Answer}[Pair{Any,Answer}(s, answer!(C, s, world, base)) for s in out]
+    # a call at a type that is not concrete may be made at a value the entry caught, which a build knows to be one of the
+    # errors the program raises (compiler §7.6): the call alone cannot say that, the entry whole does
+    if Base.isdispatchtuple(v.sig) && any(p -> p.second.state === :fails && !Base.isdispatchtuple(p.first), asked)
+        whole = answer!(C, v.sig, world, base)
+        whole.state === :fails ||
+            (asked = Pair{Any,Answer}[p.second.state === :fails && !Base.isdispatchtuple(p.first) ? Pair{Any,Answer}(p.first, whole) : p for p in asked])
+    end
     has(s) = any(p -> p.second.state === s, asked)
     return AheadEntry(v, has(:fails) ? :fails : has(:unbacked) ? :unbacked : :builds, asked, n)
 end
