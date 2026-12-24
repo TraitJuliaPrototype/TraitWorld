@@ -33,11 +33,12 @@ end
         throw(ArgumentError(String(_unsafe_take!(io))))
     end
     # The same where only `IO` is known of the stream: Base's two operations there, by declared signatures (traits §10.4)
-    _built_declared(@nospecialize(f), new...) = Core.svec((isdefined(typeof(f).name, :declared) ? typeof(f).name.declared : ())...,
-        (Core.svec(sig, rt, nothing, Base, :build_io, 0) for (sig, rt) in new)...)
-    setfield!(typeof(haskey).name, :declared, _built_declared(haskey, (Tuple{typeof(haskey),IO,Any}, Bool)), :release)
-    setfield!(typeof(get).name, :declared, _built_declared(get, (Tuple{typeof(get),IO,Any,Type}, Type),
-        let T = TypeVar(:T, Union{Number,AbstractString,AbstractChar,Symbol,Module,Tuple,NamedTuple}); (UnionAll(T, Tuple{typeof(get),IO,Any,T}), T); end), :release)
+    _built_declared(f) = isdefined(typeof(f).name, :declared) ? getfield(typeof(f).name, :declared, :monotonic) : Core.svec()
+    setfield!(typeof(haskey).name, :declared, Core.svec(_built_declared(haskey)..., Core.svec(Tuple{typeof(haskey),IO,Any}, Bool, nothing, Base, :build_io, 0)), :release)
+    setfield!(typeof(get).name, :declared, Core.svec(_built_declared(get)..., Core.svec(Tuple{typeof(get),IO,Any,Type}, Type, nothing, Base, :build_io, 0),
+        $(let T = TypeVar(:T, Union{Number,AbstractString,AbstractChar,Symbol,Module,Tuple,NamedTuple})
+            Core.svec(UnionAll(T, Tuple{typeof(get),IO,Any,T}), T, nothing, Base, :build_io, 0)
+        end)), :release)
     # `io` with `:typeinfo => T`
     _built_typeinfo(io::IO, @nospecialize(T::Type)) = IOContext(io, ImmutableDict{Symbol,Any}(ioproperties(io), :typeinfo, T))
 
@@ -62,7 +63,13 @@ end
         T <: AbstractDict && return _typeinfo_implicit(keytype(T)) && _typeinfo_implicit(valtype(T))
         return false
     end
-    @generated _built_implicit(::Type{T}) where {T} = foldr((F, r) -> :(_typeinfo_implicit($F) && $r), fieldtypes(T); init = true)
+    @generated function _built_implicit(::Type{T}) where {T}
+        ex = true
+        for k in fieldcount(T):-1:1
+            ex = :(_typeinfo_implicit($(fieldtype(T, k))) && $ex)
+        end
+        return ex
+    end
     # a MIME type named by its text, as a matrix's cells are asked for
     show(io::IO, m::AbstractString, x) = m === "text/plain" ? show(io, MIME"text/plain"(), x) : show(io, MIME(m), x)
     # (a string with annotations prints its text)
