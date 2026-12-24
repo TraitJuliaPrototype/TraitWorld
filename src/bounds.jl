@@ -4871,6 +4871,7 @@ end
 function record_reach!(M::Module, r::BoundsReport)
     R = IdDict{Any,Vector{Method}}()
     for v in r.verdicts, row in v.record
+        v.verdict === :pass || continue         # (what the check refused itself, no later method breaks)
         u = Base.unwrap_unionall(row.sig)
         (u isa DataType && !isempty(u.parameters)) || continue
         F = u.parameters[1]
