@@ -636,7 +636,10 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
     for (i, (nm, ty)) in enumerate(op.args)
         (i == op.receiver ? selfy : ty === :Self) && (mark |= 1 << i)
     end
-    if _mentions(rt, :Self)
+    if attype && rt !== :Self && _mentions(rt, :Self) && !_mentions_below(rt)
+        # (at the type, `Self` is the member's own variable, whatever the result makes of it: `Union{Nothing, Self}`)
+        rt = _subst(rt, :Self, S)
+    elseif _mentions(rt, :Self)
         (rt === :Self && selfy) || return :nothing
         rt = attype ? S : full
         mark |= 1
@@ -660,6 +663,16 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
         :($(lib(:_default_method))($(op.fname), $mod, $(length(op.args) + 1)))
     return Expr(:let, Expr(:block, wdefs...),
         :(($(op.fname), Tuple{typeof($(op.fname)), $(tys...)}, $rt, $default, Any[$(params...), $(wnames...)], $mark)))
+end
+
+# whether a result names a type under `Self` (`Type{<:Self}`), not the member's
+function _mentions_below(@nospecialize(ex))
+    ex isa Expr || return false
+    (ex.head === :<: || ex.head === :>:) && _mentions(ex, :Self) && return true
+    for a in ex.args                    # (a loop here, as in `_mentions`)
+        _mentions_below(a) && return true
+    end
+    return false
 end
 
 function _mentions_any(@nospecialize(ex), names::Vector{Symbol})
