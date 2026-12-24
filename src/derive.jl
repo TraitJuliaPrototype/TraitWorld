@@ -238,7 +238,7 @@ function _to_write(@nospecialize(Xb), @nospecialize(member), foreign::Bool)
         elseif r isa Type
             i = findfirst(o -> o[1] === r, others)
             i === nothing ? push!(others, (r, [_callform(call)])) : push!(others[i][2], _callform(call))
-        elseif args[1][2] !== :TypeSelf || _from_the_value(f, member)
+        elseif args[1][2] !== :TypeSelf || _from_the_value(f, member, args)
             push!(write, (call, k))
         end
     end
@@ -249,10 +249,13 @@ function _to_write(@nospecialize(Xb), @nospecialize(member), foreign::Bool)
     return write, problems
 end
 # (from `zero(T)` too, which `Bounded` does not state: a member without it writes the operation itself)
-function _from_the_value(@nospecialize(f), @nospecialize(member))
+function _from_the_value(@nospecialize(f), @nospecialize(member), args)
     w = Base.get_world_counter()
     _first_serving(_member_call(zero, (:T => :TypeSelf,), member), w) === nothing && return false
-    f === convert && return any(S -> (m = _first_serving(_member_call(oftype, (:a => :Self, :n => S), member), w); m !== nothing && _listed(m, (Tuple{Any,Any} => :no,)) === nothing), (Int, Float64))
+    if f === convert                                   # (from the member's own `oftype`; Base's is the conversion)
+        m = _first_serving(_member_call(oftype, (:a => :Self, :n => args[2][2]), member), w)
+        return m !== nothing && _listed(m, (Tuple{Any,Any} => :no,)) === nothing
+    end
     m = _first_serving(_member_call(f, (:a => :Self,), member), w)
     m === nothing && return false
     for (g, t) in _FROM_THE_TYPE
