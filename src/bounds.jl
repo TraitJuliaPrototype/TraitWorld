@@ -3556,6 +3556,7 @@ function stated_by(@nospecialize(sig))
         S === Float64 && return "; `T <: FloatLike` states that a `T` takes a `Float64`"
         # (a number beside a `Float64` where one of its own type is asked for)
         of_float(T) && (of_float(S) || S isa Union && Float64 <: S) && return "; a `T` beside a `Float64`, `0.5 * x`, is a `T` or a `Float64`: write `oftype(x, 0.5) * x`, which is a `T`"
+        of_float(T) && S <: Base.IEEEFloat && return "; `T <: FloatLike` states that a `T` takes a `Float64`; where the value is of a `T` beside one, `(0.5 * x)^2`, write `oftype(x, 0.5) * x`, which is a `T`"
         return "; no declaration states this conversion: convert the value where both types are known, or take a value of the type"
     end
     of(f) === Float64 && length(ps) == 1 && return "; `T <: Floatable` states `Float64(x)`"
