@@ -338,7 +338,8 @@ program uses and the bundle cannot hold (a library of the system, an artifact ch
 runs) is refused with its name. Without `bundle` the program runs only with this Julia and this depot.
 """
 function make_executable(@nospecialize(main), path::AbstractString; project = Base.active_project(),
-                         trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false)
+                         trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false,
+                         quick::Bool = false)
     _in_build() && return abspath(path)
     out = _product_path(path, :exe, bundle)
     hasmethod(main, Tuple{Vector{String}}) ||
@@ -347,6 +348,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
+    quick && return _make_quick(main, out, src; bundle)
     _check_before_build(main, (Vector{String},))
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
