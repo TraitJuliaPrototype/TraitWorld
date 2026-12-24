@@ -29,7 +29,9 @@ function _in_by_identity(@nospecialize(x), v::Vector{Any})
 end
 _setenv!(d::Dict{Symbol,Any}, k::Symbol, @nospecialize(v)) = (d[k] = Base.inferencebarrier(v); d)
 
-_open_set!(@nospecialize(T)) = ccall(:jl_set_open_set, Cvoid, (Any,), T)
+# (the type in a `svec`: a first call at the type itself makes `Type{T}` for its dispatch, before the set is open, and its bit
+# that an open set occurs in it, final when a type is made, would then be wrong for the session: finding 659)
+_open_set!(T::Core.SimpleVector) = ccall(:jl_set_open_set, Cvoid, (Any,), T[1])
 _set_contract!(@nospecialize(T), @nospecialize(c)) = ccall(:jl_set_contract, Cvoid, (Any, Any), T, c)
 "Mark a set's input parameters (compiler §4.6): bit i for parameter i, the first eight only."
 _set_inputs!(@nospecialize(T), mask::UInt8) = ccall(:jl_set_input_params, Cvoid, (Any, UInt8), T, mask)

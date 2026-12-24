@@ -36,8 +36,11 @@ end
 In a fully typed module, a call of a function nobody declared (Base's, another package's), with what its author takes as
 given of it: its result is a `T`. The call runs as written, and its result is asserted; an `AssumptionError` names an
 assumption that does not hold. The bounds check settles the call with the result `T`, at types left open too.
-What the assumption does not say stays checked: the arguments, and a function given to `f`, as at any call. An assumption about
-the module's own function is refused (declare its result), and one about a call the check settles itself is reported.
+What the assumption does not say stays checked: the arguments, and a function given to `f`, as at any call: where the check cannot
+read at which types `f` runs it, the call is refused (give `f` a declared method that takes a `Callable{A, S}`, or write the call
+in the module). A `T` that is a `Callable{A, S}` gives the function in its box, which holds each call to the signature. An assumption about
+the module's own function is refused (declare its result), one in a generated function too, one of a call that returns at no type,
+and one about a call the check settles itself is reported.
 `assumptions(M)` lists them, `check_assumptions(M)` asks each at the members the session has.
 """
 macro assume(ex)
@@ -74,7 +77,11 @@ _names_end(@nospecialize(x)) = x === :end || x === :begin || (x isa Expr && any(
 @inline function assumed(::Type{T}, site::AssumptionSite, f::F, args::Vararg{Any,N}) where {T,F,N}
     r = f(args...)
     r isa T || throw(AssumptionError(site, T, typeof(r)))
-    return r
+    _signatures(T) === () && return r
+    # (a function known by its signatures: in the box, which holds each call to them)
+    r isa Dynamic{T} && return r
+    _callable_met(T, r) || throw(AssumptionError(site, T, typeof(r)))
+    return Dynamic{T}(r)
 end
 
 """
