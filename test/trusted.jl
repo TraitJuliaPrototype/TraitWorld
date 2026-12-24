@@ -49,7 +49,10 @@ callable_error(f) = try f(); nothing catch e; e isa TypeError && e.func === :Cal
     # at `Nothing` the function is called for its effect, and its result dropped: at the direct call, at a call that
     # passes the function on, in a box and in a wrapper where a method states the signature
     vn = CN[x -> 1]
-    @test vn[1](2.0) === nothing && apply1(vn[1], 2.0) === nothing && lvl2(vn[1], 2.0) === nothing
+    # (in compiled code: at the prompt `vn[1]` is the function, and the call its own)
+    for f in (() -> vn[1](2.0), () -> apply1(vn[1], 2.0), () -> lvl2(vn[1], 2.0))
+        @test f() === nothing
+    end
     @test foreffect(x -> 1, 2.0) === nothing && foreffect(compiled_for(x -> 1), 2.0) === nothing && Dynamic{CN}(x -> 1)(2.0) === nothing
     # (told by the signature, not by the type a use has narrowed the result to)
     vu = CU[x -> "a", x -> 1]

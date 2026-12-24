@@ -509,7 +509,7 @@ end
 # check signature, at any depth, each type once
 function _open_places(@nospecialize(sig))
     out = Any[]
-    seen = Set{Any}()
+    seen = IdSet{Any}()                 # (by identity: a `Set` compiles its insertion for each type)
     queue = Any[p for p in (sig::DataType).parameters[2:end]]
     while !isempty(queue) && length(seen) < 200
         T = popfirst!(queue)
