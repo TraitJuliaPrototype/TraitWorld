@@ -255,8 +255,8 @@ end
 # specializes, and adds the fully typed member's result. A build resolves the cycle: a call at an abstract type that one
 # method takes runs that method, compiled at the call's own types (compiler §7.6). So the code is fully typed when closed
 # and the mode does not raise; the report lists apart the calls the session's code leaves to run time, read from the
-# record of that code (traits §14, T-100's cycle part): here `f`'s code, inferred in the cycle, leaves its call of
-# `CyclePlain71.g` to run time, which a fresh inference by facts settles (open issue 293).
+# record of that code (traits §14, T-100's cycle part). `f`, by facts, and the plain `g` are inferred as one cycle, so
+# `f`'s call of `g` is typed (compiler §2.4), and one call is left: `g`'s of `hh`, at a value it knows only as `Any`.
 module CyclePlain71
 const P = parentmodule(@__MODULE__)
 @noinline hh(x) = x
@@ -271,11 +271,10 @@ end
     @test CycleTyped71.f(Any[1], 3) == 1
     r = fully_typed(CycleTyped71.f, (Vector{Any}, Int))
     @test isfullytyped(r) && !isfullytyped(r; session = true)
-    # the session's site is `f`'s call of `CyclePlain71.g`, a value its code, inferred in the cycle, types `Any` (open
-    # issue 293: a fresh inference by facts settles it; fixed, the site is `g`'s `+(::Int64, ::Any)`, and this flips)
+    @test Base.return_types(CycleTyped71.f, (Vector{Any}, Int)) == Any[Int]
+    # the session's one site is `g`'s own call at a value typed `Any`, found through `f`'s settled call of `g`
     s = only(r.session_sites)
-    @test s.kind === :callee && s.code.def === only(methods(CycleTyped71.f)) &&
-          occursin("(::Any)(::Vector{Any}, ::Int64)", s.call)
+    @test s.kind === :dispatch && s.code.def === only(methods(CyclePlain71.g)) && endswith(s.call, "CyclePlain71.hh(::Any)")
     @test !any(c -> occursin("of a value of type Module", c), s.cause)
 end
 
