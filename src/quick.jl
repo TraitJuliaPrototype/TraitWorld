@@ -151,7 +151,7 @@ function _this_julia()
 end
 
 # the settings of this session a process that writes or runs an image is started with
-_quick_flags() = filter!(a -> !startswith(a, "-J") && !startswith(a, "--color"), collect(String, Base.julia_cmd().exec[2:end]))
+_quick_flags() = filter!(a -> !any(p -> startswith(a, p), ("-J", "--color", "--startup-file", "--history-file")), collect(String, Base.julia_cmd().exec[2:end]))
 
 _idtext(id::Base.PkgId) = string(something(id.uuid, "-"), " ", id.name)
 _readid(u, n) = Base.PkgId(u == "-" ? nothing : Base.UUID(u), String(n))
@@ -246,7 +246,11 @@ function _quick_project(roots::Vector{Base.PkgId})
     return string("name = \"Main\"\nuuid = \"", _QUICK_MAIN.uuid, "\"\n[deps]\n", (string(n, " = \"", u, "\"\n") for (n, u) in sort!(collect(deps); by = first))...)
 end
 
-# the instances the check of the program reached, as statements, where no image of this session holds their code
+# What a run of the program calls, as statements, where no image of this session holds its code: the instances the check of
+# the program reached, and those they call that the build inlines (this program is compiled as a session is, which may call
+# them). The build compiles one instance for every stream, at `IO`; a session one for each type of stream, and here the
+# streams of a process are the types that `stdout` has: a file, a pipe, a terminal.
+const _STREAMS = (IOStream, Base.PipeEndpoint, Base.TTY)
 function _quick_statements(@nospecialize(sig))
     keep = get(_CHECKS_KEPT, _build_base(), nothing)
     keep === nothing && return String[]
@@ -255,28 +259,44 @@ function _quick_statements(@nospecialize(sig))
     (ms isa Vector && length(ms) == 1) || return String[]
     out, texts = String[], IdDict{Any,String}()
     seen = IdSet{Any}()
-    for ci in _reached_codes(keep::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
-        mi = CC.get_ci_mi(ci::Core.CodeInstance)
-        mi in seen && continue
+    function ask(mi::Core.MethodInstance)
+        mi in seen && return nothing
         push!(seen, mi)
         m = mi.def
-        (m isa Method && !isdefined(m, :external_mt) && !_compiled_in_image(mi)) || continue
-        push!(out, _statement(mi, texts))
+        (m isa Method && !isdefined(m, :external_mt) && !_compiled_in_image(mi)) || return nothing
+        T = mi.specTypes
+        if T isa DataType && any(p -> p === IO || p === IOContext{IO}, T.parameters)
+            for S in _STREAMS
+                push!(out, _statement(Tuple{Any[p === IO ? S : p === IOContext{IO} ? IOContext{S} : p for p in T.parameters]...}, texts))
+            end
+        else
+            push!(out, _statement(T, texts))
+        end
+        return nothing
+    end
+    for ci in _reached_codes(keep::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
+        ask(CC.get_ci_mi(ci::Core.CodeInstance))
+        isdefined(ci, :edges) || continue
+        for e in ci.edges
+            e isa Core.CodeInstance ? ask(CC.get_ci_mi(e)) : e isa Core.MethodInstance && ask(e)
+        end
     end
     return out
 end
+# whether the machine code of `ci` is in an image (the instance alone may be: then a process compiles it at its first call)
+_native_in_image(ci::Core.CodeInstance) = ci.flags & 0x04 != 0            # `JL_CI_FLAGS_FROM_IMAGE`
 function _compiled_in_image(mi::Core.MethodInstance)
     isdefined(mi, :cache) || return false
     ci = mi.cache
     while true
-        ci.owner === nothing && ci.max_world == typemax(UInt) && ci.invoke != C_NULL && _Images.in_image(ci) && return true
+        ci.owner === nothing && ci.max_world == typemax(UInt) && _native_in_image(ci) && return true
         isdefined(ci, :next) || return false
         ci = ci.next
     end
 end
 # An instance as a statement. (`show` looks through every module for an alias of each type inside a type: half a
 # millisecond an instance, for thousands. Here a type is its name and its parameters, and each is written once.)
-_statement(mi::Core.MethodInstance, texts::IdDict{Any,String}) = string("precompile(", _typetext(mi.specTypes, texts), ")")
+_statement(@nospecialize(T), texts::IdDict{Any,String}) = string("precompile(", _typetext(T, texts), ")")
 function _typetext(@nospecialize(T), texts::IdDict{Any,String})
     haskey(texts, T) && return texts[T]
     text = if T isa DataType && !isempty(T.parameters)
@@ -406,22 +426,23 @@ function _write_script(file::String, name::String; image::String, depots::String
     chmod(file, 0o755)
 end
 
-# The program's image and the list of what is loaded, into `dir`. `cache` gives a package's image as an expression there.
+# The program's image and the list of what is loaded, into `dir`. `cache(package, ending)`
+# gives the path of a package's image as an expression there.
 function _write_loads(dir::String, name::String, new::String, loads::Vector{_Held}, cache)
     cp("$new.ji", joinpath(dir, "main.ji"))
     cp("$new.so", joinpath(dir, "main.so"))
     open(joinpath(dir, "load.jl"), "w") do io
         println(io, "# what the program $name loads, in order; the script $name starts it")
-        foreach(h -> println(io, _load_line(name, h.id, cache(h), h.source)), loads)
-        println(io, _load_line(name, _QUICK_MAIN, "joinpath(@__DIR__, \"main.ji\")", ""))
+        foreach(h -> println(io, _load_line(name, h.id, ext -> cache(h, ext), h.source)), loads)
+        println(io, _load_line(name, _QUICK_MAIN, ext -> "joinpath(@__DIR__, \"main$ext\")", ""))
         println(io, "Base.invokelatest(getglobal(Base.root_module($(Base._pkg_str(_QUICK_MAIN))), Symbol(\"#start\")))")
     end
 end
 # (one statement for an image, no loop: what a script runs at its top level is not compiled then)
 _load_line(name, id, cache, source) = string(
-    "let c = ", cache, ", m = try @lock Base.require_lock Base._tryrequire_from_serialized(", Base._pkg_str(id), ", c, Base.ocachefile_from_cachefile(c)) catch e; e end; ",
-    "m isa Module || (println(stderr, ", repr(string(name, ": ", id.name, " cannot be loaded (")), ", sprint(showerror, m), \"); build the program again\"); exit(1))",
-    isempty(source) ? "" : string("; Base.pkgorigins[", Base._pkg_str(id), "].path = ", repr(source)), " end")
+    "let m = @lock Base.require_lock (", isempty(source) ? "" : "Base.set_pkgorigin_version_path($(Base._pkg_str(id)), $(repr(source))); ",
+    "try Base._tryrequire_from_serialized(", Base._pkg_str(id), ", ", cache(".ji"), ", ", cache(".so"), ") catch e; e end); ",
+    "m isa Module || (println(stderr, ", repr(string(name, ": ", id.name, " cannot be loaded (")), ", sprint(showerror, m), \"); build the program again\"); exit(1)) end")
 
 # the program at `out`, with its images beside it in `out.quick`; it uses this Julia, the prepared image and the packages'
 # images where they are
@@ -437,7 +458,7 @@ function _write_program(out::String, new::String, over::String, loads::Vector{_H
     tmp = mktempdir(dirname(out); prefix = ".quick-")
     try
         chmod(tmp, 0o755)
-        _write_loads(tmp, basename(out), new, loads, h -> repr(h.cache))
+        _write_loads(tmp, basename(out), new, loads, (h, ext) -> repr(string(chopsuffix(h.cache, ".ji"), ext)))
         script = joinpath(tmp, "script")
         _write_script(script, basename(out); image = _shell(over), depots = _shell(join(abspath.(DEPOT_PATH), ':')),
                       julia = _shell(joinpath(Sys.BINDIR, Base.julia_exename())), load = string("\"\$here\"/", _shell(basename(dir)), "/load.jl"))
@@ -460,14 +481,14 @@ function _write_quick_bundle(out::String, new::String, over::String, loads::Vect
         u = _uses_of_image(read(image), basename(image))
         append!(uses.libraries, u.libraries); append!(uses.artifacts, u.artifacts); append!(uses.refused, u.refused)
     end
-    return _write_bundle(dirname(dirname(out)), relpath(out, dirname(dirname(out))), uses, something(Sys.which("strip"), Some(nothing)), _quick_processor()) do tmp
+    return _write_bundle(dirname(dirname(out)), relpath(out, dirname(dirname(out))), uses, Sys.which("strip"), _quick_processor()) do tmp
         dir = mkpath(joinpath(tmp, "share", "julia", "quick"))
         cp(over, joinpath(dir, "image.so"); follow_symlinks = true)
         slug(h) = string(h.id.name, "-", string(h.build; base = 16))
         for h in loads
             cp(h.cache, joinpath(dir, slug(h) * ".ji")); cp(Base.ocachefile_from_cachefile(h.cache), joinpath(dir, slug(h) * ".so"))
         end
-        _write_loads(dir, name, new, loads, h -> "joinpath(@__DIR__, $(repr(slug(h) * ".ji")))")
+        _write_loads(dir, name, new, loads, (h, ext) -> "joinpath(@__DIR__, $(repr(slug(h) * ext)))")
         cp(joinpath(Sys.BINDIR, Base.julia_exename()), joinpath(mkpath(joinpath(tmp, "libexec")), "julia"); follow_symlinks = true)
         _own_libraries_first!(joinpath(tmp, "libexec", "julia"))
         up = "\"\$here\"/.."
@@ -553,7 +574,8 @@ function _prepare(roots::Vector{Base.PkgId}, loaded::Vector{Module}, more::Strin
     return nothing
 end
 
-# what the packages' own images hold: the instances with code
+# What the packages' own images hold: the instances with code. And the instances of Julia's own image whose code ended when the
+# packages were loaded: a process that loads them compiles those again where it calls them.
 function _image_statements()
     out, texts = String[], IdDict{Any,String}()
     Base.visit(Core.methodtable) do m
@@ -561,16 +583,17 @@ function _image_statements()
         for mi in Base.specializations(m)
             mi === nothing && continue
             isdefined(mi, :cache) || continue
-            ci = mi.cache
+            ci, ended, valid = mi.cache, false, false
             while true
-                if ci.owner === nothing && ci.invoke != C_NULL && _Images.in_image(ci)
+                if ci.owner === nothing && _native_in_image(ci)
                     top = ccall(:jl_object_top_module, Any, (Any,), ci)
-                    top isa Module && !Base.in_sysimage(Base.PkgId(top)) && push!(out, _statement(mi, texts))
-                    break
+                    julias = !(top isa Module) || Base.in_sysimage(Base.PkgId(top))
+                    ci.max_world == typemax(UInt) ? julias ? (valid = true) : (ended = true) : julias && (ended = true)
                 end
                 isdefined(ci, :next) || break
                 ci = ci.next
             end
+            ended && !valid && push!(out, _statement(mi.specTypes, texts))
         end
     end
     return out
@@ -605,13 +628,15 @@ function _write_prepared(tmp::String, held::Vector{_Held}, statements::Vector{St
     return string(length(statements), " instances, ", _megabytes(filesize(joinpath(tmp, "image.so"))))
 end
 
-# the images kept: the last ones used
+# The images kept are the last ones used. What a killed writer left goes too: a writer touches its lock every few seconds.
 function _prune_prepared()
-    dirs = filter!(d -> isfile(joinpath(d, "record")), readdir(_quick_dir(); join = true))
-    sort!(dirs; by = d -> mtime(joinpath(d, "record")), rev = true)
-    for d in @view dirs[min(end + 1, _QUICK_KEEP + 1):end]
+    entries = readdir(_quick_dir(); join = true)
+    dirs = sort!(filter(d -> isfile(joinpath(d, "record")), entries); by = d -> mtime(joinpath(d, "record")), rev = true)
+    old = filter(f -> endswith(f, ".pid") && time() - mtime(f) > 3600, entries)
+    left = filter!(ispath, [old; string.(chopsuffix.(old, ".pid"), ".new")])
+    for d in [dirs[min(end + 1, _QUICK_KEEP + 1):end]; left]
         rm(d; recursive = true, force = true)
-        println(d, ": removed; ", _QUICK_KEEP, " images are kept")
+        println(d, ": removed")
     end
     return nothing
 end
@@ -622,7 +647,7 @@ function _quick_workload()
     src = (:session, _last_definitions(["using Dates", "\"a\"\n_quick_workload(x::Int, y = 1) = 1", "_quick_workload(x::Int, y = 1) = 2"], @__MODULE__), :_quick_workload, 0)
     _quick_source(src)
     _quick_project(_roots(src))
-    _statement(Base.method_instance(sum, Tuple{Vector{Pair{Symbol,Tuple{Int,Float64}}}}), IdDict{Any,String}())
+    _statement(Tuple{typeof(sum),Vector{Pair{Symbol,Tuple{Int,Float64}}}}, IdDict{Any,String}())
     _typetext(Tuple{typeof(sum),NamedTuple{(:a, :b),Tuple{Int,Real}},Tuple{Int,Vararg{Real}},Type{Int},Val{:a},Val{(1, :b)}}, IdDict{Any,String}())
     Base.CoreLogging.with_logger(Base.CoreLogging.ConsoleLogger(IOBuffer())) do
         _say_quick("a", 1, ["a"], nothing, false, 1.0)
@@ -651,4 +676,3 @@ precompile(_note_included, (Module, String))
 precompile(_write_program, (String, String, String, Vector{_Held}))
 precompile(_start_preparing, (Vector{Base.PkgId}, Vector{String}))
 precompile(haskey, (Dict{Vector{Base.PkgId},Base.Process}, Vector{Base.PkgId}))
-precompile(Base._atexit, (Cint,))
