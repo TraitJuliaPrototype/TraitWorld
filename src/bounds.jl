@@ -213,6 +213,7 @@ ask_lookup(st::State, @nospecialize(sig), lim::Int; couldmode::Bool = false) =
 # a test of two types: a membership may change its answer where one of them names an open set (no edge of Julia's: the test
 # is the engine's own)
 function ask_below(st::State, @nospecialize(a), @nospecialize(b))
+    a === b && return true
     (has_open(a) || has_open(b)) && asked!(st, :subtype, a, b)
     return a <: b
 end
@@ -2037,6 +2038,35 @@ function owner_asks!(st::State, sv, @nospecialize(fm), @nospecialize(atype), m::
     return true
 end
 
+# Whether a method that a call at an open value may run is a member's own: another package's, at a type of that package
+# which the call does not name. Julia found it by asking which types there are now; **no verdict rests on that** (finding
+# 664): the call is typed at every type of its bound, what it runs beyond the bound's contract is named as the call's
+# residual, and the method is a matter of its own package's check. (`sort` of a `Vector{T}` asks `isnan`, and found a later number's.)
+function a_members(st::State, @nospecialize(atype), m::Method, @nospecialize(sig))
+    P = TW._package_root(m.module)
+    P === TW._package_root(st.root) && return false
+    ps = (Base.unwrap_unionall(sig)::DataType).parameters
+    return any(i -> names_other(ps[i], P, atype), 2:length(ps))
+end
+function names_other(@nospecialize(t), P::Module, @nospecialize(atype), d::Int = 0)
+    d > 8 && return false
+    t isa Union && return names_other(t.a, P, atype, d + 1) || names_other(t.b, P, atype, d + 1)
+    t isa UnionAll && return names_other(t.body, P, atype, d + 1)
+    t isa TypeVar && return names_other(t.ub, P, atype, d + 1)
+    t isa Core.TypeofVararg && return isdefined(t, :T) && names_other(t.T, P, atype, d + 1)
+    t isa DataType || return false
+    TW._package_root(t.name.module) === P && !TW._istrait_type(t) && !names_family(atype, t.name) && return true
+    return any(p -> names_other(p, P, atype, d + 1), t.parameters)
+end
+function names_family(@nospecialize(t), n::Core.TypeName, d::Int = 0)
+    d > 8 && return true
+    t isa Union && return names_family(t.a, n, d + 1) || names_family(t.b, n, d + 1)
+    t isa UnionAll && return names_family(t.body, n, d + 1) || names_family(t.var.ub, n, d + 1)
+    t isa Core.TypeofVararg && return isdefined(t, :T) && names_family(t.T, n, d + 1)
+    t isa DataType || return false
+    return t.name === n || any(p -> names_family(p, n, d + 1), t.parameters)
+end
+
 # What a call of another owner's function asks: each method it runs, and that it is known what it runs. `ms`: the methods
 # the call's own lookup finds; `cis`: Julia's code of those that are Julia's (`nothing`: none was made); `rt`: the call's
 # result; `argtypes`: the call's types after the function's.
@@ -2046,6 +2076,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     julias = false
     for m in ms
         is_julias(m.module) && (julias = true; continue)
+        open && a_members(st, atype, m, m.sig) && continue
         if !open && Base.isdispatchtuple(atype) && within(m.module, st.root) && !of_library(m) && !read_here(st, m)
             read_own!(st, sv, CC.specialize_method(mkmatch(atype, m, true))) && continue
         end
@@ -2055,6 +2086,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     for r in rs, mi in r.insts
         m = mi.def::Method
         any(x -> x === m, ms) && continue
+        open && a_members(st, atype, m, mi.specTypes) && continue
         # (one of the module's own that is no entry is read at the types it is run at)
         !open && within(m.module, st.root) && !of_library(m) && !read_here(st, m) && read_own!(st, sv, mi) && continue
         ok &= owner_asks!(st, sv, fm, atype, m, Msg(" (", kft, " runs ", m.sig, ")"))
@@ -2072,7 +2104,9 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         note_lacks!(st, sv, kft, filter(l -> names_own(st, l[1]) && names_open(st, l[1]), ls))
     end
     given = Any[]
-    for a in argtypes
+    for (i, a) in enumerate(argtypes)
+        # (a method declared at this very type, `zero(::Type{Dual})`, was read at it, with whatever it calls the type at)
+        !julias && !(a isa Core.TypeofVararg) && all(m -> declared_at(m, i + 1, widenconst(a)), ms) && continue
         a isa Core.TypeofVararg || append!(given, given_code(st, widenconst(a)))
     end
     if kft isa DataType && is_julias(kft.name.module)
@@ -2101,6 +2135,10 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         return nothing
     end
     return nothing
+end
+function declared_at(m::Method, i::Int, @nospecialize(t))
+    ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
+    return i <= length(ps) && ps[i] === t
 end
 # (at the module's own types a call in Julia's code that no method takes, where every run of its frame gets there; at an open type it may stand on a branch that no
 # type under the bound takes: `sort` asks `signbit` of floats)
@@ -2856,8 +2894,10 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
         filter!(e -> !named_const(e, cs), es)
         f = call.info isa CC.NoCallInfo ? Msg("no method read") : first_fault(st, sv, interp.owner, es)
         # (in a cycle the callee's result is not known yet)
-        f === nothing && call.rt === Union{} && !raises && !any(e -> e isa Core.MethodInstance && owned_ci(e, interp.owner) === nothing, es) && (f = Msg("it raises at the stand-in and may return under the bound"))
-        TRACE[] && trace(:read, (CC.frame_instance(sv).def, kft, call.rt, f))
+        # (a raise on purpose, `sum` of nothing, is one at every type under the bound: Julia's own inference there says so or not by what it
+        # inferred before, so the reading's frames are asked)
+        f === nothing && call.rt === Union{} && !raises && why_raised(interp.owner, es) !== :purpose && !any(e -> e isa Core.MethodInstance && owned_ci(e, interp.owner) === nothing, es) && (f = Msg("it raises at the stand-in and may return under the bound"))
+        TRACE[] && trace(:read, (CC.frame_instance(sv).def, kft, call.rt, call.exct, f))
         if f === nothing
             own_frame(st, sv) && say_lacks!(st, sv, kft, lacks_of(st, interp.owner, es))
             return clean(call)::CC.CallMeta
@@ -2869,6 +2909,19 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
         r = fallback(Msg("; read, ", innermost(f)))::CC.Future
         return r[]
     end
+end
+# why a reading in which no frame notes a fault raises at every run, by the exceptions of the frames that never return (as `raise_kind`)
+function why_raised(owner, es, depth::Int = 0)
+    depth > 16 && return :unknown
+    ks = Symbol[]
+    for e in es
+        c = e isa Core.MethodInstance ? something(owned_ci(e, owner), owned_ci(e, nothing), Some(nothing)) : e isa CC.InferenceResult ? owned_ci(e, owner) : e
+        (c isa Core.CodeInstance && c.rettype === Union{}) || continue
+        xs = Base.uniontypes(c.exctype)
+        push!(ks, any(E -> E isa Type && E !== Union{} && E <: MethodError, xs) ? :method : !any(E -> E isa Type && MethodError <: E, xs) ? :purpose :
+                  isdefined(c, :edges) ? why_raised(owner, c.edges, depth + 1) : :unknown)
+    end
+    return isempty(ks) ? :unknown : _combine_raises(ks)
 end
 # (a reading in a reading says why of its own: the last says it all)
 function innermost(m::Msg)

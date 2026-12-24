@@ -1097,6 +1097,44 @@ function _ft_error(mi::Core.MethodInstance)
     return r !== nothing && isfullytyped(r) && isempty(r.nomethods_reported) ? nothing : NotFullyTypedError(mi.specTypes, r)
 end
 
+# **An entry its package's check passed, at declared types, does not stop a program:** what the compiler still leaves to run
+# time there is no fault of the call's. It warns once, names whose fault it is, and the call runs; a build refuses it. (The
+# raise stays for a method's own mode, at a type that is no declared type, which the program answers for, traits §14, and
+# wherever the bounds check is not in use: only its verdict is a claim about each instance.) The warning's text, or nothing.
+const _FT_PASSED = IdDict{Core.MethodInstance,Union{Nothing,String}}()
+const _FT_SAID = Base.IdSet{Core.MethodInstance}()
+function _passed_by_check(mi::Core.MethodInstance, r::Union{Nothing,FullyTypedReport})
+    @static if _BOUNDS_COMPILED
+        m = mi.def::Method
+        (Bounds.use_bounds() && m.facts & 0x0c == 0) || return nothing
+        P = _package_root(m.module)
+        Bounds.take_kept!(P)
+        (Bounds.discharged(m) && _undeclared_binding(mi) === nothing) || return nothing
+        others = Module[]
+        _type_owners!(others, mi.specTypes)
+        # (a trait's member, too, whose method leaves the call)
+        r === nothing || foreach(x -> x.code isa Core.MethodInstance && _type_owners!(others, x.code.specTypes), r.sites)
+        filter!(Q -> Q !== P && !(Bounds.is_julias(Q)) && (Bounds.take_kept!(Q); !Bounds.passed(Q)), others)
+        head = string("`", _callform(mi.specTypes), "` is an entry that the check of ", nameof(P), " passed, at types it is declared for, ",
+                      "and the compiler leaves a call in it to run time. The call runs; a build refuses it. ")
+        return isempty(others) ? string(head, "This is a fault of the check, not of the call (please report it):") :
+            string(head, "The fault is not the call's: ", join(nameof.(others), ", "), ", whose types it runs at, ", length(others) == 1 ? "has" : "have", " no check that passed:")
+    end
+    return nothing
+end
+# the packages whose types a type names
+function _type_owners!(out::Vector{Module}, @nospecialize(t), depth::Int = 0)
+    depth > 8 && return out
+    t isa Union && return _type_owners!(_type_owners!(out, t.a, depth + 1), t.b, depth + 1)
+    t isa UnionAll && return _type_owners!(out, t.body, depth + 1)
+    t isa Core.TypeofVararg && return isdefined(t, :T) ? _type_owners!(out, t.T, depth + 1) : out
+    t isa DataType || return out
+    P = _package_root(t.name.module)
+    any(x -> x === P, out) || push!(out, P)
+    foreach(q -> _type_owners!(out, q, depth + 1), t.parameters)
+    return out
+end
+
 # the compiler's check calls this with svec(mi, level, warned, kind, rt) (compiler §2.7)
 const _FT_ERRORS = IdDict{Core.MethodInstance,Any}()
 function _fully_typed_hook(site::Core.SimpleVector)
@@ -1111,7 +1149,13 @@ function _fully_typed_hook(site::Core.SimpleVector)
         _FT_ERRORS[mi] = err
     end
     err === nothing && return nothing
-    level == 2 && (err.report === nothing || !isfullytyped(err.report)) && throw(err)
+    if level == 2 && (err.report === nothing || !isfullytyped(err.report))
+        why = get!(() -> _runtime_site(_passed_by_check, mi, err.report), _FT_PASSED, mi)
+        why === nothing && throw(err)
+        # (the runtime asks at each run of code in this mode)
+        mi in _FT_SAID || (push!(_FT_SAID, mi); _runtime_site(() -> @warn string(why, "\n", sprint(showerror, err))))
+        return nothing
+    end
     _runtime_site(() -> @warn "@warn_not_fully_typed: " * sprint(showerror, err))
     return nothing
 end
