@@ -519,6 +519,14 @@ CC.closed_modular_result(i::BoundsInterp, @nospecialize(atype), @nospecialize(rt
     CC.closed_modular_result(i.native, atype, rt, sv)
 CC.isoverlayed(t::BoundsMT) = CC.isoverlayed(t.inner)
 CC.findsup(@nospecialize(sig::Type), t::BoundsMT) = CC.findsup(sig, t.inner)
+# the result of a call of Julia's that no method of the session takes and a replacement of the build does, else `nothing`
+# (`lookup` asks the session's methods alone)
+function replaced_result(interp::BoundsInterp, st::State, @nospecialize(sig))
+    r = CC.findall(sig, interp.mt.inner; limit = 1)
+    (r === nothing || length(r.matches) != 1 || !(r.matches[1]::Core.MethodMatch).fully_covers) && return nothing
+    mi = CC.specialize_method(r.matches[1]::Core.MethodMatch)
+    return Base.invoke_in_typeinf_world(CC.typeinf_type, NativeInterpreter(st.world), mi)
+end
 
 # Julia's lookup, kept across worlds as Julia keeps its own code: keyed by the signature's identity (egal, as Julia's
 # type caches are), valid from the world it was made in until the method table invalidates it. Its validity is an
@@ -2861,6 +2869,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     mark!(st, sv, :obligation)
     ms = matches(ask_lookup(st, atype, 8))
     if ms isa Vector && isempty(ms)
+        # (a value that only the build's replacements of Base make, as the logger they use, is taken by a replacement:
+        # the caller is read with them)
+        rt = is_julias(fm) ? replaced_result(interp, st, atype) : nothing
+        rt === nothing || return done(rt)
         quiet && !at_answer(st, sv, arginfo.fargs) ? lack!(st, sv, atype, atype, true) : fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
         return done(Union{})
     end
