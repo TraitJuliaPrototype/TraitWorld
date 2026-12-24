@@ -129,13 +129,14 @@ struct WorldTables
     entries::IdDict{Any,IdSet{Any}}                     # the checked package's root => its entries (`read_here`)
     ahead::IdDict{Any,Any}                              # a call on another owner's code => whether it builds (`Answer`)
     arms::IdSet{Any}                                    # Julia's methods read at types that hold no stand-in (`read_call`)
+    members::IdDict{Any,Vector{Tuple{Any,Method}}}      # a type => the traits it is a member of (`memberships`)
     lacking::IdDict{Any,Bool}                           # a call's generalization => whether some type there has no method (`lacks_at`)
     stated::IdDict{Any,Nothing}                         # and those whose code, read, calls nothing that some type has no method for
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
                             IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,Any,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}(),
-                            IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Bool}(), IdDict{Any,Nothing}())
+                            IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Vector{Tuple{Any,Method}}}(), IdDict{Any,Bool}(), IdDict{Any,Nothing}())
 
 mutable struct State
     root::Module
@@ -616,8 +617,14 @@ end
 function under_bound(st::State, @nospecialize(sig))
     gen, vars, cm = generalized(st, sig)
     G = ask_lookup(st, gen, 60; couldmode = cm)
-    G isa Vector && any(x -> x isa Core.MethodMatch && answers_for_itself(st, sig, x.method, x.method.sig), G) &&
-        (G = Any[x for x in G if !(x isa Core.MethodMatch && answers_for_itself(st, sig, x.method, x.method.sig))])
+    # (a method that answers for itself is none of the call's; a plain module's, which nothing holds, is found here)
+    if G isa Vector
+        aside = Int[]
+        for (i, x) in enumerate(G)
+            x isa Core.MethodMatch && TW._module_mode(x.method.module) != 0 && answers_for_itself(st, sig, x.method, x.method.sig) && push!(aside, i)
+        end
+        isempty(aside) || (G = deleteat!(copy(G), aside))
+    end
     return (gen, vars, G)
 end
 covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.fully_covers, ms)
@@ -2091,6 +2098,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     julias = false
     for m in ms
         is_julias(m.module) && (julias = true; continue)
+        open && answers_for_itself(st, atype, m, m.sig) && continue
         if !open && Base.isdispatchtuple(atype) && within(m.module, st.root) && !of_library(m) && !read_here(st, m)
             read_own!(st, sv, CC.specialize_method(mkmatch(atype, m, true))) && continue
         end
@@ -2795,8 +2803,10 @@ function both_results(st::State, @nospecialize(d), @nospecialize(rt))
     at(T) = holds_standin(st, T) ? first(generalize(st, T)) : T
     return I !== Union{} && ask_below(st, ask_meet(st, at(d), rt), at(I)) ? I : d
 end
-# (each trait the type is a member of, at its parameters, and the membership's method)
-function memberships(st::State, p::DataType)
+# (each trait the type is a member of, at its parameters, and the membership's method. No question of the verdict's: the callers count those
+# that no later package adds to.)
+memberships(st::State, p::DataType) = (ms = get(st.tabs.members, p, nothing); ms === nothing ? (st.tabs.members[p] = _memberships(st, p)) : ms)
+function _memberships(st::State, p::DataType)
     ms = matches(lookup(Tuple{typeof(Core.implements), Any, Type{p}}, LACKS_LIMIT, st.world))
     out = Tuple{Any,Method}[]
     ms isa Vector || return out
@@ -2807,7 +2817,7 @@ function memberships(st::State, p::DataType)
         vs, t = TypeVar[], m.sig
         while t isa UnionAll; push!(vs, t.var); t = t.body; end
         X = X === nothing ? nothing : try at_vars(X, Pair{TypeVar,Any}[v => x for (v, x) in zip(vs, mm.sparams) if !(x isa TypeVar)]) catch; nothing end
-        X isa DataType && !Base.has_free_typevars(X) && TW._istrait_type(X) && ask_below(st, p, X) && push!(out, (X, m))
+        X isa DataType && !Base.has_free_typevars(X) && TW._istrait_type(X) && p <: X && push!(out, (X, m))
     end
     return out
 end
