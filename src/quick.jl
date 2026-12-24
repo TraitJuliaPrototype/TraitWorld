@@ -387,7 +387,8 @@ function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundl
         success(p) || throw(BuildError("the process that writes the program's image failed", read(log, String)))
         _finish_image(new)
         loads, files = _read_loaded("$new.loaded")
-        changed = _changed(prepared === nothing ? loads : append!(copy(prepared.held), loads), src[1] === :file ? filter(f -> dirname(f) != dirname(source), files) : String[])
+        changed = _changed(prepared === nothing ? loads : append!(copy(prepared.held), loads), src[1] === :file ? filter(f -> dirname(f) != dirname(source), files) :
+            src[1] === :session ? filter(f -> haskey(_INCLUDED, f), files) : String[])
         bundle ? _write_quick_bundle(out, new, over, loads) : _write_program(out, new, over, loads)
         prepared === nothing && _worth_preparing(loads) && _start_preparing(roots, statements)
     finally

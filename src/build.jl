@@ -27,191 +27,6 @@ function _juliac_buildscript()
     throw(BuildError("this Julia has no `juliac` build script (looked under $(Sys.BINDIR))", ""))
 end
 
-# ---- a function written at the prompt: the session's definitions, replayed by the build ----------
-
-# the prompt's inputs of this session, in order (the REPL's history from where the session began)
-function _prompt_inputs()
-    repl = isdefined(Base, :active_repl) ? Base.active_repl : nothing
-    (repl !== nothing && isdefined(repl, :interface)) || return nothing
-    for mode in repl.interface.modes
-        isdefined(mode, :hist) || continue
-        hp = mode.hist
-        (hasproperty(hp, :history) && hasproperty(hp, :start_idx)) || continue
-        h = hp.history
-        if hasproperty(hp, :modes)              # a list of texts, with their modes beside
-            return String[h[i] for i in hp.start_idx+1:length(h) if hp.modes[i] === :julia]
-        end
-        # a list of entries, each with its mode and its text; the session's begin at `start_idx`
-        return String[String(h[i].content) for i in max(1, hp.start_idx):length(h) if h[i].mode === :julia]
-    end
-    return nothing
-end
-
-const _DEFINING_MACROS = (Symbol("@trait"), Symbol("@implement"), Symbol("@trait_module"), Symbol("@enum"),
-                          Symbol("@kwdef"), Symbol("@main"), Symbol("@ccallable"), Symbol("@joint_owners"))
-
-# whether a top-level statement defines something a build needs: a module, a type, a function, a
-# constant, an import, a trait or a membership. Anything else (a call, an assignment to a global, a
-# `make_executable`) is the session's own doing and is not replayed.
-function _is_session_definition(@nospecialize(ex))
-    ex isa Expr || return false
-    h = ex.head
-    h in (:using, :import, :export, :public, :struct, :abstract, :primitive, :module, :const, :macro) && return true
-    h === :function && return length(ex.args) >= 1 && !(ex.args[1] isa Expr && ex.args[1].head === :tuple)
-    if h === :(=)
-        l = ex.args[1]
-        while l isa Expr && l.head in (:where, :(::))
-            l = l.args[1]
-        end
-        return l isa Expr && l.head === :call
-    end
-    if h === :macrocall
-        name = ex.args[1]
-        name isa Expr && name.head === :. && (name = name.args[end]; name isa QuoteNode && (name = name.value))
-        name isa GlobalRef && (name = name.name)
-        name in _DEFINING_MACROS && return true
-        return any(_is_session_definition, ex.args[2:end])       # `@inline f(x) = …`, a docstring on a definition
-    end
-    h === :call && ex.args[1] === :include && return true
-    (h === :block || h === :toplevel) && return any(_is_session_definition, ex.args)
-    return false
-end
-
-# the top-level statements of a session's inputs, each with its source text. Statements joined by `;`
-# on one line parse as one; they are taken apart, and printed from their expressions.
-function _statements(inputs::Vector{String})
-    stmts = Tuple{String,Any}[]
-    for input in inputs
-        pos = 1
-        while pos <= ncodeunits(input)
-            ex, next = try Meta.parse(input, pos; greedy = true, raise = false) catch; (nothing, ncodeunits(input) + 1) end
-            next > pos || break
-            if ex isa Expr && ex.head === :toplevel
-                for sub in ex.args
-                    sub isa LineNumberNode && continue
-                    push!(stmts, (string(Base.remove_linenums!(deepcopy(sub))), sub))
-                end
-            elseif ex !== nothing && !(ex isa Expr && ex.head in (:error, :incomplete))
-                push!(stmts, (String(strip(input[pos:prevind(input, next)], [' ', '\n', ';'])), ex))
-            end
-            pos = next
-        end
-    end
-    return stmts
-end
-
-"The definitions among a session's inputs, as source text, and the number of statements left out."
-function _definitions(inputs::Vector{String})
-    stmts = _statements(inputs)
-    kept = String[t for (t, ex) in stmts if _is_session_definition(ex)]
-    return kept, length(stmts) - length(kept)
-end
-
-# every symbol a statement mentions
-function _symbols!(out::Set{Symbol}, @nospecialize(ex))
-    if ex isa Symbol
-        push!(out, ex)
-    elseif ex isa QuoteNode
-        ex.value isa Symbol && push!(out, ex.value)
-    elseif ex isa Expr
-        foreach(a -> _symbols!(out, a), ex.args)
-    end
-    return out
-end
-
-_defname(@nospecialize(x)) =
-    x isa Symbol ? x :
-    x isa Expr && x.head in (:curly, :where, :(::), :(<:), :call, :macrocall) ? _defname(x.args[x.head === :macrocall ? end : 1]) :
-    x isa Expr && x.head === :. ? (x.args[end] isa QuoteNode ? x.args[end].value : nothing) : nothing
-
-# the names a definition gives: a function's, a type's, a constant's, a module's, a trait's and its
-# operations'. An import, an `include` and a membership give none.
-function _defined!(out::Set{Symbol}, @nospecialize(ex))
-    ex isa Expr || return out
-    h = ex.head
-    if h === :function || h === :macro
-        n = _defname(ex.args[1]); n === nothing || push!(out, n)
-    elseif h === :(=)
-        n = _defname(ex.args[1]); n === nothing || push!(out, n)
-    elseif h === :struct
-        n = _defname(ex.args[2]); n === nothing || push!(out, n)
-    elseif h === :abstract || h === :primitive || h === :module
-        n = _defname(ex.args[h === :module ? 2 : 1]); n === nothing || push!(out, n)
-    elseif h === :const
-        foreach(a -> _defined!(out, a), ex.args)
-        ex.args[1] isa Symbol && push!(out, ex.args[1])
-    elseif h === :macrocall
-        name = ex.args[1]
-        name isa Expr && name.head === :. && (name = name.args[end]; name isa QuoteNode && (name = name.value))
-        name isa GlobalRef && (name = name.name)
-        args = Any[a for a in ex.args[2:end] if !(a isa LineNumberNode)]
-        if name === Symbol("@trait") && !isempty(args)
-            n = _defname(args[1]); n === nothing || push!(out, n)
-            # a trait's operations are functions of its module
-            body = length(args) >= 2 ? args[end] : nothing
-            if body isa Expr && body.head === :block
-                for item in body.args
-                    item isa Expr || continue
-                    n = _defname(item.head === :(=) ? item.args[1] : item)
-                    n === nothing || push!(out, n)
-                end
-            end
-        elseif name === Symbol("@enum") && !isempty(args)
-            foreach(a -> (n = _defname(a); n === nothing || push!(out, n)), args)
-        elseif name !== Symbol("@implement")
-            foreach(a -> _defined!(out, a), args)
-        end
-    elseif h === :block || h === :toplevel
-        foreach(a -> _defined!(out, a), ex.args)
-    end
-    return out
-end
-
-_always_replayed(@nospecialize(ex)) =
-    ex isa Expr && (ex.head in (:using, :import) ||
-                    (ex.head === :macrocall && _session_macro_name(ex) in (Symbol("@trait_module"), Symbol("@joint_owners"))))
-function _session_macro_name(ex::Expr)
-    name = ex.args[1]
-    name isa Expr && name.head === :. && (name = name.args[end]; name isa QuoteNode && (name = name.value))
-    name isa GlobalRef && (name = name.name)
-    return name
-end
-
-"""
-The definitions among a session's inputs that `root` depends on, as source text in the session's
-order, and the number of statements left out. A definition is kept where it gives a name that is
-needed; what it mentions is needed in turn. A membership (`@implement X S`) is kept where its type is
-needed. Imports are always kept.
-"""
-function _needed_definitions(inputs::Vector{String}, root::Symbol)
-    stmts = _statements(inputs)
-    isdef = Bool[_is_session_definition(ex) for (_, ex) in stmts]
-    gives = Set{Symbol}[_defined!(Set{Symbol}(), ex) for (_, ex) in stmts]
-    mentions = Set{Symbol}[_symbols!(Set{Symbol}(), ex) for (_, ex) in stmts]
-    keep = Bool[isdef[i] && _always_replayed(stmts[i][2]) for i in eachindex(stmts)]
-    needed = Set{Symbol}((root,))
-    changed = true
-    while changed
-        changed = false
-        for i in eachindex(stmts)
-            (keep[i] || !isdef[i]) && continue
-            ex = stmts[i][2]
-            hit = !isdisjoint(gives[i], needed)
-            if !hit && ex isa Expr && ex.head === :macrocall && _session_macro_name(ex) === Symbol("@implement")
-                # a membership: needed where its member type is
-                args = Any[a for a in ex.args[2:end] if !(a isa LineNumberNode)]
-                member = length(args) >= 2 ? _defname(args[2]) : nothing
-                hit = member !== nothing && member in needed
-            end
-            hit || continue
-            keep[i] = true
-            union!(needed, mentions[i])
-            changed = true
-        end
-    end
-    return String[stmts[i][1] for i in eachindex(stmts) if keep[i]], count(!, keep)
-end
-
 # where a function is written, for the build's process to load it: a file included into `Main`, or a
 # package's module
 function _source_of(@nospecialize(f), @nospecialize(tt), session = nothing)
@@ -227,12 +42,15 @@ function _source_of(@nospecialize(f), @nospecialize(tt), session = nothing)
         file = string(m.file)
         if !isfile(file)
             # written at the prompt: the build replays the session's definitions
-            inputs = session === nothing ? _prompt_inputs() : session
+            inputs = session === nothing ? _prompt_inputs() : _Input[_Input(t) for t in session]
             inputs === nothing && throw(ArgumentError(
                 "$f is not written in a file ($file), and this session has no prompt whose inputs a build could replay. " *
                 "Write it to a file and `include` it, or pass the inputs as `session`"))
             mod === Main || throw(ArgumentError("$f is defined in $mod, a module of `Main`: a build takes a function of `Main` or of a package"))
-            defs, skipped = _needed_definitions(inputs, name)
+            said = String[]
+            defs, skipped = _needed_definitions(inputs, name; said)
+            isempty(said) || _runtime_site(() -> @warn string("the program holds what may be another session's: an input from before TraitWorld was loaded, or one that ended with an error, ",
+                "and the prompt's history, which every open prompt writes to, does not say whose it is. If it is not this session's, enter the right one again: ", join(string.("`", said, "`"), ", ")))
             return (:session, defs, name, skipped)
         end
         mod === Main || throw(ArgumentError("$f is defined in $mod, a module of `Main`: a build takes a function of `Main` or of a package"))
@@ -278,7 +96,11 @@ _module_source(m::Module) = m === Main ? "Main" : m === Core ? "Core" : m === Ba
     Base.is_root_module(m) ? (id = Base.PkgId(m); "Base.loaded_modules[Base.PkgId(Base.UUID($(repr(string(id.uuid)))), $(repr(id.name)))]") :
     string(_module_source(parentmodule(m)), ".", nameof(m))
 function _type_source(@nospecialize(T))
-    T isa DataType || return T isa Type ? string("(", T, ")") : T isa Symbol ? repr(T) : string(T)
+    T isa Union && return string("Union{", join((_type_source(t) for t in Base.uniontypes(T)), ", "), "}")
+    T isa UnionAll && return string("(", _type_source(T.body), " where {", _variable_source(T.var), "})")
+    T isa TypeVar && return string(T.name)
+    T isa Core.TypeofVararg && return string("Vararg", isdefined(T, :T) ? string("{", _type_source(T.T), isdefined(T, :N) ? string(", ", _type_source(T.N)) : "", "}") : "")
+    T isa DataType || return repr(T)
     s = string("getglobal(", _module_source(parentmodule(T)), ", ", repr(nameof(T)), ")")
     return isempty(T.parameters) ? s : string(s, "{", join((_type_source(p) for p in T.parameters), ", "), "}")
 end
@@ -323,14 +145,13 @@ end
 
 # what a build refuses, in a line
 function _refused(r::FullyTypedReport)
-    what = isempty(r.sites) ? "" : _refused_count(r)
     m = length(r.nomethods)
-    return m == 0 ? what : string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known")
+    parts = [isempty(r.sites) ? "" : _refused_count(r), m == 0 ? "" : string(m, m == 1 ? " call has" : " calls have", " no method at the types known"),
+             isempty(r.raising) ? "" : _raising_count(r)]
+    return join(filter(!isempty, parts), ", and ")
 end
-# What a program holds beside `main`, checked with it: the driver's report of an error that leaves the program (`_build_base`
-# defines it), and the start, which gives `stdin`, `stdout` and `stderr` each type a process can have. (Without the start the
-# check would take them as this session has them: a file, a pipe or a terminal.)
-_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}, Tuple{typeof(Base.reinit_stdio)}])
+# the driver's report of an error that leaves the program, checked with it (`_build_base` defines it)
+_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
 
 # A program builds exactly where its entry is fully typed (traits §14, §16): the build's check runs in
 # the session first, and a program that is not fully typed is refused here, with the report.
@@ -344,7 +165,7 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); b
     end
     what = _refused(r)
     # (the report without its head, which is the error's)
-    text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) ? 2 : 3)
+    text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) && !isempty(r.nomethods) ? 2 : 3)
     throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what", String(last(text))))
 end
 
@@ -360,8 +181,9 @@ keeps the build's directory.
 `main` is a function of a package, or of `Main`. Written in a file, the build's process loads that
 file. Written at the prompt, the build replays the definitions `main` depends on, from the prompt's
 inputs, in their order: `main`'s own, and those of every function, type, constant and trait it
-mentions, and so on; the memberships of the types reached; the imports. Nothing else of the session
-is replayed. `session` gives the inputs in place of the prompt's history.
+mentions, and so on; the memberships of the types reached, and the methods they give to others' functions;
+the imports. A struct that a macro or `eval` made is replayed as the session holds it. A variable, or a
+function that no input writes out, is refused by name. `session` gives the inputs in place of the prompt's.
 
 With `bundle = true`, `path` is a directory to give away: `path/bin/<name>` is the program, and beside it is
 every library and artifact it uses, found by relative paths. It runs where there is no Julia: on Linux of the
@@ -383,6 +205,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     hasmethod(main, Tuple{Vector{String}}) ||
         throw(ArgumentError("make_executable takes a function with a method `main(args::Vector{String})`"))
     rt = Base.infer_return_type(main, Tuple{Vector{String}})
+    rt === Union{} && _check_before_build(main, (Vector{String},))     # (it never returns: where a call can only raise, that is why)
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
