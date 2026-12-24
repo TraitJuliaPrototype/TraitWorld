@@ -3,9 +3,45 @@
 # bounds_workload.jl). A workload asks for the report of `sum(::Vector{Any})`, a function of Base's that leaves calls to run
 # time in a session and in a build, and prints it (more reports made the image larger and a first report no faster). It
 # leaves nothing in the image but compiled code: the checks kept are dropped, and the table it fills restored.
+module _CheckedProgram
+struct Entry
+    name::String
+    x::Base.FloatLike
+    f::Core.Callable
+end
+apply(f::Core.Callable{Tuple{Float64},Float64}, x::Float64) = f(x)
+label(x::Base.FloatLike) = string(x + x, " ", isnan(x))
+known(xs, i) = xs[i]
+function main(args::Vector{String})
+    es = Entry[]
+    for a in args
+        v = parse(Float64, a)
+        push!(es, Entry(a, v > 1 ? v : Float32(v), v > 2 ? sin : cos))
+    end
+    d = Dict{String,Vector{Float64}}()
+    for e in es
+        println(e.name, ": ", label(e.x), " ", (e.name, 1))
+        push!(get!(() -> Float64[], d, e.name), apply(e.f, 1.0))
+    end
+    for (k, v) in sort!(collect(d); by = first)
+        println(k, " ", v, " ", known(Any[v, 1], length(v)))
+    end
+    return try known([1, 2], length(args)) catch e; e isa BoundsError ? 0 : rethrow() end
+end
+end
 function _report_workload()
     saved = copy(_WRITTEN_SRC)
     try
+        # a program's check, whose first question is a session's most awaited (`fully_typed(main, (Vector{String},))`), and what
+        # is written of it for the next session (`kept_store.jl`)
+        r = fully_typed(_CheckedProgram.main, (Vector{String},))
+        sprint(show, MIME("text/plain"), r)
+        foreach(_texts, r.session_sites)
+        codes = Core.CodeInstance[ci for ci in _reached_codes(only(c for c in values(_CHECKS_KEPT)), Base.method_instance(_CheckedProgram.main, (Vector{String},)), Base.get_world_counter())]
+        _left_roots(codes)
+        texts = IdDict{Any,String}()
+        foreach(ci -> _typetext(CC.get_ci_mi(ci).specTypes, texts), codes)
+        _drop_kept_checks!()
         sprint(showerror, _ft_error(Base.method_instance(sum, Tuple{Vector{Any}})::Core.MethodInstance)::NotFullyTypedError)
     catch err
         # (the image is written without the workload's code: reported, never raised)
@@ -34,3 +70,6 @@ precompile(repr, (Core.PhiNode,))
 precompile(print, (IOBuffer, String, LazyString))
 precompile(setindex!, (Dict{Any,Int}, Int, Tuple{Core.MethodInstance,Int}))
 precompile(haskey, (Dict{Any,Int}, Tuple{Core.MethodInstance,Int}))
+# what a session's first check asks of the library's code by name (what it asks of Julia's own is in Julia's precompile list)
+precompile(setindex!, (Base.RefValue{Any}, Tuple{String,Vector{Base.PkgId},Int,Bool}))
+precompile(delete!, (Dict{Any,Any}, Core.MethodTable))

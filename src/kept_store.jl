@@ -55,6 +55,9 @@ function _load_left!()
     lock(Base.require_lock)
     try
         whole = _Images.load_list(dir, key, pkgs)
+        # Julia's validation asks the session's table, and that of the replacements where the code rests on one of them: a replacement
+        # that the image's writer did not have ends what it would have taken here, as it does where it is laid after the load
+        foreach(_end_what_it_replaces!, _LAID_LATE)
         _LIST_LOADED[] === nothing && isempty(_LEFT) && atexit(_save_left)
         _LIST_LOADED[] = (key, pkgs, size, whole)
     catch err
@@ -74,7 +77,9 @@ function _named_modules!(mods::Set{Module}, mi::Core.MethodInstance)
     (m isa Method && !m.is_for_opaque_closure) || return false
     own = Set{Module}((Base.moduleroot(m.module),))
     _Images.modules_of!(own, mi.specTypes, IdSet{Any}()) || return false
-    all(x -> x !== Main && (_Images.julia_own(x) || Base.is_root_module(x) && _Images.in_image(x)), own) || return false
+    for x in own
+        x !== Main && (_Images.julia_own(x) || Base.is_root_module(x) && _Images.in_image(x)) || return false
+    end
     union!(mods, own)
     return true
 end
@@ -178,7 +183,7 @@ function _check_left()
     sigs = Any[_LEFT_AGAIN; _START]
     empty!(_LEFT_AGAIN)
     keep = CC.ClosedCheck(base; kept = true)
-    CC.closed_errors!(keep.tables)
+    _in_compiler(CC.closed_errors!, world, keep.tables)
     try
         _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(sigs, world)), CC.closed_check, Any[], world))
     finally

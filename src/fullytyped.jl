@@ -9,13 +9,26 @@
 const CC = Base.Compiler
 
 "A call in the code that is dispatched when it runs (a run-time site), with its root cause."
-struct RuntimeSite
-    kind::Symbol            # :dispatch, :callee, :splat, :latest
-    code::Any               # the MethodInstance whose code holds it
-    file::Symbol
-    line::Int
-    call::String            # the call, at the types inference knows
-    cause::Vector{String}   # from the call to its root cause, last
+mutable struct RuntimeSite
+    const kind::Symbol      # :dispatch, :callee, :splat, :latest
+    const code::Any         # the MethodInstance whose code holds it
+    const file::Symbol
+    const line::Int
+    # `call`, the call at the types inference knows, and `cause`, from the call to its root cause, last. The session's sites are
+    # many and few are shown: a function that makes both, until one is asked for
+    texts::Any
+end
+RuntimeSite(kind::Symbol, @nospecialize(code), file::Symbol, line::Int, call::String, cause::Vector{String}) = RuntimeSite(kind, code, file, line, (call, cause))
+Base.propertynames(::RuntimeSite) = (:kind, :code, :file, :line, :call, :cause)
+function Base.getproperty(s::RuntimeSite, name::Symbol)
+    name === :call && return _texts(s)[1]
+    name === :cause && return _texts(s)[2]
+    return getfield(s, name)
+end
+function _texts(s::RuntimeSite)
+    t = getfield(s, :texts)
+    t isa Tuple{String,Vector{String}} || (t = setfield!(s, :texts, _runtime_site(t)::Tuple{String,Vector{String}}))
+    return t::Tuple{String,Vector{String}}
 end
 
 """
@@ -216,7 +229,7 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     keep = get(_CHECKS_KEPT, base, nothing)
     if keep === nothing
         keep = CC.ClosedCheck(base; package = false, modular = false, kept = _KEEP_CHECKS[])
-        CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
+        _in_compiler(CC.closed_errors!, world, keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
         return keep
     end
     keep = keep::CC.ClosedCheck
@@ -689,9 +702,13 @@ end
 function _row_site(r, row, q)
     file, line = _row_place(r, row)
     f = row.callee
-    args = row.argtypes === nothing ? Any[Any] : Any[CC.widenconst(a) for a in row.argtypes::Vector{Any}]
     kind = f === nothing ? :callee : f === Core._apply_iterate ? :splat :
            (f === Core._call_latest || f === Core.invoke_in_world) ? :latest : :dispatch
+    return RuntimeSite(kind, r.mi, file, line, () -> _row_texts(r, row, q, kind))
+end
+function _row_texts(r, row, q, kind::Symbol)
+    f = row.callee
+    args = row.argtypes === nothing ? Any[Any] : Any[CC.widenconst(a) for a in row.argtypes::Vector{Any}]
     fname = f === nothing ? "(::" * _tstr(args[1]) * ")" : sprint(show, f)
     call = fname * "(" * join(("::" * _tstr(t) for t in args[2:end]), ", ") * ")"
     o = row.origin
@@ -712,7 +729,7 @@ function _row_site(r, row, q)
         end
     end
     isempty(cause) && push!(cause, "its argument types are not known when compiled")
-    return RuntimeSite(kind, r.mi, file, line, call, cause)
+    return (call, cause)
 end
 
 # the type of a frame's argument `n` at its instance

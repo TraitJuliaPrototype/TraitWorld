@@ -83,7 +83,9 @@ function _build_module(mod::Module)
         m === mod && return s
     end
     name = Symbol("BuildBase_", join(fullname(mod), "_"))
-    s = Core.eval(@__MODULE__, Expr(:module, false, name, Expr(:block)))::Module
+    # (in a session, for a standard library loaded since: made without the checks at a module's end, which it has no use for)
+    s = ccall(:jl_generating_output, Cint, ()) != 0 ? Core.eval(@__MODULE__, Expr(:module, false, name, Expr(:block)))::Module :
+        ccall(:jl_new_module, Ref{Module}, (Any, Any), name, @__MODULE__)
     push!(_BUILD_MODULES, mod => s)
     return s
 end
@@ -155,15 +157,23 @@ function _method_to_make(@nospecialize(table), data::Core.SimpleVector, src, mod
     push!(_TO_MAKE, (over ? table : Core.methodtable, data, src, over ? mod : s, sig))
     return nothing
 end
+# the methods laid over in this session: no image of what earlier checks left knows them (`_load_left!`)
+const _LAID_LATE = Method[]
 # (in the latest world: the names imported and defined since the call began)
 _make_methods!() = Base.invokelatest(_make_the_methods!)
 function _make_the_methods!()
     made = Method[]
     for (i, (table, data, src, mod, sig)) in enumerate(_TO_MAKE)
-        any(x -> x[1] === table && x[5] == sig, @view _TO_MAKE[i+1:end]) && continue
+        again = false
+        for k in i+1:length(_TO_MAKE)
+            x = _TO_MAKE[k]::Tuple{Any,Core.SimpleVector,Any,Module,Any}
+            x[1] === table && x[5] == sig && (again = true; break)
+        end
+        again && continue
         push!(made, ccall(:jl_method_def, Any, (Any, Any, Any, Any), data, table, src, mod)::Method)
     end
     empty!(_TO_MAKE)
+    ccall(:jl_generating_output, Cint, ()) == 0 && append!(_LAID_LATE, made)
     foreach(_end_what_it_replaces!, made)
     return made
 end
@@ -173,14 +183,13 @@ end
 function _end_what_it_replaces!(m::Method)
     (ccall(:jl_generating_output, Cint, ()) != 0 || !isdefined(m, :external_mt)) && return nothing
     world = Base.get_world_counter()
-    replaced = Base._methods_by_ftype(m.sig, -1, world)
-    replaced === nothing && return nothing
-    for r in replaced
+    # (what the session's own table has for its calls, and what was laid over before it: a lookup leaves out what `m` hides)
+    for (table, w) in ((nothing, world), (_BUILD_BASE, m.primary_world - 1)), r in something(Base._methods_by_ftype(m.sig, table, -1, w), ())
         for mi in Base.specializations((r::Core.MethodMatch).method)
             (isdefined(mi, :backedges) && typeintersect(mi.specTypes, m.sig) !== Union{}) || continue
             for e in copy(mi.backedges)
                 e isa Core.CodeInstance && e.owner === _BUILD_BASE && e.max_world == typemax(UInt) &&
-                    ccall(:jl_invalidate_code_instance, Cvoid, (Any, UInt), e, world)
+                    CC.closed_end_code!(e, world)       # (before this world, in which a check may ask next)
             end
         end
     end
@@ -428,6 +437,7 @@ precompile(_read_build_script, (String,))
 precompile(_overlay_eval, (Module, Expr))
 precompile(_define!, (Module, Expr))
 precompile(_make_the_methods!, ())
+precompile(_end_what_it_replaces!, (Method,))
 precompile(_end_what_it_replaces!, (Method,))
 precompile(_setting, (Module, Expr))
 precompile(_rebinding, (Module, Expr))
