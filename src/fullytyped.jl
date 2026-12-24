@@ -142,12 +142,19 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
                             nm[1], package, nm[2], nm[3], asserted)
 end
 
-# The closed check, run in the world where Julia's image ends: the compiler's code is in that image, and no package ends it
-# there. In the latest world a package's method of a function the compiler uses ends that code, and the first report would
-# compile the compiler again (finding 665). (The compiler's own world, where every other call of it here runs, is before its
-# verifier. The check asks the memberships of `world`, which it is given.)
-_closed_check(keep::CC.ClosedCheck, mis::Vector{Any}, world::UInt) =
-    Core._call_in_world(Base.get_require_world(), Core.kwcall, (; keep), CC.closed_check, mis, world)
+# The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
+# latest world a method of a compiler function ends that code (the bounds check's own interpreter defines some), and the first
+# report would compile the compiler again (finding 665). Memberships are asked in `world`, the one the code is read for.
+# (Not the compiler's own world: it is before the closed check's verifier, and there a member of a family is not checked at
+# its first use, so a report would miss what the session finds at it.)
+function _in_compiler(f, world::UInt, args...)
+    mq = ccall(:jl_set_membership_query_world, UInt, (UInt,), world)
+    try
+        return Core._call_in_world(Base.get_require_world(), f, args...)
+    finally
+        ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
+    end
+end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
 const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package, modular) => a package's closed check kept for the entry; build Base => the programs' one
@@ -156,7 +163,7 @@ const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package
 function _drop_kept_checks!()
     world = Base.get_world_counter()
     for c in values(_CHECKS_KEPT)
-        Base.invoke_in_typeinf_world(CC.closed_drop!, c, world)
+        _in_compiler(CC.closed_drop!, world, c, world)
     end
     empty!(_CHECKS_KEPT); _PROGRAM_ENTRY[] = nothing
     return nothing
@@ -176,8 +183,8 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     try
         union!(keep.tables.operation_instances, keep.opinsts)
         stale = IdSet{Any}()
-        Base.invoke_in_typeinf_world(CC.closed_build_reinfer!, world, stale, keep)
-        Base.invoke_in_typeinf_world(CC.closed_invalidate_callers!, keep.codes, stale, world, keep)
+        _in_compiler(CC.closed_build_reinfer!, world, world, stale, keep)
+        _in_compiler(CC.closed_invalidate_callers!, world, keep.codes, stale, world, keep)
         held = Any[]
         for ci in keep.codes
             ci in stale ? CC.closed_unlink_code!(ci::Core.CodeInstance) : push!(held, ci)
@@ -191,7 +198,7 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
 end
 function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(base), whole::Bool)
     drop = whole ? get(_CHECKS_KEPT, base, nothing) : keep
-    drop === nothing || Base.invoke_in_typeinf_world(CC.closed_drop!, drop, world)
+    drop === nothing || _in_compiler(CC.closed_drop!, world, drop, world)
     whole && (_CHECKS_KEPT[base] = keep; _PROGRAM_ENTRY[] = sig)
     return nothing
 end
@@ -259,7 +266,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
         _take_program_check!(sig, world, base)
     whole = false
     errors, parents, codes = try
-        found = _with_build_settings(() -> _closed_check(keep, Any[mi], world))
+        found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep), CC.closed_check, Any[mi], world))
         reached = _reached_codes(keep, mi, world)
         whole = true
         (found[1], found[2], reached)
@@ -507,7 +514,7 @@ function (q::_SessionRecords)(@nospecialize(t))
             r = CC.call_record(ci)
             (r !== nothing && (r::CC.CallRecord).facts) && return r
         end
-        rec, how = Base.invoke_in_typeinf_world(CC.call_record_on_demand, mi, q.world, true)
+        rec, how = _in_compiler(CC.call_record_on_demand, q.world, mi, q.world, true)
         q.ondemand[how] = get(q.ondemand, how, 0) + 1
         how === :differs ? nothing : rec
     end
@@ -531,7 +538,7 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return (; sites, at, result, result_cause, complete, unread, read = nread)
     mi0 = CC.specialize_method(ms[1]::Core.MethodMatch)
-    result = try Base.invoke_in_typeinf_world(CC.typeinf_type, CC.NativeInterpreter(world; facts = true), mi0) catch; nothing end
+    result = try _in_compiler(CC.typeinf_type, world, CC.NativeInterpreter(world; facts = true), mi0) catch; nothing end
     result === nothing && (result = Any)
     r0 = q(mi0)
     r0 === nothing && return (; sites, at, result, result_cause, complete, unread, read = nread)

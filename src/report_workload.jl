@@ -1,15 +1,12 @@
 # The reports behind the warnings of fully typed mode, compiled into the library's image: a report is made in a program's first
 # run, so the code that makes it is the library's, compiled once where the library is precompiled (as the bounds check's,
-# bounds_workload.jl). A workload asks for the reports of some functions of Base at types that leave calls to run time, and
-# prints them. It leaves nothing in the image but compiled code: the checks kept are dropped, and the table it fills restored.
+# bounds_workload.jl). A workload asks for the report of `sum(::Vector{Any})`, a function of Base's that leaves calls to run
+# time in a session and in a build, and prints it (more reports made the image larger and a first report no faster). It
+# leaves nothing in the image but compiled code: the checks kept are dropped, and the table it fills restored.
 function _report_workload()
     saved = copy(_WRITTEN_SRC)
     try
-        for (f, A) in ((sum, Tuple{Vector{Any}}), (sum, Tuple{Vector{String}}), (map, Tuple{Function,Vector{Int}}), (print, Tuple{IOBuffer,Vector{Any}}),
-                       (sprint, Tuple{typeof(showerror),ArgumentError}), (sprint, Tuple{typeof(showerror),Any}))
-            err = _ft_error(Base.method_instance(f, A)::Core.MethodInstance)
-            err === nothing || sprint(showerror, err)
-        end
+        sprint(showerror, _ft_error(Base.method_instance(sum, Tuple{Vector{Any}})::Core.MethodInstance)::NotFullyTypedError)
     catch err
         # (the image is written without the workload's code: reported, never raised)
         @warn "TraitWorld: the reports' workload failed" exception = (err, catch_backtrace())
