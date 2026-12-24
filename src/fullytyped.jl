@@ -276,13 +276,19 @@ function _check_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt
     return out
 end
 # The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
-# callees it calls and those it inlined
-function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
+# callees it calls and those it inlined. An instance named that has no code (a caller read its answer at constants, and its code has ended
+# since) is inferred, with the check's `interp`: what is reached is what a check from nothing reaches
+function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt, interp = nothing)
     out, seen, work = Any[], IdSet{Any}(), Any[(mi, false)]
     while !isempty(work)
         (m, done) = pop!(work)::Tuple{Core.MethodInstance,Bool}
         cis = _check_codes(keep, m, world)
-        isempty(cis) && continue
+        if isempty(cis) && interp !== nothing && !(m in seen) && m.def isa Method && !_is_membership_method(m.def)
+            cc(f, xs...) = Base.invoke_in_typeinf_world(f, xs...)
+            cc(CC.typeinf_ext, cc(CC.interp_for_policy, interp, cc(CC.mi_policy_facts_at, m, true)), m, CC.SOURCE_MODE_NOT_REQUIRED)
+            cis = _check_codes(keep, m, world)
+        end
+        isempty(cis) && (push!(seen, m); continue)
         done && (append!(out, cis); continue)
         m in seen && continue
         push!(seen, m); push!(work, (m, true))
@@ -334,13 +340,15 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
-    keep.reader = (errors, parents, interp) -> (_read_refusals(errors, parents, interp, q, program, pm, package, () -> _reached_codes(keep, mi, world), world),
-        package ? Any[] : _raising_calls(_reached_codes(keep, mi, world), pm, interp, world))
-    (read, raising), codes = try
+    keep.reader = function (errors, parents, interp)
+        reached = _reached_codes(keep, mi, world, interp)
+        return _read_refusals(errors, parents, interp, q, program, pm, package, () -> reached, world),
+            package ? Any[] : _raising_calls(reached, pm, interp, world), reached
+    end
+    read, raising, codes = try
         found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
-        reached = _reached_codes(keep, mi, world)
         whole = true
-        (found[5], reached)
+        found[5]
     finally
         package || _keep_program_check!(keep, sig, world, base, whole)
     end
@@ -492,7 +500,8 @@ end
 The calls of the build's check's code that select a pirate's method (facts §11.3's lint; traits §14): each dispatch edge
 of each code instance the entry reaches (`_reached_codes`), whose method is neither owned nor Julia's, nor a membership's
 method, and whose definer holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
-line where the caller's record reaches the edge, else at the caller's method; one per method and line.
+line where the caller's record reaches the edge, else at the caller's method; one per line, in the order of the files and lines (the code's
+own order is that in which the checks of the session made it).
 """
 function _pirate_sites(codes::Vector{Any}, world::UInt)
     pirates = RuntimeSite[]
@@ -513,12 +522,12 @@ function _pirate_sites(codes::Vector{Any}, world::UInt)
             definer === (@__MODULE__) && continue          # (the library's own methods, of `Dynamic` and `compiled_for`: the design's)
             (_stakeholder(definer, T) || _no_pirate(m)) && continue
             file, line = _edge_place(ci, caller, e)
-            any(p -> p.file === file && p.line == line, pirates) && continue
             push!(pirates, RuntimeSite(:pirate, caller, file, line, _callform(T),
                 String["selects a pirate's method, defined by $(definer): $(m.name) at $(m.file):$(m.line)"]))
         end
     end
-    return pirates
+    sort!(pirates; by = p -> (string(p.file), p.line, p.call))
+    return unique!(p -> (p.file, p.line), pirates)
 end
 # the line of the call through which a caller's code reaches an instance: its record's row whose targets name it, else
 # (a call inference folded to a constant reaches nothing) the caller's method's line
