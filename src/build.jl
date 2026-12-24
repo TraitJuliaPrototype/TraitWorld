@@ -326,12 +326,12 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); b
             "its `showerror` is not fully typed (`fully_typed(showerror, (IO, ", ts[1], "))` says where)"))
         return r
     end
-    n = length(r.sites)
     m = length(r.nomethods)
-    what = n > 0 ? "a build refuses $n call$(n == 1 ? "" : "s") it cannot resolve" : ""
-    m > 0 && (what = string(what, n > 0 ? ", and " : "", m, m == 1 ? " call has" : " calls have", " no method at the types known"))
-    throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what",
-                     sprint(show, MIME"text/plain"(), r)))
+    what = isempty(r.sites) ? "" : _refused_count(r)
+    m > 0 && (what = string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known"))
+    # (the report without its head, which is the error's)
+    text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) ? 2 : 3)
+    throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what", String(last(text))))
 end
 
 """

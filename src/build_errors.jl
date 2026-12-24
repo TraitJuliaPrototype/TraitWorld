@@ -379,29 +379,6 @@
         print(io, ')')
         return nothing
     end
-    # a task that is given an error to raise is given an `Exception`; another value is raised with its text
-    function try_yieldto(undo)
-        try
-            ccall(:jl_switch, Cvoid, ())
-        catch
-            undo(ccall(:jl_get_next_task, Ref{Task}, ()))
-            rethrow()
-        end
-        ct = current_task()
-        if ct.metrics_enabled
-            @atomic :monotonic ct.last_started_running_at = time_ns()
-        end
-        if ct._isexception
-            exc = ct.result
-            ct.result = nothing
-            ct._isexception = false
-            exc isa Exception && throw(exc)
-            throw(ErrorException(_built_text(exc)))
-        end
-        result = ct.result
-        ct.result = nothing
-        return result
-    end
     function _built_text(@nospecialize(x))
         io = IOBuffer()
         _built_show(io, x)
@@ -448,6 +425,31 @@
             m isa AbstractString && (print(io, ": "); print(io, String(m)::String))
         end
         return String(_unsafe_take!(io))
+    end
+
+    # a task that is given an error to raise is given an `Exception`; another value is raised with its text. (Last, for the
+    # build's own process switches tasks while it reads this file.)
+    function try_yieldto(undo)
+        try
+            ccall(:jl_switch, Cvoid, ())
+        catch
+            undo(ccall(:jl_get_next_task, Ref{Task}, ()))
+            rethrow()
+        end
+        ct = current_task()
+        if ct.metrics_enabled
+            @atomic :monotonic ct.last_started_running_at = time_ns()
+        end
+        if ct._isexception
+            exc = ct.result
+            ct.result = nothing
+            ct._isexception = false
+            exc isa Exception && throw(exc)
+            throw(ErrorException(_built_text(exc)))
+        end
+        result = ct.result
+        ct.result = nothing
+        return result
     end
 end
 

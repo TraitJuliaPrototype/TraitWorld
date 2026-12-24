@@ -3,7 +3,7 @@
 # the program's own code that is not known although everything it is made from is. The calls refused because of it are
 # counted under it, and stay in `report.sites`.
 #
-# Read from the code as written, typed as a session types it (`CC.typeinf_frame`, not optimized): from the refused statement
+# Read from the code as written, typed as the check types it (its interpreter, the code not optimized): from the refused statement
 # to the definition of its first unknown operand, through an argument to the call above (the build's callers), and through a
 # call whose operands are all known into its callee's result.
 
@@ -36,8 +36,9 @@ mutable struct _Tracer
     const frames::IdDict{Any,Any}           # instance => its typed code as written
     const results::IdDict{Any,Vector{Any}}  # a function's type => the instances the check compiled of it
     steps::Int
+    strict::Bool                            # a union of a few types counts as not known too: it makes a type that is not concrete
 end
-function _Tracer(world::UInt, own::Module, codes)
+function _Tracer(world::UInt, own::Module, codes, interp)
     results = IdDict{Any,Vector{Any}}()
     for ci in codes
         mi = CC.get_ci_mi(ci::Core.CodeInstance)
@@ -46,7 +47,7 @@ function _Tracer(world::UInt, own::Module, codes)
         ps = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
         isempty(ps) || push!(get!(() -> Any[], results, ps[1]), mi)
     end
-    return _Tracer(world, own, CC.NativeInterpreter(world; facts = true), IdDict{Any,Any}(), results, 0)
+    return _Tracer(world, own, interp, IdDict{Any,Any}(), results, 0, false)
 end
 _own_code(m::Module, own::Module) = Base.moduleroot(m) === Base.moduleroot(own)
 _own_frame(tr::_Tracer, mi) = mi isa Core.MethodInstance && mi.def isa Method && _own_code((mi.def::Method).module, tr.own)
@@ -68,6 +69,9 @@ function _unknown(@nospecialize(T))
     T isa Union && return any(_unknown, Base.uniontypes(T))
     return true
 end
+
+_lost(tr::_Tracer, @nospecialize(T)) = _unknown(T) || (tr.strict && (S = CC.widenconst(T); !isconcretetype(S) && S !== Union{} && !CC.isType(S) && !_only_a_set(S)))
+_only_a_set(@nospecialize(T)) = (T = CC.widenconst(T); T isa DataType && !isconcretetype(T) && T !== Any && !CC.isType(T) && CC.closed_set_type(T))
 
 _operand_type(sv, @nospecialize(x)) =
     x isa Core.SSAValue ? sv.src.ssavaluetypes[x.id] :
@@ -96,7 +100,7 @@ function _walk_back(tr::_Tracer, stack::Vector{Tuple{Core.MethodInstance,Int}}, 
         defs, fromstart = CC.slot_reaching_defs(sv, x, at)
         nargs = Int((mi.def::Method).nargs)
         for d in defs
-            _unknown(sv.src.ssavaluetypes[d]) || continue
+            _lost(tr, sv.src.ssavaluetypes[d]) || continue
             r = _statement(sv, d)
             return _walk_back(tr, stack, r isa Expr ? Core.SSAValue(d) : r, d)
         end
@@ -121,7 +125,7 @@ function _walk_back(tr::_Tracer, stack::Vector{Tuple{Core.MethodInstance,Int}}, 
         return _walk_call(tr, here, sv, st, id, T)
     elseif st.head === :new || st.head === :splatnew
         for a in st.args[2:end]
-            _unknown(_operand_type(sv, a)) && return _walk_back(tr, stack, a, id)
+            _lost(tr, _operand_type(sv, a)) && return _walk_back(tr, stack, a, id)
         end
     end
     return _Root(:result, here, x, T)
@@ -129,7 +133,7 @@ end
 
 function _walk_call(tr::_Tracer, here, sv, st::Expr, id::Int, @nospecialize(T))
     f = _operand_value(sv, st.args[1])
-    f === nothing && _unknown(_operand_type(sv, st.args[1])) && return _walk_back(tr, here, st.args[1], id)
+    f === nothing && _lost(tr, _operand_type(sv, st.args[1])) && return _walk_back(tr, here, st.args[1], id)
     # a module's name, written through the module (`Main.x`)
     if f === Base.getproperty && length(st.args) >= 3
         m, n = _operand_value(sv, st.args[2]), _operand_value(sv, st.args[3])
@@ -137,10 +141,18 @@ function _walk_call(tr::_Tracer, here, sv, st::Expr, id::Int, @nospecialize(T))
     end
     # a value is not known because of what it is made from: the first operand that is not
     for a in st.args[2:end]
-        _unknown(_operand_type(sv, a)) || continue
+        _lost(tr, _operand_type(sv, a)) || continue
         return _walk_back(tr, here, a, id)
     end
     x = Core.SSAValue(id)
+    if f === Core.tuple || (f isa Type && f <: NamedTuple)
+        # a tuple of values each known as a union: its type is no concrete type
+        for a in st.args[2:end]
+            isconcretetype(CC.widenconst(_operand_type(sv, a))) && continue
+            tr.strict = true
+            return _walk_back(tr, here, a, id)
+        end
+    end
     if (f === getfield || f === Base.getproperty) && length(st.args) >= 3
         _operand_value(sv, st.args[3]) isa Symbol && return _Root(:field, here, x, T)
     elseif f === Core.typeassert
@@ -157,7 +169,43 @@ function _walk_call(tr::_Tracer, here, sv, st::Expr, id::Int, @nospecialize(T))
     # every operand is known: the callee's result. Where the place its type is lost is the program's own code, that is it
     inner = _walk_result(tr, here, sv, st)
     inner !== nothing && _own_frame(tr, inner.stack[1][1]) && return inner
+    # an operand known only by a set: the call's result is each member's
+    for a in st.args[2:end]
+        _only_a_set(_operand_type(sv, a)) || continue
+        r = _walk_set(tr, here, a, id)
+        r === nothing || return r
+    end
     return _Root(:result, here, x, T)
+end
+# from an operand known only by a set to the statement that makes it
+function _walk_set(tr::_Tracer, stack, @nospecialize(x), at::Int)
+    mi = stack[1][1]
+    sv = _frame(tr, mi)
+    for _ in 1:20
+        if x isa Core.SlotNumber
+            defs, fromstart = CC.slot_reaching_defs(sv, x, at)
+            if isempty(defs) || fromstart
+                (length(stack) > 1 && x.id <= Int((mi.def::Method).nargs)) || return nothing
+                (up, pc) = stack[2]
+                usv = _frame(tr, up)
+                (usv === nothing || !(1 <= pc <= length(usv.src.code))) && return nothing
+                st = _statement(usv, pc)
+                (Meta.isexpr(st, :call) && x.id <= length(st.args) && !(mi.def::Method).isva &&
+                 _only_a_set(_operand_type(usv, st.args[x.id]))) || return nothing
+                return _walk_set(tr, stack[2:end], st.args[x.id], pc)
+            end
+            at = defs[1]; r = _statement(sv, at)
+            x = r isa Expr ? Core.SSAValue(at) : r
+        elseif x isa Core.SSAValue && !(_statement(sv, x.id) isa Expr)
+            at = x.id; x = _statement(sv, at)
+        else
+            break
+        end
+    end
+    x isa Core.SSAValue || return nothing
+    T = CC.widenconst(_operand_type(sv, x))
+    (T <: IO || T <: Function) && return nothing
+    return _Root(:set, [(mi, x.id); stack[2:end]], x, T)
 end
 
 # the operand an argument of the frame `stack[1]` is given by the call above it
@@ -175,7 +223,7 @@ function _walk_argument(tr::_Tracer, stack, n::Int)
     f = _operand_value(sv, st.args[1])
     if f === Core._apply_iterate || (m.isva && n == Int(m.nargs))
         for a in st.args[(f === Core._apply_iterate ? 4 : min(n, length(st.args))):end]
-            _unknown(_operand_type(sv, a)) && return _walk_back(tr, above, a, pc)
+            _lost(tr, _operand_type(sv, a)) && return _walk_back(tr, above, a, pc)
         end
         return nothing
     end
@@ -183,7 +231,7 @@ function _walk_argument(tr::_Tracer, stack, n::Int)
     ft = CC.widenconst(_operand_type(sv, st.args[1]))
     (n <= length(st.args) && ft === _argument_type(mi, 1)) || return nothing
     a = st.args[n]
-    _unknown(_operand_type(sv, a)) || return atarg         # known at the call: the callee is compiled for a wider type
+    _lost(tr, _operand_type(sv, a)) || return atarg         # known at the call: the callee is compiled for a wider type
     return _walk_back(tr, above, a, pc)
 end
 
@@ -215,7 +263,7 @@ function _walk_returns(tr::_Tracer, mi, here)
     sv === nothing && return nothing
     for (pc, st) in enumerate(sv.src.code)
         (st isa Core.ReturnNode && isdefined(st, :val)) || continue
-        _unknown(_operand_type(sv, st.val)) || continue
+        _lost(tr, _operand_type(sv, st.val)) || continue
         r = _walk_back(tr, [(mi, pc); here], st.val, pc)
         r === nothing || return r
     end
@@ -224,7 +272,23 @@ end
 
 # the place a refused call's cause is: `places` are the statement and the calls above it, innermost first
 function _find_root(tr::_Tracer, places)
-    tr.steps = 0
+    r = _first_root(tr, places)
+    (r === nothing || _own_frame(tr, r.stack[1][1])) && return r
+    # in a library's code: where the program's own call that reaches it gives a value that is not known, that value
+    k = findfirst(s -> _own_frame(tr, s[1]), r.stack)
+    k === nothing && return r
+    (mi, pc) = r.stack[k]
+    sv = _frame(tr, mi)
+    (sv === nothing || !(1 <= pc <= length(sv.src.code)) || !Meta.isexpr(_statement(sv, pc), :call)) && return r
+    tr.steps = 0; tr.strict = false
+    if _unknown(sv.src.ssavaluetypes[pc])
+        o = _walk_back(tr, r.stack[k:end], Core.SSAValue(pc), pc)
+        o !== nothing && _own_frame(tr, o.stack[1][1]) && return o
+    end
+    return r
+end
+function _first_root(tr::_Tracer, places)
+    tr.steps = 0; tr.strict = false
     stack = Tuple{Core.MethodInstance,Int}[p for p in places if p[1] isa Core.MethodInstance]
     for i in eachindex(stack)
         (mi, pc) = stack[i]
@@ -411,7 +475,7 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
     sv = _frame(tr, mi)
     file, line = sv === nothing ? _method_place(mi) : _place_of(mi, sv, pc)
     T = CC.widenconst(r.T)
-    seen = r.kind in (:result, :field, :element, :caught) ? _seen_types(tr, r) : Any[]
+    seen = r.kind in (:result, :field, :element, :caught, :set) ? _seen_types(tr, r) : Any[]
     if r.kind === :undefined
         g = r.x::GlobalRef
         near = _nearest_name(g.mod, g.name)
@@ -450,17 +514,23 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
                             ": the build branches over at most $(CC.MAX_CLOSED_SPLITS)"),
                             String["hold it as a `Dynamic{$(_type_text(T))}`, or give it a concrete type"], calls)
     end
-    why = r.kind === :field ? string("is ", _kind_text(T), ", as the field is declared") :
+    why = r.kind === :set ? string("is ", _kind_text(T), ", known only by its trait") :
+          r.kind === :field ? string("is ", _kind_text(T), ", as the field is declared") :
           r.kind === :element ? string("is ", _kind_text(T), ": its container may hold any") :
           r.kind === :assertion ? string("is ", _kind_text(T), ": no concrete type") :
           r.kind === :caught ? string("is ", _kind_text(T)) :
           string("is ", _kind_text(T), T === Any ? ": its type is not known when compiled" : ", not a concrete type")
     fix = String[]
+    # (a value whose text is not whole: the variable it is assigned to)
+    if occursin("…", what)
+        name = _assigned_name(sv, r.x)
+        name === nothing || (what = string(name, " = ", what))
+    end
     may = _missing_operand(sv, r)
     may === nothing || push!(fix, "`$may` may hold `missing`: give the values there are, `collect(skipmissing($may))`, or `Float64.(…)` of rows that have one")
-    text = occursin("…", what) || r.kind === :caught ? nothing : what
+    text = r.kind === :caught || startswith(what, "[… ") || what == "…" ? nothing : what
     if length(seen) == 1
-        push!(fix, text === nothing ? "assert its type, in this session `$(_type_text(seen[1]))`: `x = …; x::$(_type_text(seen[1]))`" :
+        push!(fix, text === nothing ? "assert its type, in this session `$(_type_text(seen[1]))`" :
                                       "write `$text::$(_type_text(seen[1]))`, the type it had in this session")
     elseif !isempty(seen)
         push!(fix, string("assert its type", text === nothing ? "" : ", `$text::T`", "; in this session it was ", join(("`$(_type_text(s))`" for s in first(seen, 3)), ", ", " or ")))
@@ -469,6 +539,15 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
     end
     _is_map(sv, r) && push!(fix, "a comprehension is known where the function's result is: `[f(x) for x in xs]`")
     return RefusalCause(r.kind, file, line, what, why, fix, calls)
+end
+function _assigned_name(sv, @nospecialize(x))
+    x isa Core.SSAValue || return nothing
+    for (i, st) in enumerate(sv.src.code)
+        Meta.isexpr(st, :(=)) && (i == x.id || st.args[2] === x) && st.args[1] isa Core.SlotNumber || continue
+        n = String(sv.src.slotnames[(st.args[1]::Core.SlotNumber).id])
+        isempty(n) || startswith(n, '#') || startswith(n, '@') || return n
+    end
+    return nothing
 end
 _method_place(mi::Core.MethodInstance) = mi.def isa Method ? ((mi.def::Method).file, Int((mi.def::Method).line)) : (Symbol("?"), 0)
 
@@ -495,12 +574,10 @@ _library_repair(tr::_Tracer, r::_Root, k::Int) = String["give the call values of
 The causes of a report's refused calls: `places[i]` are the places of the call `sites[i]`, the innermost first. Each call
 is under one cause; a call whose cause cannot be read is a cause of its own.
 """
-function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, own::Module, keep)
+function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, own::Module, keep, interp)
     out = RefusalCause[]
     isempty(sites) && return out
-    active = CC.closed_active!(keep)
-    try
-        tr = _Tracer(world, own, keep.codes)
+    let tr = _Tracer(world, own, keep.codes, interp)
         roots = Pair{Any,Tuple{Any,Vector{Int}}}[]
         for (i, s) in enumerate(sites)
             r = s.kind === :instance ? nothing : try _find_root(tr, places[i]) catch; nothing end
@@ -512,17 +589,16 @@ function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, o
             c = r === nothing ? nothing : try _cause(tr, r, calls) catch; nothing end
             push!(out, c === nothing ? _plain_cause(sites, calls) : c)
         end
-    finally
-        CC.closed_active!(active)
     end
     return sort!(out; by = c -> -length(c.calls))
 end
-# (a value written once is one cause, whatever its frame's instance: a generic function's line, at each type it runs at)
+# (a value written once is one cause, whatever its frame's instance: a generic function's line, at each type it runs at; and
+# what one call of the program reaches in a library is one)
 function _root_key(tr::_Tracer, r::_Root)
-    k = something(findfirst(s -> _own_frame(tr, s[1]), r.stack), 1)
     r.kind in (:undefined, :global) && return r.x
-    k == 1 && return ((r.stack[1][1].def, r.stack[1][2]), r.x)
-    return ((r.stack[1][1].def, r.stack[1][2]), (r.stack[k][1].def, r.stack[k][2]))
+    k = something(findfirst(s -> _own_frame(tr, s[1]), r.stack), 1)
+    x = k == 1 && !(r.x isa Core.SSAValue) ? r.x : nothing
+    return ((r.stack[k][1].def, r.stack[k][2]), x)
 end
 function _plain_cause(sites, calls::Vector{Int})
     s = sites[calls[1]]
