@@ -209,6 +209,7 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
     for X in traits                                     # a redeclaration fixes them anew (traits §5.10, §5.11)
         _forget_records!(X, member)
     end
+    was_written = _forget_written!(member)              # (its block may define what an earlier membership wrote)
     defined = block === nothing ? Method[] : _define_block!(mod, traits, member, block)
     added = Method[]
     try
@@ -235,8 +236,11 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
             for m in defined; Base.delete_method(m); end
             for m in added; Base.delete_method(m); end
         end
+        _record_written!(was_written)
         rethrow()
     end
+    _record_written!(was_written)                       # a later method at a written operation is refused (traits §5.11)
+    _record_written!(added)
     return nothing
 end
 
@@ -370,7 +374,7 @@ function _kept_form_sigs(@nospecialize(member), @nospecialize(Xb))
     for op in c.operations
         (op.hasdefault || _at_type(op)) && continue
         _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
-        ps = Any[i == op.receiver ? Compiled{member} : _before_receiver(c, op, i) for i in 1:length(op.args)]
+        ps = Any[i == op.receiver ? Compiled{member} : _other_argument(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Tuple{Core.Typeof(op.f), ps...}))
     end
@@ -387,9 +391,10 @@ function _record_forwarders!(@nospecialize(X), @nospecialize(member), by::Symbol
 end
 
 # The type a method made for an operation gives its argument `i`, not the receiver: `Any`, but a declared concrete type before a
-# receiver that is not first (`n::Int / a`): two operations of one function with the receiver on either side would meet
-function _before_receiver(c::Contract, op::OperationDecl, i::Int)
-    (i < op.receiver && op.args[i][2] !== nothing) || return Any
+# receiver that is not first (`n::Int / a`), where two operations of one function with the receiver on either side would meet, and
+# at `==`, which other packages define at their own types beside any value
+function _other_argument(c::Contract, op::OperationDecl, i::Int)
+    ((i < op.receiver || op.f === (==)) && op.args[i][2] !== nothing) || return Any
     t = try _eval_in(c, op.args[i][2], Dict{Symbol,Any}(), Any) catch; Any end
     return t isa Type && isconcretetype(t) ? t : Any
 end
@@ -405,7 +410,7 @@ function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
     for op in c.operations
         op.hasdefault && continue
         _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
-        ps = Any[i == op.receiver ? (_at_type(op) ? Type{core} : core) : _before_receiver(c, op, i) for i in 1:length(op.args)]
+        ps = Any[i == op.receiver ? (_at_type(op) ? Type{core} : core) : _other_argument(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Base.rewrap_unionall(Tuple{Core.Typeof(op.f), ps...}, member)))
     end
@@ -561,8 +566,10 @@ function _check_membership_calls(m::Method)
     (fT isa DataType && isdefined(fT, :instance)) || return nothing
     fixed = get(_FIXED_CALLS, fT.instance, nothing)
     checked = get(_CHECKED_RESULTS, fT.instance, nothing)
-    fixed === nothing && checked === nothing && return nothing
+    written = get(_WRITTEN, fT.instance, nothing)
+    fixed === nothing && checked === nothing && written === nothing && return nothing
     world = Base.get_world_counter()
+    written === nothing || _check_written(m, written, world)
     if fixed !== nothing
         for r in fixed
             r = r::_FixedCall
@@ -708,6 +715,7 @@ function _image_methods_hook(ms::Vector{Any}, pkg::String)
             push!(drop, m)
         end
     end
+    _record_written!(ms)                 # what the image's memberships wrote: its own methods were checked at its build
     for m in _strict_image_refusals(ms)
         m in drop || push!(drop, m)
     end
@@ -812,7 +820,7 @@ function _define_fwd!(mod::Module, @nospecialize(member), @nospecialize(Xb), by:
         rname = names[op.receiver]
         at = _at_type(op)               # at the type: called at the field's type
         sigargs = Any[i == op.receiver ? Expr(:(::), nm, at ? :(Type{<:$member}) : member) :
-                      _before_receiver(c, op, i) === Any ? nm : Expr(:(::), nm, _before_receiver(c, op, i)) for (i, nm) in enumerate(names)]
+                      _other_argument(c, op, i) === Any ? nm : Expr(:(::), nm, _other_argument(c, op, i)) for (i, nm) in enumerate(names)]
         callargs = Any[i == op.receiver ? (at ? :($fieldtype($rname, $(QuoteNode(by)))) : :(getfield($rname, $(QuoteNode(by))))) : nm for (i, nm) in enumerate(names)]
         if op.vararg
             sigargs[end] = Expr(:..., sigargs[end])

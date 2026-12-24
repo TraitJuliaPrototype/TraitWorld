@@ -192,10 +192,12 @@ _laws_bound_type(@nospecialize(X), a, out) = (_agrees!(out, X, a, "typemin(T) ==
 function _laws_beside_int(@nospecialize(X), a, out)
     for n in (0, 1, 3)
         b = try oftype(a, n) catch; continue end
-        for (f, name) in ((<, "<"), (<=, "<="))
+        for (f, name) in ((<, "<"), (<=, "<="), (==, "=="))
             _agrees!(out, X, a, string("a ", name, " n == (a ", name, " oftype(a, n))"), () -> f(a, n), () -> f(a, b), false)
             _agrees!(out, X, a, string("n ", name, " a == (oftype(a, n) ", name, " a)"), () -> f(n, a), () -> f(b, a), false)
         end
+        # (`isequal` of two types is `==` in Base: a key found as an `Int` must hash as it)
+        (try isequal(a, n) catch; false end) === true && _law!(out, X, a, hash(a) == hash(n), "isequal(a, n) implies hash(a) == hash(n)", string("with n = ", n))
         # an integer's result beside an `Int` need not be the member's (`Int8(127) + 1` is 128): its mirror agrees
         fl = a isa FloatLike
         for (f, name) in ((+, "+"), (*, "*"), (-, "-"))
@@ -287,7 +289,10 @@ function _laws_floatlike_ieee(@nospecialize(X), a, out)
         _agrees!(out, X, a, "n / a == oftype(a, n) / a", () -> n / a, () -> oftype(a, n) / a)
         _agrees!(out, X, a, "max(a, n) == max(a, oftype(a, n))", () -> max(a, n), () -> max(a, oftype(a, n)))
         _agrees!(out, X, a, "min(a, n) == min(a, oftype(a, n))", () -> min(a, n), () -> min(a, oftype(a, n)))
+        _agrees!(out, X, a, "max(n, a) == max(oftype(a, n), a)", () -> max(n, a), () -> max(oftype(a, n), a))
+        _agrees!(out, X, a, "min(n, a) == min(oftype(a, n), a)", () -> min(n, a), () -> min(oftype(a, n), a))
     end
+    _laws_float_edges(X, a, out)
     _agrees!(out, X, a, "isfinite(a) == !isnan(a - a)", () -> isfinite(a), () -> !isnan(a - a), false)
     _agrees!(out, X, a, "isinf(a) == !isnan(a) & isnan(a - a)", () -> isinf(a), () -> !isnan(a) & isnan(a - a), false)
     _agrees!(out, X, a, "float(a) == a", () -> float(a), () -> a)
@@ -296,6 +301,31 @@ function _laws_floatlike_ieee(@nospecialize(X), a, out)
     _agrees!(out, X, a, "eps(T) == eps(one(a))", () -> eps(typeof(a)), () -> eps(one(a)))
     _agrees!(out, X, a, "typemax(T) == typemax(a)", () -> typemax(typeof(a)), () -> typemax(a))
     isnan(a) || _law!(out, X, a, !(abs(a) < zero(a)), "abs(a) is not below zero(a) where a is no NaN", string(abs(a)))
+    return out
+end
+# the zeros' signs and the `NaN`, where the member has them, and the least power
+function _laws_float_edges(@nospecialize(X), a, out)
+    z, m = zero(a), try oftype(a, -0.0) catch; return out end
+    exactly(law, f, v) = (r = try f() catch err; return push!(out, LawFailure(X, a, law, string("raises ", typeof(err)))) end;
+                          _law!(out, X, a, _bool(isequal(r, v)), law, string(r, " and ", v)))
+    if _bool(isequal(z, m)) === false                     # `isequal` keeps `0.0` and `-0.0` apart
+        exactly("-zero(a) is the negative zero", () -> -z, m)
+        for (l, u) in ((m, z), (z, m))
+            exactly("max of the two zeros is 0.0", () -> max(l, u), z)
+            exactly("min of the two zeros is -0.0", () -> min(l, u), m)
+        end
+    end
+    n = try z / z catch; return out end
+    if isnan(n)
+        for (f, name) in ((max, "max"), (min, "min"))
+            _law!(out, X, a, isnan(f(a, n)) && isnan(f(n, a)), string(name, " is a NaN where either argument is one"), string(f(a, n), " and ", f(n, a)))
+        end
+        _law!(out, X, a, isnan(sign(n)), "sign(NaN) is a NaN", string(sign(n)))
+    end
+    _agrees!(out, X, a, "a ^ 0 == one(a)", () -> a^0, () -> one(a))
+    _agrees!(out, X, a, "a ^ 1 == a", () -> a^1, () -> a)
+    _agrees!(out, X, a, "one(a) ^ typemin(Int) == one(a)", () -> one(a)^typemin(Int), () -> one(a))
+    abs(a) < one(a) + one(a) || isnan(a) || _agrees!(out, X, a, "a ^ typemin(Int) is zero(a) where abs(a) >= 2", () -> a^typemin(Int), () -> z)
     return out
 end
 function _laws_floatlike2(@nospecialize(X), a, b, out)

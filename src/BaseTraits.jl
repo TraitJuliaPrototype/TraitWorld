@@ -48,7 +48,9 @@ let N = Union{IntegerLike, FloatLike}
         for f in (/, max, min, ^)
             kept(:((::$(typeof(f)))(a::$K{<:FloatLike}, n::Int)), :($f(getfield(a, :object), n)))
         end
-        kept(:((::$(typeof(/)))(n::Int, a::$K{<:FloatLike})), :($(/)(n, getfield(a, :object))))
+        for f in (/, max, min)
+            kept(:((::$(typeof(f)))(n::Int, a::$K{<:FloatLike})), :($f(n, getfield(a, :object))))
+        end
     end
 end
 # `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept
