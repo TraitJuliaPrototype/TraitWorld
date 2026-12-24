@@ -179,6 +179,8 @@ function __init__()
     _strict_init!()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load
     _report_init!()
+    # the files a session includes, for a quick build (traits §16)
+    _quick_init!()
     ccall(:jl_set_method_deletion_hook, Cvoid, (Any,), _deletion_hook)
     # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)

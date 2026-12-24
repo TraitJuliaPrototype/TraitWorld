@@ -36,8 +36,9 @@ let own = parentmodule(@__MODULE__)
         m === own || m === Core.Main || Core.eval(@__MODULE__, :(const $(nameof(m)) = $m))
         (Base.in_sysimage(id) || m === own) && continue
         o = Base.pkgorigins[id]
-        println("image\t", id.uuid === nothing ? "-" : id.uuid, " ", id.name, "\t", o.cachepath, "\t", o.path)
+        println("image\t", id.uuid === nothing ? "-" : id.uuid, " ", id.name, "\t", string(Base.module_build_id(m); base = 16), "\t", o.cachepath, "\t", o.path)
     end
+    foreach(d -> isabspath(d[2]) && println("file\t", d[2]), Base._require_dependencies)     # (packages are in the list too)
     Core.eval(@__MODULE__, :(const Main = $own))
     # they come while the session checks
     for l in eachline(stdin)

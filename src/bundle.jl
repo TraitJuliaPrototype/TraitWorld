@@ -172,13 +172,14 @@ function _add_file!(b::_Bundle, src::String, dest::String)
     bytes = read(dest)
     e = _elf(bytes)
     e === nothing && return ""
-    if !isempty(e.runpath)
-        open(io -> foreach(at -> (seek(io, at); write(io, htol(Int64(15)))), e.runpath), dest, "r+")
-    end
+    _own_libraries_first!(dest, e)
     b.glibc = max(b.glibc, e.glibc)
     append!(b.asked, ((n, basename(src)) for n in e.needed))
     return e.soname
 end
+
+_own_libraries_first!(file::String, e::_ELF = _elf(read(file))::_ELF) =
+    isempty(e.runpath) || open(io -> foreach(at -> (seek(io, at); write(io, htol(Int64(15)))), e.runpath), file, "r+")
 
 # this Julia's library `f`, at its place relative to `libjulia`; a link stays a link beside its file
 function _add_julia_library!(b::_Bundle, f::String)
@@ -288,7 +289,7 @@ end
 function _ccall_libraries(texts::Set{String})
     out = Set{String}()
     for t in texts
-        startswith(t, "ccalllib_") || continue
+        startswith(t, "ccalllib_") && ncodeunits(t) > 9 || continue
         s = replace(chopprefix(t, "ccalllib_"), "DOT." => ".", "SUB." => "-", "ADD." => "+")
         stem = rstrip(isdigit, s)
         names = filter!(!=(s), String[s[1:k] for k in ncodeunits(s)-1:-1:max(ncodeunits(stem), 1)])
@@ -315,15 +316,25 @@ _megabytes(n) = string(round(Int, n / 1e6), " MB")
 # the bundle of the linked program or library `product`, at its place `out`
 function _make_bundle(product::String, out::String, cc)
     root = dirname(dirname(out))
-    tmp = mktempdir(mkpath(dirname(root)); prefix = ".bundle-", cleanup = true)
     strip = try readchomp(`$cc -print-prog-name=strip`) catch; "strip" end
-    local glibc
-    try
-        image = read(product)
-        name = basename(out)
-        glibc = max(_elf(image).glibc, _collect_files(tmp, _uses_of_image(image, name), Sys.which(strip)))
+    image = read(product)
+    name = basename(out)
+    _write_bundle(root, relpath(out, root), _uses_of_image(image, name), Sys.which(strip), _bundle_processor()) do tmp
         # (the program keeps its symbols and lines: an error's trace names them)
         cp(product, mkpath(dirname(joinpath(tmp, relpath(out, root)))) * "/" * name)
+        _elf(image).glibc
+    end
+    return out
+end
+
+# A bundle in the directory `root`: the files of `uses`, and the program's own, which `own(directory)` writes; it gives the
+# glibc they ask for. The directory is written beside its place and then moved there.
+function _write_bundle(own, root::String, program::String, uses::_Uses, strip::Union{Nothing,String}, processor::String)
+    tmp = mktempdir(mkpath(dirname(root)); prefix = ".bundle-", cleanup = true)
+    local glibc
+    try
+        glibc = _collect_files(tmp, uses, strip)
+        glibc = max(glibc, own(tmp))
         list = joinpath(tmp, _BUNDLE_LIST)
         touch(joinpath(mkpath(dirname(list)), basename(list)))
         write(list, join(_files_of(tmp), "\n"), "\n")
@@ -333,10 +344,9 @@ function _make_bundle(product::String, out::String, cc)
     finally
         rm(tmp; recursive = true, force = true)
     end
-    processor = _bundle_processor()
     size = sum(sum(filesize, Iterators.filter(!islink, joinpath.(d, fs)); init = 0) for (d, _, fs) in walkdir(root))
-    _runtime_site(() -> @info "$(basename(root))/ holds $(relpath(out, root)) and all it uses, $(_megabytes(size)); it runs on $(Sys.ARCH) Linux with glibc $(glibc.major).$(glibc.minor) or later$processor")
-    return out
+    _runtime_site(() -> @info "$(basename(root))/ holds $program and all it uses, $(_megabytes(size)); it runs on $(Sys.ARCH) Linux with glibc $(glibc.major).$(glibc.minor) or later$processor")
+    return nothing
 end
 
 # without a bundle: what the product needs to run

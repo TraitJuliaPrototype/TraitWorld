@@ -253,7 +253,7 @@ function _quick_statements(@nospecialize(sig))
     world = Base.get_world_counter()
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return String[]
-    out = String[]
+    out, texts = String[], IdDict{Any,String}()
     seen = IdSet{Any}()
     for ci in _reached_codes(keep::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
         mi = CC.get_ci_mi(ci::Core.CodeInstance)
@@ -261,7 +261,7 @@ function _quick_statements(@nospecialize(sig))
         push!(seen, mi)
         m = mi.def
         (m isa Method && !isdefined(m, :external_mt) && !_compiled_in_image(mi)) || continue
-        push!(out, _statement(mi))
+        push!(out, _statement(mi, texts))
     end
     return out
 end
@@ -274,7 +274,20 @@ function _compiled_in_image(mi::Core.MethodInstance)
         ci = ci.next
     end
 end
-_statement(mi::Core.MethodInstance) = replace(string("precompile(", sprint(show, mi.specTypes; context = :module => _Images.PrintContext), ")"), '\n' => ' ')
+# An instance as a statement. (`show` looks through every module for an alias of each type inside a type: half a
+# millisecond an instance, for thousands. Here a type is its name and its parameters, and each is written once.)
+_statement(mi::Core.MethodInstance, texts::IdDict{Any,String}) = string("precompile(", _typetext(mi.specTypes, texts), ")")
+function _typetext(@nospecialize(T), texts::IdDict{Any,String})
+    haskey(texts, T) && return texts[T]
+    text = if T isa DataType && !isempty(T.parameters)
+        string(sprint(Base.show_type_name, T.name; context = :module => _Images.PrintContext), "{", join((_typetext(p, texts) for p in T.parameters), ", "), "}")
+    elseif T isa Core.TypeofVararg && isdefined(T, :T) && !(T.T isa TypeVar)
+        string("Vararg{", _typetext(T.T, texts), isdefined(T, :N) ? string(", ", _typetext(T.N, texts)) : "", "}")
+    else
+        replace(sprint(show, T; context = :module => _Images.PrintContext), '\n' => ' ')
+    end
+    return texts[T] = text
+end
 
 # A process that writes a package image: it includes `source` as the package `id`, over the image `over`. The statements
 # come to it on its standard input.
@@ -303,7 +316,7 @@ end
 
 # ---- the build ---------------------------------------------------------------------------------------
 
-function _make_quick(@nospecialize(main), out::String, src; bundle::Bool)
+function _make_quick(@nospecialize(main), out::String, src; bundle::Bool, keep::Bool)
     o = Base.JLOptions()
     o.use_pkgimages == 1 && o.use_compiled_modules == 1 ||
         throw(ArgumentError("`quick = true` writes a package image; this session was started without them (`--pkgimages`, `--compiled-modules`)"))
@@ -312,10 +325,9 @@ function _make_quick(@nospecialize(main), out::String, src; bundle::Bool)
     roots = _roots(src)
     prepared = isempty(roots) ? nothing : _find_prepared(roots)
     dir = mktempdir(; cleanup = false)
-    local r
+    local r, loads, changed
     try
-        mkpath(joinpath(dir, "src"))
-        source = joinpath(dir, "src", "Main.jl")
+        source = joinpath(mkpath(joinpath(dir, "src")), "Main.jl")
         write(source, _quick_source(src))
         write(joinpath(dir, "Project.toml"), _quick_project(roots))
         over = prepared === nothing ? unsafe_string(o.image_file) : _image(prepared)
@@ -331,56 +343,105 @@ function _make_quick(@nospecialize(main), out::String, src; bundle::Bool)
             kill(p)
             rethrow()
         end
+        there = prepared === nothing ? Set{String}() : Set(eachline(joinpath(prepared.dir, "statements")))
         # (a process that failed reads no more: its log says why)
-        try foreach(s -> println(p, s), statements); close(p.in) catch e; e isa Base.IOError || rethrow() end
+        try foreach(s -> s in there || println(p, s), statements); close(p.in) catch e; e isa Base.IOError || rethrow() end
         success(p) || throw(BuildError("the process that writes the program's image failed", read(log, String)))
         _finish_image(new)
-        _write_program(out, new, prepared, over)
-        prepared === nothing && !isempty(roots) && _start_preparing(roots, statements)
+        loads, files = _read_loaded("$new.loaded")
+        changed = _changed(prepared === nothing ? loads : [prepared.held; loads], src[1] === :file ? filter(f -> dirname(f) != dirname(source), files) : String[])
+        bundle ? _write_quick_bundle(out, new, over, loads) : _write_program(out, new, over, loads)
+        prepared === nothing && _worth_preparing(loads) && _start_preparing(roots, statements)
     finally
-        get(ENV, "QUICK_KEEP", "") == "" ? rm(dir; recursive = true, force = true) : println(stderr, dir)
+        keep || rm(dir; recursive = true, force = true)
     end
-    _say_quick(out, r, prepared, roots, (time_ns() - t0) / 1e9)
+    _say_quick(out, r, changed, haskey(_PREPARING, roots) && prepared === nothing ? _PREPARING[roots] : nothing, bundle, (time_ns() - t0) / 1e9)
     return out
 end
+
+# what the process that wrote the program's image had loaded before it, in order, and the files it included
+function _read_loaded(file::String)
+    loads, files = _Held[], String[]
+    for l in eachline(file)
+        parts = split(l, '\t')
+        parts[1] == "file" && push!(files, parts[2])
+        parts[1] == "image" && push!(loads, _Held(_readid(split(parts[2], ' ')...), parse(UInt128, parts[3]; base = 16), parts[4], parts[5]))
+    end
+    return loads, files
+end
+
+# What the program holds in another state than this session, whose code the check saw: a package written again since the
+# session loaded it, a file changed since the session included it.
+const _INCLUDED = Dict{String,Float64}()       # the files included into `Main`, as they were then
+const _LOADED_AT = Ref(0.0)
+_note_included(mod::Module, path::String) = (Base.moduleroot(mod) === Main && (_INCLUDED[path] = mtime(path)); nothing)
+function _quick_init!()
+    _LOADED_AT[] = time()
+    any(f -> f === _note_included, Base.include_callbacks) || push!(Base.include_callbacks, _note_included)
+    return nothing
+end
+function _changed(loads::Vector{_Held}, files::Vector{String})
+    out = String[h.id.name for h in loads if haskey(Base.loaded_modules, h.id) && Base.module_build_id(Base.loaded_modules[h.id]) != h.build]
+    for f in files
+        haskey(_INCLUDED, f) ? mtime(f) != _INCLUDED[f] && push!(out, f) : mtime(f) > _LOADED_AT[] && dirname(f) != @__DIR__() && push!(out, f)
+    end
+    return out
+end
+
+# ---- the program's files -----------------------------------------------------------------------------
 
 _shell(s::String) = string("'", replace(s, "'" => "'\\''"), "'")
 
 # The program: a script that starts this Julia on the images. (`julia` is the launcher Julia has: nothing is compiled or
-# linked for it, and the program ends as a Julia script ends.)
-function _write_program(out::String, new::String, prepared, over::String)
-    name = basename(out)
-    dir = string(out, ".quick")
-    ours = ("load.jl", "main.ji", "main.so")
-    isdir(dir) && (other = setdiff(readdir(dir), ours); isempty(other) || throw(ArgumentError("$dir holds $(first(other)), which is no part of a program")))
+# linked for it, and the program ends as a Julia script ends.) The arguments are words of the shell.
+function _write_script(file::String, name::String; image::String, depots::String, julia::String, load::String)
+    write(file, """
+        #!/bin/sh
+        # $name, written by `make_executable(main, "$name"; quick = true)`: a program for the work, not trimmed
+        here=\$(dirname -- "\$(readlink -f -- "\$0")")
+        [ -f $image ] || { echo "$name: the image it runs on is gone:" $image"; build it again" >&2; exit 1; }
+        export JULIA_DEPOT_PATH=$depots
+        exec $julia $(join(_shell.(_quick_flags()), ' ')) -J$image --startup-file=no --history-file=no $load "\$0" "\$@"
+        """)
+    chmod(file, 0o755)
+end
+
+# The program's image and the list of what is loaded, into `dir`. `cache` gives a package's image as an expression there.
+function _write_loads(dir::String, name::String, new::String, loads::Vector{_Held}, cache)
+    cp("$new.ji", joinpath(dir, "main.ji"))
+    cp("$new.so", joinpath(dir, "main.so"))
+    open(joinpath(dir, "load.jl"), "w") do io
+        println(io, "# what the program $name loads, in order; the script $name starts it")
+        foreach(h -> println(io, _load_line(name, h.id, cache(h), h.source)), loads)
+        println(io, _load_line(name, _QUICK_MAIN, "joinpath(@__DIR__, \"main.ji\")", ""))
+        println(io, "Base.invokelatest(getglobal(Base.root_module($(Base._pkg_str(_QUICK_MAIN))), Symbol(\"#start\")))")
+    end
+end
+# (one statement for an image, no loop: what a script runs at its top level is not compiled then)
+_load_line(name, id, cache, source) = string(
+    "let c = ", cache, ", m = try @lock Base.require_lock Base._tryrequire_from_serialized(", Base._pkg_str(id), ", c, Base.ocachefile_from_cachefile(c)) catch e; e end; ",
+    "m isa Module || (println(stderr, ", repr(string(name, ": ", id.name, " cannot be loaded (")), ", sprint(showerror, m), \"); build the program again\"); exit(1))",
+    isempty(source) ? "" : string("; Base.pkgorigins[", Base._pkg_str(id), "].path = ", repr(source)), " end")
+
+# the program at `out`, with its images beside it in `out.quick`; it uses this Julia, the prepared image and the packages'
+# images where they are
+_files_beside(out::String) = string(out, ".quick")
+function _remove_files_beside(out::String)
+    dir = _files_beside(out)
+    isdir(dir) && isempty(setdiff(readdir(dir), ("load.jl", "main.ji", "main.so"))) && rm(dir; recursive = true)
+    return ispath(dir)
+end
+function _write_program(out::String, new::String, over::String, loads::Vector{_Held})
+    dir = _files_beside(out)
     mkpath(dirname(out))
     tmp = mktempdir(dirname(out); prefix = ".quick-")
     try
-        for x in ("main.ji", "main.so")
-            cp(string(new, x[5:end]), joinpath(tmp, x))
-        end
-        open(joinpath(tmp, "load.jl"), "w") do io
-            println(io, "# what the program $name loads, in order; the script $name starts it")
-            for l in eachline("$new.loaded")
-                startswith(l, "image\t") || continue
-                _, id, cache, source = split(l, '\t')
-                println(io, _load_line(name, _readid(split(id, ' ')...), repr(String(cache)), String(source)))
-            end
-            println(io, _load_line(name, _QUICK_MAIN, "joinpath(@__DIR__, \"main.ji\")", ""))
-            println(io, "Base.invokelatest(getglobal(Base.root_module($(Base._pkg_str(_QUICK_MAIN))), Symbol(\"#start\")))")
-        end
         chmod(tmp, 0o755)
+        _write_loads(tmp, basename(out), new, loads, h -> repr(h.cache))
         script = joinpath(tmp, "script")
-        write(script, """
-            #!/bin/sh
-            # $name, written by `make_executable(main, "$name"; quick = true)`: a program for the work, which needs this Julia
-            [ -f $(_shell(over)) ] || { echo "$name: the image it runs on is gone ($over); build it again" >&2; exit 1; }
-            export JULIA_DEPOT_PATH=$(_shell(join(abspath.(DEPOT_PATH), ':')))
-            exec $(_shell(joinpath(Sys.BINDIR, Base.julia_exename()))) $(join(_shell.(_quick_flags()), ' ')) -J$(_shell(over)) --startup-file=no --history-file=no \\
-                "\$(dirname -- "\$(readlink -f -- "\$0")")"/$(_shell(basename(dir)))/load.jl "\$0" "\$@"
-            """)
-        chmod(script, 0o755)
-        rm(dir; recursive = true, force = true)
+        _write_script(script, basename(out); image = _shell(over), depots = _shell(join(abspath.(DEPOT_PATH), ':')),
+                      julia = _shell(joinpath(Sys.BINDIR, Base.julia_exename())), load = string("\"\$here\"/", _shell(basename(dir)), "/load.jl"))
+        _remove_files_beside(out) && throw(ArgumentError("$dir holds a file that is no part of a program"))
         mv(script, out; force = true)
         mv(tmp, dir)
     finally
@@ -388,28 +449,63 @@ function _write_program(out::String, new::String, prepared, over::String)
     end
     return nothing
 end
-# (one statement for an image, no loop: what a script runs at its top level is not compiled then)
-_load_line(name, id, cache, source) = string(
-    "let c = ", cache, ", m = @lock Base.require_lock Base._tryrequire_from_serialized(", Base._pkg_str(id), ", c, Base.ocachefile_from_cachefile(c)); ",
-    "m isa Module || (println(stderr, ", repr(name * ": "), ", c, \" cannot be loaded: \", sprint(showerror, m), \"; build the program again\"); exit(1))",
-    isempty(source) ? "" : string("; Base.pkgorigins[", Base._pkg_str(id), "].path = ", repr(source)), " end")
 
-function _say_quick(out, r, prepared, roots, seconds)
+# The program with everything it uses, as a directory (`bundle.jl`). Julia's compiler is in it: the check that nothing is
+# compiled is of the trimmed build's Base, which replaces some of Base's methods; this program has Base's own.
+function _write_quick_bundle(out::String, new::String, over::String, loads::Vector{_Held})
+    name = basename(out)
+    uses = _Uses([("libjulia-codegen.so.$(VERSION.major).$(VERSION.minor)", "Julia")], Tuple{String,Bool}[], String[], true)
+    images = [over; "$new.so"; [Base.ocachefile_from_cachefile(h.cache) for h in loads]]
+    for image in images
+        u = _uses_of_image(read(image), basename(image))
+        append!(uses.libraries, u.libraries); append!(uses.artifacts, u.artifacts); append!(uses.refused, u.refused)
+    end
+    return _write_bundle(dirname(dirname(out)), relpath(out, dirname(dirname(out))), uses, something(Sys.which("strip"), Some(nothing)), _quick_processor()) do tmp
+        dir = mkpath(joinpath(tmp, "share", "julia", "quick"))
+        cp(over, joinpath(dir, "image.so"); follow_symlinks = true)
+        slug(h) = string(h.id.name, "-", string(h.build; base = 16))
+        for h in loads
+            cp(h.cache, joinpath(dir, slug(h) * ".ji")); cp(Base.ocachefile_from_cachefile(h.cache), joinpath(dir, slug(h) * ".so"))
+        end
+        _write_loads(dir, name, new, loads, h -> "joinpath(@__DIR__, $(repr(slug(h) * ".ji")))")
+        cp(joinpath(Sys.BINDIR, Base.julia_exename()), joinpath(mkpath(joinpath(tmp, "libexec")), "julia"); follow_symlinks = true)
+        _own_libraries_first!(joinpath(tmp, "libexec", "julia"))
+        up = "\"\$here\"/.."
+        _write_script(joinpath(mkpath(joinpath(tmp, "bin")), name), name; image = "$up/share/julia/quick/image.so", depots = "$up/share/julia",
+                      julia = "$up/libexec/julia", load = "$up/share/julia/quick/load.jl")
+        v"0"
+    end
+end
+_quick_processor() = _Images.cpu_target() == "native" ? ", on processors with the instructions of $(Sys.CPU_NAME), for which its images are made" : ""
+
+function _say_quick(out, r, changed::Vector{String}, writer, bundle::Bool, seconds)
     _runtime_site() do
-        s = string(basename(out), " is written in ", round(seconds; digits = 1), " s, for the work: it runs only with this Julia and its depot")
-        prepared === nothing && !isempty(roots) &&
-            (s *= string(". One image of its packages (some 300 MB, in ", _quick_dir(), ") is being written in the background; the next quick build uses it and is faster"))
+        name = basename(out)
+        s = string(name, " is written in ", round(seconds; digits = 1), " s, for the work",
+            bundle ? "" : ": it runs only with this Julia, $(dirname(Sys.BINDIR)), and the depot $(first(DEPOT_PATH))",
+            ". Without `quick` a build takes longer and the program is small and starts faster")
+        if writer isa Base.Process
+            s *= process_running(writer) ?
+                ". An image of its packages is being written in the background, some minutes and 300 MB, to $(_quick_dir()) (delete it at any time): the next quick build that finds it is faster" :
+                success(writer) ? "" : ". The image of its packages, for faster builds, could not be written: $(joinpath(_quick_dir(), "log"))"
+        end
         @info s
-        isfullytyped(r) || @warn string(basename(out), " is not fully typed: it runs, and a build without `quick` would refuse it (",
+        isempty(changed) || @warn "$name holds $(join(changed, ", ")) as now on disk; this session has an earlier state, and that is what was checked. Load it again (a file: `include`; a package: a new session) before you rely on the check"
+        isfullytyped(r) || @warn string(name, " is not fully typed: it runs, and a build without `quick` would refuse it (",
             length(r.sites) + length(r.nomethods), " calls; `fully_typed(main, (Vector{String},))` lists them)")
     end
 end
 
 # ---- writing a prepared image, in a process of its own ------------------------------------------------
 
+# It is worth its size where the packages' own images take long to load: some 10 ms for a megabyte of small packages' images
+const _QUICK_WORTH = 50_000_000
+_worth_preparing(loads::Vector{_Held}) = sum(h -> filesize(Base.ocachefile_from_cachefile(h.cache)), loads; init = 0) > _QUICK_WORTH
+
 const _PREPARING = Dict{Vector{Base.PkgId},Base.Process}()       # the writers this session started
 function _start_preparing(roots::Vector{Base.PkgId}, statements::Vector{String})
-    haskey(_PREPARING, roots) && process_running(_PREPARING[roots]) && return nothing
+    # (one that failed fails again: the next session tries)
+    haskey(_PREPARING, roots) && (process_running(_PREPARING[roots]) || !success(_PREPARING[roots])) && return nothing
     dir = mkpath(_quick_dir())
     # what this program reaches of the packages, at types that are not its own: the packages' images do not hold it
     more = tempname(dir; cleanup = false)
@@ -459,7 +555,7 @@ end
 
 # what the packages' own images hold: the instances with code
 function _image_statements()
-    out = String[]
+    out, texts = String[], IdDict{Any,String}()
     Base.visit(Core.methodtable) do m
         m isa Method || return
         for mi in Base.specializations(m)
@@ -469,7 +565,7 @@ function _image_statements()
             while true
                 if ci.owner === nothing && ci.invoke != C_NULL && _Images.in_image(ci)
                     top = ccall(:jl_object_top_module, Any, (Any,), ci)
-                    top isa Module && !Base.in_sysimage(Base.PkgId(top)) && push!(out, _statement(mi))
+                    top isa Module && !Base.in_sysimage(Base.PkgId(top)) && push!(out, _statement(mi, texts))
                     break
                 end
                 isdefined(ci, :next) || break

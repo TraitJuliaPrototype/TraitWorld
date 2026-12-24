@@ -317,7 +317,7 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple))
 end
 
 """
-    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false) -> path
+    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false, quick = false) -> path
 
 Write an executable of `main(args::Vector{String})` at `path` (traits §16), by `juliac --trim`. The
 build is closed: generic code at traits is compiled for the members the program declares. A program
@@ -336,6 +336,12 @@ every library and artifact it uses, found by relative paths. It runs where there
 same architecture, with the glibc the build names or a later one. The system's fonts are not in it. What the
 program uses and the bundle cannot hold (a library of the system, an artifact chosen only when the program
 runs) is refused with its name. Without `bundle` the program runs only with this Julia and this depot.
+
+With `quick = true` the program is written in a second or two and not trimmed: a build for the work. `path` is a script
+that starts this Julia on the program's image (in `path.quick/`) and on one image of all its packages. The first quick
+build has that image written in the background, to `quick/` in the depot; it is some 300 MB, three are kept, and
+deleting the directory is safe. A program that is not fully typed is built too, with a warning, for Julia's compiler
+is there when it runs. No C compiler is needed. `trim` has no meaning then, and `project` is the session's.
 """
 function make_executable(@nospecialize(main), path::AbstractString; project = Base.active_project(),
                          trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false,
@@ -348,7 +354,10 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
-    quick && return _make_quick(main, out, src; bundle)
+    if quick
+        project == Base.active_project() || throw(ArgumentError("`quick = true` builds in the session's project"))
+        return _make_quick(main, out, src; bundle, keep)
+    end
     _check_before_build(main, (Vector{String},))
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
@@ -367,7 +376,9 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
             println(io, "function (@main)(args::Vector{String})::Cint\n    r = __program_main(args)\n    return r === nothing ? Cint(0) : Cint(r)\nend")
         end
     end
-    return _run_build(driver, out, :exe; project, trim, keep, bundle)
+    _run_build(driver, out, :exe; project, trim, keep, bundle)
+    bundle || _remove_files_beside(out)              # a quick program's, whose place this one takes
+    return out
 end
 
 """
