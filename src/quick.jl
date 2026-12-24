@@ -44,7 +44,7 @@ _imported_file!(out::Set{Base.PkgId}, file::String) =
 
 # the packages a program asks for by name, without those in Julia's own image; for a program that is a package, its
 # dependencies: the package itself changes with each edit
-function _roots(src)
+function _roots(@nospecialize(src))
     out = Set{Base.PkgId}()
     if src[1] === :session
         foreach(t -> _imported!(out, Meta.parse(t; raise = false), pwd()), src[2])
@@ -219,10 +219,10 @@ end
 const _QUICK_MAIN = Base.PkgId(Base.UUID("9d0c5b86-51f5-4c1c-9f0e-6b3f0f8f2a11"), "Main")
 
 # The source of the program's image: its definitions, then the part that starts it and compiles it (`quick_program.jl`)
-function _quick_source(src)
+function _quick_source(@nospecialize(src))
     io = IOBuffer()
     println(io, "module Main")
-    foreach(l -> println(io, l), _load_lines([src]))
+    foreach(l -> println(io, l), _load_lines(Any[src]))
     println(io, "const var\"#main\" = ", _ref(src))
     println(io, "include($(repr(joinpath(@__DIR__, "quick_program.jl"))))")
     println(io, "end")
@@ -316,7 +316,7 @@ end
 
 # ---- the build ---------------------------------------------------------------------------------------
 
-function _make_quick(@nospecialize(main), out::String, src; bundle::Bool, keep::Bool)
+function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundle::Bool, keep::Bool)
     o = Base.JLOptions()
     o.use_pkgimages == 1 && o.use_compiled_modules == 1 ||
         throw(ArgumentError("`quick = true` writes a package image; this session was started without them (`--pkgimages`, `--compiled-modules`)"))
@@ -345,7 +345,7 @@ function _make_quick(@nospecialize(main), out::String, src; bundle::Bool, keep::
         end
         there = prepared === nothing ? Set{String}() : Set(eachline(joinpath(prepared.dir, "statements")))
         # (a process that failed reads no more: its log says why)
-        try foreach(s -> s in there || println(p, s), statements); close(p.in) catch e; e isa Base.IOError || rethrow() end
+        try write(p.in, join(filter!(!in(there), statements), "\n")); close(p.in) catch e; e isa Base.IOError || rethrow() end
         success(p) || throw(BuildError("the process that writes the program's image failed", read(log, String)))
         _finish_image(new)
         loads, files = _read_loaded("$new.loaded")
@@ -355,7 +355,7 @@ function _make_quick(@nospecialize(main), out::String, src; bundle::Bool, keep::
     finally
         keep || rm(dir; recursive = true, force = true)
     end
-    _say_quick(out, r, changed, haskey(_PREPARING, roots) && prepared === nothing ? _PREPARING[roots] : nothing, bundle, (time_ns() - t0) / 1e9)
+    _say_quick(out, length(r.sites) + length(r.nomethods), changed, haskey(_PREPARING, roots) && prepared === nothing ? _PREPARING[roots] : nothing, bundle, (time_ns() - t0) / 1e9)
     return out
 end
 
@@ -478,7 +478,7 @@ function _write_quick_bundle(out::String, new::String, over::String, loads::Vect
 end
 _quick_processor() = _Images.cpu_target() == "native" ? ", on processors with the instructions of $(Sys.CPU_NAME), for which its images are made" : ""
 
-function _say_quick(out, r, changed::Vector{String}, writer, bundle::Bool, seconds)
+function _say_quick(out::String, refused::Int, changed::Vector{String}, @nospecialize(writer), bundle::Bool, seconds::Float64)
     _runtime_site() do
         name = basename(out)
         s = string(name, " is written in ", round(seconds; digits = 1), " s, for the work",
@@ -491,8 +491,8 @@ function _say_quick(out, r, changed::Vector{String}, writer, bundle::Bool, secon
         end
         @info s
         isempty(changed) || @warn "$name holds $(join(changed, ", ")) as now on disk; this session has an earlier state, and that is what was checked. Load it again (a file: `include`; a package: a new session) before you rely on the check"
-        isfullytyped(r) || @warn string(name, " is not fully typed: it runs, and a build without `quick` would refuse it (",
-            length(r.sites) + length(r.nomethods), " calls; `fully_typed(main, (Vector{String},))` lists them)")
+        refused == 0 || @warn string(name, " is not fully typed: it runs, and a build without `quick` would refuse it (",
+            refused, refused == 1 ? " call" : " calls", "; `fully_typed(main, (Vector{String},))` lists them)")
     end
 end
 
@@ -615,3 +615,40 @@ function _prune_prepared()
     end
     return nothing
 end
+
+# ---- what a session's first quick build runs, compiled into the library's image (as `report_workload.jl`) -----------------
+
+function _quick_workload()
+    src = (:session, _last_definitions(["using Dates", "\"a\"\n_quick_workload(x::Int, y = 1) = 1", "_quick_workload(x::Int, y = 1) = 2"], @__MODULE__), :_quick_workload, 0)
+    _quick_source(src)
+    _quick_project(_roots(src))
+    _statement(Base.method_instance(sum, Tuple{Vector{Pair{Symbol,Tuple{Int,Float64}}}}), IdDict{Any,String}())
+    _typetext(Tuple{typeof(sum),NamedTuple{(:a, :b),Tuple{Int,Real}},Tuple{Int,Vararg{Real}},Type{Int},Val{:a},Val{(1, :b)}}, IdDict{Any,String}())
+    Base.CoreLogging.with_logger(Base.CoreLogging.ConsoleLogger(IOBuffer())) do
+        _say_quick("a", 1, ["a"], nothing, false, 1.0)
+    end
+    return nothing
+end
+if ccall(:jl_generating_output, Cint, ()) == 1 && Base.JLOptions().incremental == 1 && get(ENV, "JULIA_TW_NO_WORKLOAD", "") != "1"
+    _runtime_site(_quick_workload)
+end
+let body = Base.bodyfunction(which(make_executable, (Function, String)))
+    for S in (Nothing, Vector{String})
+        precompile(body, (String, Symbol, Bool, S, Bool, Bool, typeof(make_executable), Function, String))
+        precompile(_source_of, (Any, Any, S))
+    end
+end
+precompile(Core.kwcall, (@NamedTuple{quick::Bool}, typeof(make_executable), Function, String))
+precompile(Core.kwcall, (@NamedTuple{quick::Bool, bundle::Bool}, typeof(make_executable), Function, String))
+precompile(Core.kwcall, (@NamedTuple{bundle::Bool, keep::Bool}, typeof(_make_quick), Function, String, Tuple{Symbol,Vector{String},Symbol,Int}))
+precompile(_find_prepared, (Vector{Base.PkgId},))
+precompile(_image_process, (Base.PkgId, String, String, String, Vector{String}, String))
+precompile(_quick_statements, (Any,))
+precompile(_finish_image, (String,))
+precompile(_read_loaded, (String,))
+precompile(_changed, (Vector{_Held}, Vector{String}))
+precompile(_note_included, (Module, String))
+precompile(_write_program, (String, String, String, Vector{_Held}))
+precompile(_start_preparing, (Vector{Base.PkgId}, Vector{String}))
+precompile(haskey, (Dict{Vector{Base.PkgId},Base.Process}, Vector{Base.PkgId}))
+precompile(Base._atexit, (Cint,))

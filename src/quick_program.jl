@@ -42,6 +42,7 @@ let own = parentmodule(@__MODULE__)
     Core.eval(@__MODULE__, :(const Main = $own))
     # they come while the session checks
     for l in eachline(stdin)
+        isempty(l) && continue
         ok = try Core.eval(@__MODULE__, Meta.parse(l)) === true catch; false end
         ok || println("missed\t", l)
     end
