@@ -71,6 +71,17 @@ end
     @test needed("eval(:(struct Made; a::Int; end))", "main(args::Vector{String}) = Made(1).a")[1][1] == "struct Made\n    a::getglobal(Core, :Int64)\nend"
     @test_throws "`level`, a variable of this session (`level = 3`)" needed("level = 3", "main(args::Vector{String}) = level")
     @test needed("main(args::Vector{String}) = (level = 4; level)")[1] == ["main(args::Vector{String}) = (level = 4; level)"]
+    # an input that may be another session's: what this one holds decides
+    input(t, n, ran) = TraitWorld._Input(t, n, ran, UInt(0))
+    include_string(Main, "whose() = 1", "REPL[1]"); include_string(Main, "const W = 1; const V = [1]", "REPL[2]")
+    ins = [input("whose() = 1", 1, false), input("const W = 1", 2, false), input("whose() = 2", 3, false), input("const W = 2", 4, false),
+           input("main(args::Vector{String}) = whose() + W", 5, true)]
+    need(ins; said = String[]) = (@invokelatest(TraitWorld._needed_definitions(ins, :main; said))[1], said)
+    @test need(ins) == ([ins[1].text, ins[2].text, ins[5].text], String[])
+    ins = [input("const V = [1]", 2, false), input("const V = [2]", 3, false), input("main(args::Vector{String}) = V[1]", 5, true)]
+    @test need(ins[[1, 3]]) == ([ins[1].text, ins[3].text], [ins[1].text])
+    @test_throws "may be another session's" need(ins)
+    @test need([ins[1:2]; input("const V = [3]", 4, true); ins[3]]) == (["const V = [3]", ins[3].text], String[])
 end
 
 # `bundle = true`: what goes into a bundle and what is refused. The programs here are C's, linked by `cc`, that hold what

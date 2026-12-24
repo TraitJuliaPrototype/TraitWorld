@@ -47,7 +47,10 @@ function _source_of(@nospecialize(f), @nospecialize(tt), session = nothing)
                 "$f is not written in a file ($file), and this session has no prompt whose inputs a build could replay. " *
                 "Write it to a file and `include` it, or pass the inputs as `session`"))
             mod === Main || throw(ArgumentError("$f is defined in $mod, a module of `Main`: a build takes a function of `Main` or of a package"))
-            defs, skipped = _needed_definitions(inputs, name)
+            said = String[]
+            defs, skipped = _needed_definitions(inputs, name; said)
+            isempty(said) || _runtime_site(() -> @warn string("the program holds what may be another session's: an input from before TraitWorld was loaded, or one that ended with an error, ",
+                "and the prompt's history, which every open prompt writes to, does not say whose it is. If it is not this session's, enter the right one again: ", join(string.("`", said, "`"), ", ")))
             return (:session, defs, name, skipped)
         end
         mod === Main || throw(ArgumentError("$f is defined in $mod, a module of `Main`: a build takes a function of `Main` or of a package"))

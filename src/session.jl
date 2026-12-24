@@ -1,31 +1,102 @@
 # The definitions of a session, for a build of a function written at the prompt (traits §16): the build's process loads what
-# the session holds, by replaying its definitions.
+# the session holds, by replaying its definitions. Two questions, and no guess at either:
+# - *Which inputs are this session's?* The prompt's history is a file that every prompt open at once writes to, and an entry of
+#   it does not say whose it is. So the library notes each input as it is evaluated. An input from before the library was
+#   loaded, or one that ended with an error, is replayed where what it defines is what the session holds (`_held`).
 # - *What does the program need?* `main`'s definition, those of the names it mentions, and so on; the methods and memberships
 #   that the types reached give to others' functions and traits. A struct is replayed as the session holds it: by its text
 #   where an input has it, else from the type, whatever made it (a macro, `eval`). A name the program needs and no definition
 #   gives is refused here, before a build that would find it missing, or a program that would.
 
-"One input of the session: its text, its number in the prompt (`REPL[n]`, the file of what it defines), the world it began in. A number or a world that is not known is 0."
+"""
+One input of the session: its text, its number in the prompt (`REPL[n]`, the file of what it defines), whether this session
+ran it to its end, and the world it began in. A number or a world that is not known is 0.
+"""
 struct _Input
     text::String
     n::Int
+    ran::Bool
     world::UInt
 end
-_Input(text::String) = _Input(text, 0, 0)
+_Input(text::String) = _Input(text, 0, true, 0)
 
-# the prompt's inputs of this session, in order (the REPL's history from where the session began)
-function _prompt_inputs()
+# ---- the inputs of this session's prompt ----------------------------------------------------------
+
+const _INPUTS = _Input[]                # in the order they were evaluated
+const _INPUTS_NOTED = Ref(false)        # whether a prompt of this session shows its inputs
+const _LAST_NOTED = Ref(false)          # whether the last thing evaluated is the last of these (not a shell command, `;ls`)
+
+# the prompt's history: its entries, with where this session began in it. (An entry has its mode and its text. Entries of other
+# prompts come in between where this one writes to the file.)
+function _prompt_history()
     repl = isdefined(Base, :active_repl) ? Base.active_repl : nothing
     (repl !== nothing && isdefined(repl, :interface)) || return nothing
     for mode in repl.interface.modes
         isdefined(mode, :hist) || continue
         hp = mode.hist
-        (hasproperty(hp, :history) && hasproperty(hp, :start_idx)) || continue
-        h, start = hp.history, max(1, hp.start_idx)
-        return _Input[_Input(String(h[i].content), i - start + 1, 0) for i in start:length(h) if h[i].mode === :julia]
+        (hasproperty(hp, :history) && hasproperty(hp, :start_idx)) && return repl, hp.history, Int(hp.start_idx)
     end
     return nothing
 end
+
+# At each input of the prompt, before it is evaluated (one of the REPL's `ast_transforms`): the prompt has just written it to its
+# history as the last entry. (The entry's text can change later: the prompt keeps an edit of an old line there, run or not.)
+function _note_input(@nospecialize(ex))
+    _runtime_site(_note_last_input, ex)
+    return ex
+end
+function _note_last_input(@nospecialize(ex))
+    ex isa Expr && any(a -> !(a isa LineNumberNode || a === nothing), ex.args) || return nothing      # (a line of blanks is no entry)
+    got = _prompt_history()
+    got === nothing && return nothing
+    repl, history, start = got
+    # the input before this one ended with an error: what it defined up to there is asked of the session
+    if repl.waserror && _LAST_NOTED[] && !isempty(_INPUTS)
+        x = last(_INPUTS)
+        _INPUTS[end] = _Input(x.text, x.n, false, x.world)
+    end
+    entry = isempty(history) ? nothing : last(history)
+    _LAST_NOTED[] = entry !== nothing && entry.mode === :julia
+    _LAST_NOTED[] && push!(_INPUTS, _Input(String(entry.content), max(length(history) - start + 1, 1), true, Base.get_world_counter()))
+    return nothing
+end
+
+# Where a process loads the library: from here on the prompt shows its inputs; those before it are taken from the history. The
+# prompt is there already (a package's load callback, still within the input that loads the library), or comes later (a script,
+# `startup.jl`: the prompt's hook). A program that a build writes has neither, and holds neither.
+function _inputs_init!()
+    _callback_once!(_note_inputs!, true, Base.repl_hooks)
+    _callback_once!(_inputs_at_load!)
+    return nothing
+end
+function _inputs_at_load!(_pkg = nothing)
+    (_INPUTS_NOTED[] || Base.active_repl_backend === nothing || ccall(:jl_generating_output, Cint, ()) != 0) && return nothing
+    _runtime_site(_note_inputs!, nothing)
+    got = _runtime_site(_prompt_history)
+    got === nothing || _runtime_site(_inputs_before!, got...)
+    return nothing
+end
+function _note_inputs!(repl)
+    b = Base.active_repl_backend
+    # (a prompt that starts copies the list its module has)
+    list = b === nothing ? (hasproperty(parentmodule(typeof(repl)), :repl_ast_transforms) ? parentmodule(typeof(repl)).repl_ast_transforms : nothing) :
+        hasproperty(b, :ast_transforms) ? b.ast_transforms : nothing
+    list === nothing && return nothing
+    any(f -> f === _note_input, list) || push!(list, _note_input)
+    _INPUTS_NOTED[] = true
+    return nothing
+end
+function _inputs_before!(repl, history, start::Int)
+    for i in max(1, start):length(history)
+        # the last one is being evaluated: it loads the library
+        history[i].mode === :julia && push!(_INPUTS, _Input(String(history[i].content), i - start + 1, i == length(history), 0))
+    end
+    _LAST_NOTED[] = !isempty(_INPUTS)
+    return nothing
+end
+
+"The inputs of this session's prompt, in order; `nothing` where it has none."
+_prompt_inputs() = _INPUTS_NOTED[] && !isempty(_INPUTS) ? copy(_INPUTS) : nothing
 
 # ---- what a statement defines ---------------------------------------------------------------------
 
@@ -274,6 +345,68 @@ function _is_default_constructor(m::Method)
     return true
 end
 
+# ---- whether the session holds what a statement defines ---------------------------------------------
+
+# For a statement of an input that this session is not known to have run to its end: `true`, `false`, or `nothing` where what
+# the session holds does not say. (The method's file is the input's name, so a method shows whose input it is.)
+function _held(@nospecialize(ex), n::Int)
+    ex.head in (:using, :import) && return _imports_held(ex)
+    file = _included(ex)
+    file === nothing || return haskey(_INCLUDED, file)
+    def = _inner_definition(ex)
+    h = def.head
+    if h === :function || h === :macro || (h === :(=) && !Meta.isexpr(ex, :const))
+        name = def.args[1]
+        while name isa Expr && name.head in (:where, :(::), :call, :curly)
+            name.head === :(::) && length(name.args) == 1 && return nothing         # an object that is called
+            name = name.args[1]
+        end
+        f = try Core.eval(Main, h === :macro ? Symbol("@", name) : name) catch; return false end
+        return any(m -> _input_number(m) == n, methods(f))
+    end
+    names = _defined!(Set{Symbol}(), ex)
+    all(s -> isdefinedglobal(Main, s), names) || return false
+    if h === :struct
+        return any(T -> _same_struct(def, first(T)), _structs_of(_defname(def.args[2])::Symbol))
+    elseif h === :abstract || h === :primitive
+        return all(s -> (T = getglobal(Main, s); T isa Type && nameof(T) === s && isabstracttype(T) == (h === :abstract)), names)
+    elseif h === :const && Meta.isexpr(def.args[1], :(=)) && def.args[1].args[1] isa Symbol
+        x = def.args[1].args[2]
+        x isa Union{Number,String,Char,Bool,QuoteNode} || return nothing
+        return getglobal(Main, def.args[1].args[1]) === (x isa QuoteNode ? x.value : x)
+    end
+    any(s -> (f = getglobal(Main, s); f isa Function && any(m -> _input_number(m) == n, methods(f))), names) && return true
+    return nothing
+end
+function _imports_held(ex::Expr)
+    for a in ex.args
+        list = Meta.isexpr(a, :(:)) ? a.args[2:end] : ()
+        whole = Meta.isexpr(a, :(:)) ? a.args[1] : a
+        path = Meta.isexpr(whole, :as) ? whole.args[1] : whole
+        Meta.isexpr(path, :.) && path.args[1] isa Symbol || return false
+        M = path.args[1] === :. ? Main : begin
+            id = path.args[1] in (:Base, :Core, :Main) ? nothing : Base.identify_package(String(path.args[1]))
+            id !== nothing ? get(Base.loaded_modules, id, nothing) :
+                path.args[1] in (:Base, :Core, :Main) ? getglobal(Main, path.args[1]) : nothing
+        end
+        M === nothing && return false
+        for s in path.args[2:end]
+            s === :. && continue
+            (M isa Module && isdefined(M, s)) || return false
+            M = getglobal(M, s)
+        end
+        if isempty(list) && ex.head === :using && whole === path
+            M isa Module && any(m -> m === M, ccall(:jl_module_usings, Any, (Any,), Main)::Vector{Any}) || return false
+            continue
+        end
+        for x in (isempty(list) ? (whole,) : list)
+            s = Meta.isexpr(x, :as) ? x.args[2] : last(x.args)
+            isdefinedglobal(Main, s) || return false
+        end
+    end
+    return true
+end
+
 # ---- what the program needs --------------------------------------------------------------------------
 
 # The names of the types that a method's signature, or a membership, speaks of; nothing for a statement that gives a name of
@@ -341,16 +474,22 @@ The definitions among a session's inputs that `root` depends on, as source text 
 statements left out. A definition is kept where it gives a name that is needed; what it mentions is needed in turn. A
 method for someone else's function, and a membership (`@implement X S`), are kept where a type of the session they speak
 of is needed, or where they speak of none. Imports are always kept. A struct that no statement writes out is given as the
-session holds it.
+session holds it. `said` takes the definitions that may be another session's.
 """
-function _needed_definitions(inputs::Vector{_Input}, root::Symbol)
+function _needed_definitions(inputs::Vector{_Input}, root::Symbol; said::Vector{String} = String[])
     stmts = _statements(String[x.text for x in inputs])
     N = length(stmts)
     texts = String[t for (t, _, _) in stmts]
     isdef, gives, mentions = falses(N), [Set{Symbol}() for _ in 1:N], [Set{Symbol}() for _ in 1:N]
+    unsure = Int[]
     for (i, (_, ex, k)) in enumerate(stmts)
         _symbols!(mentions[i], ex)
         _is_session_definition(ex) || continue
+        if !inputs[k].ran
+            held = _held(ex, inputs[k].n)
+            held === false && continue                       # another session's, or of an input that failed
+            held === nothing && push!(unsure, i)
+        end
         isdef[i] = true
         file = _included(ex)
         if file === nothing
@@ -360,6 +499,12 @@ function _needed_definitions(inputs::Vector{_Input}, root::Symbol)
             texts[i] = "include($(repr(file)))"
         end
     end
+    # (a constant that this session gave a value again, after: the session holds the later one)
+    for i in filter(i -> Meta.isexpr(_inner_definition(stmts[i][2]), :const), unsure)
+        any(j -> isdef[j] && !(j in unsure) && Meta.isexpr(_inner_definition(stmts[j][2]), :const) && issubset(gives[i], gives[j]), i+1:N) || continue
+        isdef[i] = false; empty!(gives[i])
+    end
+    filter!(i -> isdef[i], unsure)
     own = reduce(union!, gives; init = Set{Symbol}())
     # (a name for a type, `const Doses = Vector{Dose}`: who speaks of it speaks of what it names)
     for _ in 1:2, i in 1:N
@@ -397,6 +542,12 @@ function _needed_definitions(inputs::Vector{_Input}, root::Symbol)
         end
     end
     kept = Int[i for i in 1:N if keep[i]]
+    for i in unsure
+        keep[i] && !_always_replayed(stmts[i][2]) || continue
+        any(j -> j != i && !isdisjoint(gives[i], gives[j]), unsure) && throw(BuildError(string("an input of the prompt from before TraitWorld was loaded, or one that ended with an error, may be another ",
+            "session's: the prompt's history does not say whose it is, and two of them give ", join(gives[i], ", "), ". Enter the right one again"), texts[i]))
+        push!(said, texts[i])
+    end
     # each name the program needs of the session is given by one of these
     if any(i -> root in gives[i], kept)
         given = Set{Symbol}()

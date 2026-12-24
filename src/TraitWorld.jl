@@ -183,6 +183,8 @@ function __init__()
     _report_init!()
     # the files a session includes, for a quick build (traits §16)
     _quick_init!()
+    # the prompt's inputs, for a build of what is defined there (traits §16)
+    _inputs_init!()
     ccall(:jl_set_method_deletion_hook, Cvoid, (Any,), _deletion_hook)
     # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
