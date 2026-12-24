@@ -44,3 +44,7 @@ end
         @test Core.eval(M, Meta.parse(TW._typetext(T, IdDict{Any,String}()))) == T
     end
 end
+
+@testset "quick: the prepared image has the terminal's code, whoever asks" begin
+    @test any(contains("Base.TTY"), TW._stream_statements())
+end

@@ -248,9 +248,9 @@ end
 
 # What a run of the program calls, as statements, where no image of this session holds its code: the instances the check of
 # the program reached, and those they call that the build inlines (this program is compiled as a session is, which may call
-# them). Where the build has a method in place of one of Base's, the statement finds Base's. The build compiles one instance for every stream, at `IO`; a session one for each type of stream, and here the
-# streams of a process are the types that `stdout` has: a file, a pipe, a terminal, each also with the settings (`IOContext`) that
-# printing a value's parts gives it.
+# them). Where the build has a method in place of one of Base's, the statement finds Base's. The build compiles one instance
+# for every stream, at `IO`; a session one for each type of stream, and here the streams of a process are the types that
+# `stdout` has: a file, a pipe, a terminal, each also with the settings (`IOContext`) that printing a value's parts gives it.
 const _STREAMS = (IOStream, Base.PipeEndpoint, Base.TTY)
 _is_stream(@nospecialize(p)) = p === IO || p === IOContext || p === IOContext{IO}
 function _quick_statements(sigs::Vector{Any})
@@ -583,7 +583,7 @@ function _prepare(roots::Vector{Base.PkgId}, loaded::Vector{Module}, more::Strin
         foreach(d -> startswith(basename(d), key * ".new") && rm(d; recursive = true, force = true), readdir(_quick_dir(); join = true))
         tmp = mkpath(joinpath(_quick_dir(), string(key, ".new")))
         t = time()
-        n = _write_prepared(tmp, held, unique!(append!(_image_statements(), statements)))
+        n = _write_prepared(tmp, held, unique!(append!(_image_statements(), statements, _stream_statements())))
         _all_fresh(held) || (rm(tmp; recursive = true); println("a package changed while its image was written: not kept"); return nothing)
         _write_record(_Prepared(tmp, julia, roots, held))
         mv(tmp, dir)
@@ -617,6 +617,17 @@ function _image_statements()
         end
     end
     return out
+end
+
+# What printing reaches at each type of stream. The check of a program takes `stdout` as the session has it: at a prompt it
+# reaches how Julia reads what the terminal can do (1,500 instances), in a script it does not. The image is for both.
+function _stream_statements()
+    sigs = Any[Tuple{typeof(Base.get_have_color)}]
+    for S in _STREAMS, T in (String, Float64)
+        push!(sigs, Tuple{typeof(println),S,T})
+    end
+    fully_typed_by_type(sigs[1]; beside = sigs[2:end])
+    return _quick_statements(sigs)
 end
 
 function _write_prepared(tmp::String, held::Vector{_Held}, statements::Vector{String})
