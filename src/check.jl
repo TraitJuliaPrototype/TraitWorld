@@ -71,7 +71,7 @@ function _check_container(@nospecialize(T), M::Module)
                 for (c, env) in _contracts_of(r.inst), op in c.operations
                     tt = op.hasdefault ? nothing : _call_types(c, op, env, S)
                     (tt === nothing || _serving_method(op, tt) === nothing) && continue
-                    Base.infer_return_type(op.f, tt) === Union{} && push!(ps, "$(op.name) at $S can only raise: a method it calls is missing (`@code_warntype` shows which)")
+                    Base.infer_return_type(op.f, tt) === Union{} && push!(ps, "$(op.name) at $S can only raise: a method it calls is missing")
                 end
                 isempty(ps) || push!(problems, (r.inst, unique!(ps)))
             end
@@ -80,7 +80,19 @@ function _check_container(@nospecialize(T), M::Module)
     end
     isempty(problems) && return nothing
     X, ps = problems[1]
-    err = ImplementError(X, T, vcat(ps, "every $(supertype(S)) is a member of $(bare(X)), and code that takes one rests on it: define what is missing, or give the type another supertype"))
+    # (in the type's own variables, `Vec{T}`)
+    names = Pair{String,String}[]
+    w = T
+    for p in S.parameters
+        w isa UnionAll || break
+        p isa Type && push!(names, string(p) => string(w.var.name))
+        w = w.body
+    end
+    named(s) = replace(s, names...)
+    A = named(string(supertype(S)))
+    needs = S <: AbstractArray ? "`size(v)` and `getindex(v, i::Int)`" : S <: AbstractDict ? "`iterate`, `length`, `haskey`, `getindex` and `get`" :
+            S <: AbstractSet ? "`iterate`, `length` and `in`" : "`ncodeunits`, `codeunit`, `isvalid` and `iterate`"
+    err = ImplementError(bare(X), T, vcat(named.(ps), "`$(S.name.name) <: $A`, and code at any `$A` reads it by `$(named(string(X)))`: define what is missing (such a type's own are $needs), or give it another supertype"))
     _module_mode(M) == 2 && throw(err)
     @warn sprint(showerror, err)
     return nothing

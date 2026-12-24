@@ -5270,14 +5270,18 @@ function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nos
         (s === Union{} || m.sig <: e[1]) && continue
         asked!(st, :nobodys, s)
         TW._nobodys(s) && continue
-        cs = TW.check_signature(m; sig = s)
-        if cs.sig === nothing
-            push!(n.faults, BoundsFault(:notyet, Msg("not yet: the method at the part it has of the declared ", e[1]), m.module, m.file, Int(m.line)))
-            continue
+        asked!(st, :invoke, s)                              # (a part another method serves is that one's)
+        TW._served_by_another(m, s, st.world) && continue
+        for p in (TW.check_signature(m; sig = s).sig === nothing ? TW._split_bounds(s) : Any[s])
+            cs = TW.check_signature(m; sig = p)
+            if cs.sig === nothing
+                push!(n.faults, BoundsFault(:notyet, Msg("not yet: the method at the part it has of the declared `", TW._callform(e[1]), "`, ", p), m.module, m.file, Int(m.line)))
+                continue
+            end
+            r = result_at(st, m, cs.sig, cs.vars, native, owner, read, rests)
+            d = CC.declared_result_at(e[1], e[2], cs.sig)
+            outside!(r, d, " at ", cs.sig, ", a part of the declared `", TW._callform(e[1]), "`: outside its result ")
         end
-        r = result_at(st, m, cs.sig, cs.vars, native, owner, read, rests)
-        d = CC.declared_result_at(e[1], e[2], cs.sig)
-        outside!(r, d, " at ", cs.sig, ", a part of the declared ", e[1], ": outside its result ")
     end
     for e in TW._trait_entries(m, m.sig)
         s = typeintersect(m.sig, (e::Core.SimpleVector)[1])

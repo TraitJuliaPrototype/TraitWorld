@@ -124,6 +124,19 @@ function _owed_at(e::Core.SimpleVector, @nospecialize(s), world::UInt)
     return Core.svec(e[1], rt === Union{} ? Any : rt, e[3], e[4], e[5], e[6])
 end
 
+# A signature at each type of the unions its variables are bounded by, `get(::IO, ::Any, ::T) where {T <: Union{Number, Symbol}}` at a number and at a symbol
+function _split_bounds(@nospecialize(s))
+    s isa UnionAll || return Any[s]
+    out = Any[]
+    for u in Base.uniontypes(s.var.ub)
+        v = u === s.var.ub ? s.var : TypeVar(s.var.name, u)
+        for p in _split_bounds(v === s.var ? s.body : s{v})
+            push!(out, UnionAll(v, p))
+        end
+    end
+    return out
+end
+
 # Whether a meeting of a method with a declared signature holds only types nobody has: an argument there is of a trait and of a type of
 # Julia's at once (a method at the package's own trait `X`, and `isempty(::AbstractArray)`), and no member of the trait is one.
 function _nobodys(@nospecialize(s))
@@ -788,11 +801,14 @@ function _result_requests(ms::Vector{Method})
         (_has_declared(F) || _owes(F)) || continue
         _, rs = _declared_cheap(m, _entries_at(F))
         for (e, s) in rs
+            msig <: (e::Core.SimpleVector)[1] || !_served_by_another(m, s, Base.get_world_counter()) || continue
             push!(reqs, (m, e, s))
         end
     end
     return reqs
 end
+# whether all of a part of a method's signature is another method's to serve: `value(x::Real)` at the `Measurement` that has a method of its own
+_served_by_another(m::Method, @nospecialize(s), world::UInt) = (mm = CC._findsup(s, nothing, world)[1]; mm !== nothing && mm.method !== m)
 # the pending methods of a module that ends, still in the table
 function _take_pending!(M::Module)
     lock(_RULE10_LOCK)
@@ -811,10 +827,17 @@ function _rule10_at_end(M::Module)
     isempty(ms) && return nothing
     reqs = _result_requests(ms)
     isempty(reqs) && return nothing
-    for v in _judge_results(reqs; reach = _RULE10_REACH)
+    for v in _judge_plain(reqs)
         _act_on(v, v.method)
     end
     return nothing
+end
+# The methods of a plain module. What a method owes by its function's meaning (`convert`, `+`, `*`) is judged once, by its own definition: a later
+# method elsewhere judges none of them again. One that only raises at a stand-in, `S{V}(V(n))`, is plain Julia's idiom and no wrong result.
+function _judge_plain(reqs; world::UInt = Base.get_world_counter())
+    owed = filter(r -> r[2][3] === :owed, reqs)
+    vs = _judge_results(filter(r -> r[2][3] !== :owed, reqs); world, reach = _RULE10_REACH)
+    return append!(vs, filter(v -> v.kind !== :vacuous, _judge_results(owed; world)))
 end
 
 # the key a later method's function is noted under in the reach (`_reach_key` without the owner's filter)
@@ -862,7 +885,7 @@ function _rule10_after_definition(m::Method)
     if _judged_after(m, F)
         reqs = _result_requests(Method[m])
         if !isempty(reqs)
-            for v in _judge_results(reqs; world, reach = _RULE10_REACH)
+            for v in (_method_mode(m) == 0 ? _judge_plain(reqs; world) : _judge_results(reqs; world, reach = _RULE10_REACH))
                 v.kind === :within && continue
                 _method_mode(m) == 2 && refuse(_verdict_message(v))
                 _act_on(v, m)

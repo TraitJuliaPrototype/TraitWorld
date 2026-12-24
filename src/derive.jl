@@ -205,7 +205,7 @@ end
 function _derive!(added::Vector{Method}, mod::Module, @nospecialize(X), @nospecialize(member))
     Xb = bare(X)
     u = Base.unwrap_unionall(member)
-    (Xb isa DataType && u isa DataType && (Xb <: Base.Additive || Xb <: Base.Bounded)) || return nothing
+    (Xb isa DataType && u isa DataType && (Xb <: Base.Additive || Xb <: Base.Bounded || Xb <: Base.Floatable)) || return nothing
     istrait(u.name.wrapper) && return nothing                    # a trait in a set: its members are checked at their own
     wh = member isa UnionAll ? _where_exprs(member) : Any[]
     wh === nothing && return nothing
@@ -302,7 +302,11 @@ end
 function _written_member(m::Method)
     ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
     p = ps[2] === Int || (ps[2] === Float64 && length(ps) == 3) ? ps[3] : ps[2]
-    p isa DataType && p.name === Type.body.name && (p = p.parameters[1])
+    if p isa DataType && p.name === Type.body.name
+        p = p.parameters[1]
+        # `convert(::Type{Float64}, a::S)`: the member is the argument (declared: `Floatable`, `IntegerLike`)
+        length(ps) == 3 && (p === Float64 || p === Int) && ps[3] !== Any && (p = ps[3])
+    end
     return Base.rewrap_unionall(p, m.sig)
 end
 function _forget_written!(@nospecialize(member))
