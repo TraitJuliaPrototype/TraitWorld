@@ -2640,6 +2640,8 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
             row!(st, sv, :declared, atype)
             return done(d)
         end
+        d = member_result(st, sv, kft, atype)
+        d === nothing || return done(d)
         if fm === nothing
             why = !(ms isa Vector) ? "more than 60 methods" : isempty(ms) ? "no method" :
                   all(mm -> within((mm::Core.MethodMatch).method.module, st.root), ms) ? "the module's own methods (not yet read so)" :
@@ -2666,11 +2668,55 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     known = known_args(st, gen, argtypes)
     rt, exct, by = julia_known(st, gen, known, max_methods)
     given = first_given(st, kft, argtypes)
+    if given === nothing && !isconcretetype(widenconst(rt)) && rt !== Union{}
+        d = member_result(st, sv, kft, atype)
+        d === nothing || return done(d)
+    end
     q = OpenCall(interp, st, sv, kft, fm, atype, gen, argtypes, max_methods, ms, known, rt, exct, by, given, quiet)
     given === nothing && (isconcretetype(widenconst(rt)) || rt === Union{}) && !tests_union(argtypes, rt) &&
         return code_frame(st, sv) && !calls_known(st, gen) ? read_call(call -> settled_as(q, call), interp, st, sv, kft, ms, reader, why -> unread(q, ""); raises = true) : at_bound(q, "")
     # else the call is read
     return read_call(call -> as_read(q, call), interp, st, sv, kft, ms, reader, why -> unread(q, why); raises = rt === Union{})
+end
+# An operation at a value of another package's type that is a member of the operation's trait, `iterate(v)` at `v::Ring{T}`: the
+# contract's result, which the package's check held the type to. The memberships that count are the type's own package's and
+# Julia's, which no later package adds to. (Julia's says so of every array: named, as the call rests on it.)
+function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
+    d = nothing
+    for p in (Base.unwrap_unionall(atype)::DataType).parameters[2:end]
+        (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && other_package(st, p.name.module)) || continue
+        asked!(st, :passed, TW._package_root(p.name.module))
+        passed(p.name.module) || continue
+        for (X, m) in memberships(st, p)
+            es = Any[]
+            CC.operation_entries!(es, kft, X, 0)
+            for e in es
+                r = CC.operation_entry_result(e::Core.SimpleVector, atype)
+                r === nothing && continue
+                is_julias(m.module) && fault!(st, sv, :residual, m.module, Msg("rests on ", p, " being a member of ", X, " as every such type is, at ", atype); residual = true)
+                d = d === nothing ? r : ask_meet(st, d, r)
+            end
+        end
+    end
+    d === nothing || row!(st, sv, :declared, atype)
+    return d
+end
+# (each trait the type is a member of, at its parameters, by a membership of its own package's or of Julia's)
+function memberships(st::State, p::DataType)
+    ms = matches(lookup(Tuple{typeof(Core.implements), Any, Type{p}}, LACKS_LIMIT, st.world))
+    out = Tuple{Any,Method}[]
+    ms isa Vector || return out
+    for mm in ms
+        m = (mm::Core.MethodMatch).method
+        is_julias(m.module) || TW._package_root(m.module) === TW._package_root(p.name.module) || continue
+        q = (Base.unwrap_unionall(m.sig)::DataType).parameters[2]
+        X = q isa DataType && q.name === Type.body.name ? q.parameters[1] : nothing
+        vs, t = TypeVar[], m.sig
+        while t isa UnionAll; push!(vs, t.var); t = t.body; end
+        X = X === nothing ? nothing : try at_vars(X, Pair{TypeVar,Any}[v => x for (v, x) in zip(vs, mm.sparams) if !(x isa TypeVar)]) catch; nothing end
+        X isa DataType && !Base.has_free_typevars(X) && TW._istrait_type(X) && ask_below(st, p, X) && push!(out, (X, m))
+    end
+    return out
 end
 function declared_splits(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype))
     has_contract_fn(kft) || return nothing
@@ -4514,6 +4560,7 @@ function global_answer(b::Core.Binding, world::UInt)
 end
 function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt)
     kind === :lookup && return lookup_answer(lookup(a, KEPT_LIMIT, world; couldmode = b::Bool))
+    kind === :member && return member_answer(lookup(a, KEPT_LIMIT, world))
     kind === :invoke && return invoke_answer(a, world)
     kind === :code && return (@atomic :acquire (a::Core.CodeInstance).max_world) == typemax(UInt)
     kind === :global && return global_answer(a::Core.Binding, world)
@@ -4731,12 +4778,32 @@ function keep_ask!(K::Kept, R::Rests, world::UInt, kind::Symbol, @nospecialize(a
     return K.asks[i].answer
 end
 unsure!(R::Rests, why::Symbol, @nospecialize(x)) = (TRACE[] && trace(:unsure, (why, x)); R.sure = false; nothing)
+# Whether a type is a member of a variable's own type, `x isa T`: a stand-in is no set, and no membership is of it. (Asked at
+# its generalization, `Type{X}` of an `X <: Tr`, it would be the question which members `Tr` has now, for `Tr` is such an
+# `X`: any later member would end the verdict, finding 663.)
+function at_standin_set(st::State, @nospecialize(sig))
+    ps = (Base.unwrap_unionall(sig)::DataType).parameters
+    length(ps) == 3 && ps[1] === typeof(Core.implements) || return false
+    q = ps[2]
+    return q isa DataType && q.name === Type.body.name && isstandin(st, q.parameters[1])
+end
+# Whether an open type is a member of a set, `x isa T` or `x isa Tr` at an `x` of an open type. **No verdict asks which members a
+# trait has** (finding 663): what inference took from the lookup is whether none may be, some may, or all are, and a later
+# member leaves the second as it is. (A set whose own parameters are open is no such question: a membership binds them.)
+function membership(@nospecialize(sig))
+    ps = (Base.unwrap_unionall(sig)::DataType).parameters
+    (length(ps) == 3 && ps[1] === typeof(Core.implements) && ps[2] isa DataType && ps[2].name === Type.body.name) || return false
+    return ps[2].parameters[1] isa TypeVar || !Base.has_free_typevars(ps[2])
+end
+member_answer(@nospecialize(ms)) = !(ms isa Vector) ? :some : covers_bound(ms) ? :all : isempty(matches(ms)) ? :none : :some
 # (an edge whose lookup finds more methods than the limit asks nothing: its answer would never change)
 function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::Bool; edge::Bool = true)
     if holds_standin(st, sig)
+        at_standin_set(st, sig) && return nothing
         sig, _, could = generalized(st, sig)
         holds_standin(st, sig) && return unsure!(R, :standin, sig)
     end
+    membership(sig) && return (keep_ask!(K, R, st.world, :member, sig); nothing)
     a = keep_ask!(K, R, st.world, :lookup, sig, could)
     edge && a === nothing && unsure!(R, :limit, sig)
     return nothing

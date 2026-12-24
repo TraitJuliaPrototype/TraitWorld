@@ -53,9 +53,25 @@ end
 @inline function _call_at_signatures(d::Dynamic, args::Tuple, sigs::Tuple)
     A2, S2 = sigs[1]
     args isa A2 || return _call_at_signatures(d, args, Base.tail(sigs))
-    r = getfield(d, :object)(args...)
+    r = _call_object(getfield(d, :object), args)
     r isa S2 || throw(TypeError(:Callable, S2 === Nothing ? "end the function with `nothing`" : "", S2, r))
     return r::S2
+end
+# The object of such a box called at its arguments one by one: Julia types a call of a value known by an intersection
+# with another type in it (`All{Function, Callable{A, S}}`) by the signature where the arguments are written, and not
+# where they are splatted (finding 662).
+@inline function _call_object(@nospecialize(f), args::Tuple)
+    n = length(args)
+    n == 0 && return f()
+    n == 1 && return f(args[1])
+    n == 2 && return f(args[1], args[2])
+    n == 3 && return f(args[1], args[2], args[3])
+    n == 4 && return f(args[1], args[2], args[3], args[4])
+    n == 5 && return f(args[1], args[2], args[3], args[4], args[5])
+    n == 6 && return f(args[1], args[2], args[3], args[4], args[5], args[6])
+    n == 7 && return f(args[1], args[2], args[3], args[4], args[5], args[6], args[7])
+    n == 8 && return f(args[1], args[2], args[3], args[4], args[5], args[6], args[7], args[8])
+    return f(args...)
 end
 # the signatures of an intersection of `Callable`s, as (A, S) pairs: a constant of the type, so a call of a
 # `Dynamic{All{Callable…}}` at its second signature builds nothing (E-307)
