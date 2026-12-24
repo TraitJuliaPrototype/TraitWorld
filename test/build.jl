@@ -116,7 +116,11 @@ if Sys.islinux() && Sys.WORD_SIZE == 64 && Sys.which("cc") !== nothing
         one = TraitWorld._elf(read(joinpath(a, "lib", "libone.so")))
         @test one.soname == "libone.so" && "libtwo.so.1" in one.needed && length(one.runpath) == 1
         @test isempty(TraitWorld._elf(read(joinpath(art, "lib", "libone.so"))).runpath)
-        @test bundled(table; hashes = [0xa1]) == out                                                       # an earlier bundle is replaced
+        @test TraitWorld._product_path(out, :exe, true) == joinpath(out, "bin", "out")                     # an earlier bundle is replaced
+        @test bundled(table; hashes = [0xa1]) == out
+        write(joinpath(out, "bin", "result.csv"), "x")                                                     # not with somebody's file in it
+        @test_throws "holds bin/result.csv" TraitWorld._product_path(out, :exe, true)
+        rm(joinpath(out, "bin", "result.csv"))
 
         @test contains(bundled("x"; ccalls = ["libnowhere.so.1"]), "library libnowhere.so.1, which prog needs")
         @test contains(bundled("libopened.so.3"), "library libopened.so.3, which prog needs")

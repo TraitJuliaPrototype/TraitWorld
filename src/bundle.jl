@@ -17,10 +17,14 @@ const _SYSTEM_LIBRARIES = ("libc.so.6", "libm.so.6", "libdl.so.2", "libpthread.s
 const _DEVELOPMENT_PARTS = ("include", "man", "lib/pkgconfig", "lib/cmake", "share/pkgconfig", "share/aclocal", "share/man",
                             "share/doc", "share/info", "share/gtk-doc", "share/locale", "share/bash-completion", "share/gdb")
 
+# the bundle's list of its own files, itself among them
+const _BUNDLE_LIST = joinpath("share", "julia", "bundle.txt")
+_files_of(dir::String) = sort!(String[relpath(joinpath(d, f), dir) for (d, ds, fs) in walkdir(dir) for f in Iterators.flatten((fs, filter(x -> islink(joinpath(d, x)), ds)))])
+
 # ---- where the bundle goes -------------------------------------------------------------------------
 
 # the product's path: `path` itself, or its place in the directory `path`; refused before the build where that directory
-# is something else than an earlier bundle
+# holds anything but an earlier bundle's own files
 function _product_path(path::AbstractString, kind::Symbol, bundle::Bool)
     p = abspath(path)
     if !bundle
@@ -31,9 +35,12 @@ function _product_path(path::AbstractString, kind::Symbol, bundle::Bool)
     p = String(rstrip(p, '/'))
     if ispath(p)
         isdir(p) || throw(ArgumentError("$path is a file; `bundle = true` writes a directory"))
-        here = readdir(p)
-        isempty(here) || (issubset(here, ("bin", "lib", "share")) && any(startswith("libjulia.so"), readdir(joinpath(p, "lib")))) ||
-            throw(ArgumentError("$path is a directory with other files in it; `bundle = true` replaces only a bundle"))
+        # (a program may write its results beside itself: a file the bundle does not list is somebody's)
+        list = joinpath(p, _BUNDLE_LIST)
+        listed = isfile(list) ? Set(eachline(list)) : Set{String}()
+        for f in _files_of(p)
+            f in listed || throw(ArgumentError("$path holds $f, which is no part of a bundle; `bundle = true` replaces only a bundle"))
+        end
     end
     name = basename(p)
     kind === :exe && return joinpath(p, "bin", name)
@@ -317,6 +324,9 @@ function _make_bundle(product::String, out::String, cc)
         glibc = max(_elf(image).glibc, _collect_files(tmp, _uses_of_image(image, name), Sys.which(strip)))
         # (the program keeps its symbols and lines: an error's trace names them)
         cp(product, mkpath(dirname(joinpath(tmp, relpath(out, root)))) * "/" * name)
+        list = joinpath(tmp, _BUNDLE_LIST)
+        touch(joinpath(mkpath(dirname(list)), basename(list)))
+        write(list, join(_files_of(tmp), "\n"), "\n")
         chmod(tmp, 0o755)
         rm(root; recursive = true, force = true)
         mv(tmp, root)
