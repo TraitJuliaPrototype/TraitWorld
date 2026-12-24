@@ -282,11 +282,17 @@ function _find_root(tr::_Tracer, places)
     sv = _frame(tr, mi)
     (sv === nothing || !(1 <= pc <= length(sv.src.code)) || !Meta.isexpr(_statement(sv, pc), :call)) && return r
     tr.steps = 0; tr.strict = false
-    if _unknown(sv.src.ssavaluetypes[pc])
+    if _unknown(sv.src.ssavaluetypes[pc]) && _is_used(sv, pc)
         o = _walk_back(tr, r.stack[k:end], Core.SSAValue(pc), pc)
         o !== nothing && _own_frame(tr, o.stack[1][1]) && return o
     end
     return r
+end
+# whether a statement's value goes anywhere: the result of `println(x)` alone on its line does not
+_is_used(sv, pc::Int) = Meta.isexpr(sv.src.code[pc], :(=)) || any(sv.src.code) do st
+    st isa Core.ReturnNode && return isdefined(st, :val) && st.val === Core.SSAValue(pc)
+    st = Meta.isexpr(st, :(=)) ? st.args[2] : st
+    return st isa Expr ? Core.SSAValue(pc) in st.args : st === Core.SSAValue(pc)
 end
 function _first_root(tr::_Tracer, places)
     tr.steps = 0; tr.strict = false
@@ -314,7 +320,9 @@ end
 
 # ---- the text ----
 
-# the types a value had in this session: read from the instances compiled for the calls it is given to
+# the types a value had in this session, read from the instances compiled for the calls it is given to. The program's own
+# functions are compiled for its values only, so such a call answers alone. A library's function has instances of other origin:
+# the types that every such call of the value was compiled for, wherever the function writes the value
 function _seen_types(tr::_Tracer, r::_Root)
     out = Any[]
     r.x isa Core.SSAValue || return out
@@ -323,36 +331,60 @@ function _seen_types(tr::_Tracer, r::_Root)
     sv === nothing && return out
     T = CC.widenconst(r.T)
     code = sv.src.code
-    slot = Meta.isexpr(code[id], :(=)) ? code[id].args[1] : nothing
+    what = _value_text(sv, r.x, id)
     names = Any[Core.SSAValue(id)]
-    slot === nothing || push!(names, slot)
-    for st in code
-        Meta.isexpr(st, :(=)) && st.args[2] in names && push!(names, st.args[1])
+    occursin("…", what) || for i in eachindex(code)
+        st = _statement(sv, i)
+        i != id && Meta.isexpr(st, :call) && CC.widenconst(sv.src.ssavaluetypes[i]) === T && _value_text(sv, Core.SSAValue(i), i) == what && push!(names, Core.SSAValue(i))
     end
-    scanned = 0
+    # (the variable it is assigned to, where that is assigned once, and the reads of it)
+    for (i, st) in enumerate(code)
+        if Meta.isexpr(st, :(=)) && (Core.SSAValue(i) in names || st.args[2] in names)
+            count(x -> Meta.isexpr(x, :(=)) && x.args[1] === st.args[1], code) == 1 && push!(names, st.args[1])
+        elseif st isa Union{Core.SlotNumber,Core.SSAValue} && st in names
+            push!(names, Core.SSAValue(i))
+        end
+    end
+    weak = nothing
     for i in eachindex(code)
         st = _statement(sv, i)
         Meta.isexpr(st, :call) || continue
         k = findfirst(a -> any(n -> n == a, names), st.args)
         (k === nothing || k == 1) && continue
         ts = Any[CC.widenconst(_operand_type(sv, a)) for a in st.args]
-        any(t -> t === Union{}, ts) && continue
         ts[k] = T
-        sig = Tuple{ts...}
-        ms = Base._methods_by_ftype(sig, 8, tr.world)
-        ms isa Vector || continue
-        for m in ms, s in Base.specializations((m::Core.MethodMatch).method)
-            (scanned += 1) > 4000 && return out
+        for q in eachindex(ts)                  # (a variable's own type is not kept in the frame)
+            ts[q] === Union{} && st.args[q] isa Core.SlotNumber && (ts[q] = Any)
+        end
+        any(t -> t === Union{}, ts) && continue
+        own, found = _compiled_for(tr, Tuple{ts...}, k, T)
+        isempty(found) && continue
+        own && return found
+        weak = weak === nothing ? found : filter(t -> any(q -> q === t, found), weak)
+    end
+    return weak === nothing || length(weak) > 3 ? out : weak
+end
+# the types of operand `k` that the methods of a call were compiled for; whether every one of them is the program's own
+function _compiled_for(tr::_Tracer, @nospecialize(sig), k::Int, @nospecialize(T))
+    ms = Base._methods_by_ftype(sig, 8, tr.world)
+    ms isa Vector || return false, Any[]
+    here, before = Any[], Any[]             # compiled in this session, and in an image
+    own = !isempty(ms)
+    scanned = 0
+    for m in ms
+        method = (m::Core.MethodMatch).method
+        own &= _own_code(method.module, tr.own)
+        for s in Base.specializations(method)
+            (scanned += 1) > 4000 && break
             ps = (Base.unwrap_unionall(s.specTypes)::DataType).parameters
             k <= length(ps) || continue
             p = ps[k]
-            (p isa Type && isconcretetype(p) && p <: T && !any(q -> q === p, out)) || continue
-            isdefined(s, :cache) || continue
-            typeintersect(s.specTypes, sig) === Union{} && continue
-            push!(out, p)
+            (p isa Type && isconcretetype(p) && p <: T && isdefined(s, :cache) && typeintersect(s.specTypes, sig) !== Union{}) || continue
+            to = ccall(:jl_object_in_image, Cint, (Any,), s) == 0 ? here : before
+            any(q -> q === p, to) || push!(to, p)
         end
     end
-    return out
+    return own, isempty(here) ? before : here
 end
 
 const _INFIX = (:+, :-, :*, :/, :^, :(==), :(!=), :<, :<=, :>, :>=, :(===), :&, :|, :÷, :%)
@@ -496,7 +528,7 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
         lsv = _frame(tr, lmi)
         lf, ll = lsv === nothing ? _method_place(lmi) : _place_of(lmi, lsv, lpc)
         lw = lsv === nothing ? "a value" : string("`", _value_text(lsv, r.x, lpc), "`")
-        why = string("reaches code whose types are not known: ", lw, " is ", _kind_text(T), " in `", (lmi.def::Method).name, "` (", lf, ":", ll, ")")
+        why = string("reaches code whose types are not known: ", lw, " is ", _kind_text(T), " in `", (lmi.def::Method).name, "` (", _library_path((lmi.def::Method).module, lf), ":", ll, ")", _from_text(tr, r.stack))
         return RefusalCause(r.kind, file, line, what, why, _library_repair(tr, r, k), calls)
     end
     if r.kind === :argument
@@ -533,17 +565,18 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
         push!(fix, "pass values that hold none: `collect(skipmissing($may))`, or `Float64.($may)` where the missing ones are left out already")
     end
     text = r.kind === :caught || startswith(what, "[… ") || what == "…" ? nothing : what
-    if may !== nothing
+    if _is_map(sv, r)
+        push!(fix, "write a comprehension, whose element type is what the function returns: `[f(x) for x in xs]`")
+    elseif may !== nothing
         # (no type to assert: the values are to change)
     elseif length(seen) == 1
         push!(fix, text === nothing ? "assert its type, in this session `$(_type_text(seen[1]))`" :
                                       "write `$text::$(_type_text(seen[1]))`, the type it had in this session")
     elseif !isempty(seen)
-        push!(fix, string("assert its type", text === nothing ? "" : ", `$text::T`", "; in this session it was ", join(("`$(_type_text(s))`" for s in first(seen, 3)), ", ", " or ")))
+        push!(fix, string("assert its type", text === nothing ? "" : ", `$text::T`", "; in this session its calls were compiled for ", join(("`$(_type_text(s))`" for s in first(seen, 3)), ", ", " or ")))
     else
         push!(fix, text === nothing ? "assert the type it must have, `x::T`" : "write `$text::T`, with `T` the type it must have")
     end
-    _is_map(sv, r) && push!(fix, "a comprehension is known where the function's result is: `[f(x) for x in xs]`")
     return RefusalCause(r.kind, file, line, what, why, fix, calls)
 end
 function _assigned_name(sv, @nospecialize(x))
@@ -554,6 +587,12 @@ function _assigned_name(sv, @nospecialize(x))
         isempty(n) || startswith(n, '#') || startswith(n, '@') || return n
     end
     return nothing
+end
+# a library's file by its package: `TraitTables/src/TableCore.jl`
+function _library_path(m::Module, f::Symbol)
+    d = try pkgdir(m) catch; nothing end
+    s = String(f)
+    return d === nothing || !startswith(s, string(d, "/")) ? _short_path(f) : string(nameof(Base.moduleroot(m)), s[ncodeunits(d)+1:end])
 end
 _method_place(mi::Core.MethodInstance) = mi.def isa Method ? ((mi.def::Method).file, Int((mi.def::Method).line)) : (Symbol("?"), 0)
 
@@ -594,24 +633,62 @@ function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, o
         roots = Pair{Any,Tuple{Any,Vector{Int}}}[]
         for (i, s) in enumerate(sites)
             r = s.kind === :instance ? nothing : try _find_root(tr, places[i]) catch; nothing end
-            key = r === nothing ? (s.file, s.line, s.kind === :instance ? first(s.cause) : s.call) : _root_key(tr, r)
+            key = r === nothing ? (s.kind === :instance ? (s.file, s.line, first(s.cause)) : something(_reached_key(tr, places[i]), (s.file, s.line, s.call))) :
+                  _root_key(tr, r)
             j = findfirst(p -> p.first == key, roots)
             j === nothing ? push!(roots, key => (r, Int[i])) : push!(roots[j].second[2], i)
         end
         for (_, (r, calls)) in roots
-            c = r === nothing ? nothing : try _cause(tr, r, calls) catch; nothing end
+            c = try r === nothing ? _reached_cause(tr, sites, places, calls) : _cause(tr, r, calls) catch; nothing end
             push!(out, c === nothing ? _plain_cause(sites, calls) : c)
         end
     end
     return sort!(out; by = c -> -length(c.calls))
 end
 # (a value written once is one cause, whatever its frame's instance: a generic function's line, at each type it runs at; and
-# what one call of the program reaches in a library is one)
+# what one call of the program reaches in a library is one for each statement of the library's function it calls)
 function _root_key(tr::_Tracer, r::_Root)
     r.kind in (:undefined, :global) && return r.x
-    k = something(findfirst(s -> _own_frame(tr, s[1]), r.stack), 1)
-    x = k == 1 && !(r.x isa Core.SSAValue) ? r.x : nothing
-    return ((r.stack[k][1].def, r.stack[k][2]), x)
+    k = findfirst(s -> _own_frame(tr, s[1]), r.stack)
+    k === 1 && return ((r.stack[1][1].def, r.stack[1][2]), r.x isa Core.SSAValue ? nothing : r.x)
+    return something(_reached_key(tr, r.stack), (r.stack[1][1].def, r.stack[1][2]))
+end
+function _reached_key(tr::_Tracer, stack)
+    k = findfirst(s -> _own_frame(tr, s[1]), stack)
+    (k === nothing || k == 1) && return nothing
+    j = k - 1
+    while j > 1 && (Base.unwrap_unionall((stack[j][1].def::Method).sig)::DataType).parameters[1] === typeof(Core.kwcall)
+        j -= 1
+    end
+    return ((stack[k][1].def, stack[k][2]), (stack[j][1].def, stack[j][2]))
+end
+# where a package's code, neither Julia's nor this library's, comes nearest to the place: ", from `report` (Lab/src/Lab.jl:120)"
+function _from_text(tr::_Tracer, stack)
+    for (n, (mi, pc)) in enumerate(stack)
+        mi isa Core.MethodInstance && mi.def isa Method || continue
+        _own_frame(tr, mi) && return ""
+        m = Base.moduleroot((mi.def::Method).module)
+        (m === Base || m === Core || m === Base.moduleroot(@__MODULE__) || Base.is_stdlib(Base.PkgId(m))) && continue
+        n == 1 && return ""
+        sv = _frame(tr, mi)
+        f, l = sv === nothing ? _method_place(mi) : _place_of(mi, sv, pc)
+        return string(", from `", (mi.def::Method).name, "` (", _library_path((mi.def::Method).module, f), ":", l, ")")
+    end
+    return ""
+end
+# a call refused for another reason than a value of unknown type, in a library's code: the program's call that reaches it
+function _reached_cause(tr::_Tracer, sites, places, calls::Vector{Int})
+    s = sites[calls[1]]
+    s.kind === :instance && return nothing
+    stack = Tuple{Core.MethodInstance,Int}[p for p in places[calls[1]] if p[1] isa Core.MethodInstance]
+    k = findfirst(x -> _own_frame(tr, x[1]), stack)
+    (k === nothing || k == 1) && return nothing
+    (mi, pc) = stack[k]
+    sv = _frame(tr, mi)
+    sv === nothing && return nothing
+    file, line = _place_of(mi, sv, pc)
+    why = string("reaches a call that cannot be resolved, `", _short_call(s.call), "`", _from_text(tr, stack), isempty(s.cause) ? "" : string(": ", first(s.cause)))
+    return RefusalCause(:other, file, line, _value_text(sv, Core.SSAValue(pc), pc), why, String[_KIND_HINT[s.kind]], calls)
 end
 function _plain_cause(sites, calls::Vector{Int})
     s = sites[calls[1]]
