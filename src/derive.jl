@@ -6,7 +6,8 @@
 # - a method serves: one of a package's, always, or one of Base's the table does not name or names as an answer;
 # - Base's method promotes, and the owner's promotion with an `Int` leads to another type than the set states: an
 #   `ImplementError` that names both.
-# At a type the declaring package does not own nothing is written, and what is missing is the error (traits §12.1).
+# At a type the declaring package does not own nothing is written, and what is missing is the error (traits §12.1); a set the
+# type is in already asks nothing again.
 #
 # Not a default, a method at the set: plain code calls these functions at abstract numbers (`max(::Integer, ::Integer)`),
 # and would then ask whether its arguments may be members; each trait declared under the set ends that answer, and the
@@ -183,8 +184,9 @@ function _derive!(added::Vector{Method}, mod::Module, @nospecialize(X), @nospeci
     istrait(u.name.wrapper) && return nothing                    # a trait in a set: its members are checked at their own
     wh = member isa UnionAll ? _where_exprs(member) : Any[]
     wh === nothing && return nothing
-    write, problems = _runtime_site(_to_write, Xb, member)::Tuple{Vector{Any},Vector{String}}
-    if !isempty(write) && !owns(owner(mod), _type_owner(member))
+    foreign = !owns(owner(mod), _type_owner(member))
+    write, problems = _runtime_site(_to_write, Xb, member, foreign)::Tuple{Vector{Any},Vector{String}}
+    if !isempty(write) && foreign
         push!(problems, _runtime_site(_foreign_text, write, mod, member)::String)
     end
     isempty(problems) || throw(ImplementError(X, member, problems))
@@ -207,12 +209,13 @@ end
 # the result the set states: `Bool`, the member, or, for an integer beside an `Int`, a member of the set (`Int8(1) + 1` is an `Int`)
 _stated_result(@nospecialize(Y), @nospecialize(f), args) =
     nameof(f)::Symbol in (:(==), :<, :<=, :iszero, :isfinite, :isinf) ? :Bool : Y === Base.IntegerLike && length(args) == 2 ? :IntegerLike : :Self
-# the calls to write, each with its row, and what stands against the membership
-function _to_write(@nospecialize(Xb), @nospecialize(member))
+# the calls to write, each with its row, and what stands against the membership. A type of another package's that is in the
+# set already has its owner's answer (`Float16` in `FloatLike`, declared a member of a package's trait below it).
+function _to_write(@nospecialize(Xb), @nospecialize(member), foreign::Bool)
     write, problems = Any[], String[]
     others = Tuple{Any,Vector{String}}[]                         # the types other promotions lead to, and the operations
     for (k, (Y, f, args, _, base)) in enumerate(_DERIVED)
-        Xb <: Y || continue
+        (Xb <: Y && !(foreign && member <: Y)) || continue
         call = _member_call(f, args, member)
         any(w -> w[1] == call, write) && continue
         r = _member_answer(call, member, base, _stated_result(Y, f, args))
