@@ -265,14 +265,14 @@ _ref(s) = s[1] === :package ? join(string.(s[3]), ".") : "Main.$(s[3])"
 _program_line(ref::String, tt::String) =
     "isdefined(Base.Compiler, :trim_program!) && Base.Compiler.trim_program!(which($ref, $tt).module)"
 
-function _run_build(driver::String, out::String, kind::Symbol; project, trim::Symbol, keep::Bool)
+function _run_build(driver::String, out::String, kind::Symbol; project, trim::Symbol, keep::Bool, bundle::Bool = false)
     dir = dirname(driver)
     obj = joinpath(dir, "program-o.a")
     log = joinpath(dir, "build.log")
     julia = joinpath(Sys.BINDIR, Base.julia_exename())
     lib = abspath(joinpath(Sys.BINDIR, "..", "lib"))
     sysimg = unsafe_string(Base.JLOptions().image_file)
-    cmd = `$julia -t 1 -J $sysimg --startup-file=no --history-file=no --project=$project
+    cmd = `$julia -t 1 -J $sysimg $(bundle ? _bundle_target() : String[]) --startup-file=no --history-file=no --project=$project
            --output-o $obj --output-incremental=no --strip-ir --strip-metadata --experimental
            --trim=$(replace(string(trim), "_" => "-")) $(_juliac_buildscript()) $driver
            $(kind === :exe ? "--output-exe" : "--output-lib") true`
@@ -288,13 +288,18 @@ function _run_build(driver::String, out::String, kind::Symbol; project, trim::Sy
     cfg = joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "julia-config.jl")
     flags = split(read(`$julia --startup-file=no $cfg --ldflags --ldlibs`, String))
     cc = get(ENV, "CC", "cc")
-    link = kind === :exe ?
+    linked = bundle ? joinpath(dir, basename(out)) : out
+    link = bundle ? _bundle_link(cc, obj, linked, kind, lib, flags) : kind === :exe ?
         `$cc -o $out -Wl,--whole-archive $obj -Wl,--no-whole-archive -lm -L$lib -L$(joinpath(lib, "julia")) -Wl,-rpath,$lib -Wl,-rpath,$(joinpath(lib, "julia")) $flags -ljulia-internal` :
         `$cc -shared -o $out -Wl,--whole-archive $obj -Wl,--no-whole-archive -lm -L$lib -L$(joinpath(lib, "julia")) -Wl,-rpath,$lib -Wl,-rpath,$(joinpath(lib, "julia")) $flags -ljulia-internal`
     lok = success(pipeline(ignorestatus(link); stdout = log, stderr = log, append = true))
-    lok && isfile(out) || (t = read(log, String); keep || rm(dir; recursive = true, force = true);
-                           throw(BuildError("linking failed", t)))
-    keep || rm(dir; recursive = true, force = true)
+    lok && isfile(linked) || (t = read(log, String); keep || rm(dir; recursive = true, force = true);
+                              throw(BuildError("linking failed", t)))
+    try
+        bundle ? _make_bundle(linked, out, cc) : _say_needs(out)
+    finally
+        keep || rm(dir; recursive = true, force = true)
+    end
     return out
 end
 
@@ -312,7 +317,7 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple))
 end
 
 """
-    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false) -> path
+    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false) -> path
 
 Write an executable of `main(args::Vector{String})` at `path` (traits §16), by `juliac --trim`. The
 build is closed: generic code at traits is compiled for the members the program declares. A program
@@ -325,10 +330,17 @@ file. Written at the prompt, the build replays the definitions `main` depends on
 inputs, in their order: `main`'s own, and those of every function, type, constant and trait it
 mentions, and so on; the memberships of the types reached; the imports. Nothing else of the session
 is replayed. `session` gives the inputs in place of the prompt's history.
+
+With `bundle = true`, `path` is a directory to give away: `path/bin/<name>` is the program, and beside it is
+every library and artifact it uses, found by relative paths. It runs where there is no Julia: on Linux of the
+same architecture, with the glibc the build names or a later one. The system's fonts are not in it. What the
+program uses and the bundle cannot hold (a library of the system, an artifact chosen only when the program
+runs) is refused with its name. Without `bundle` the program runs only with this Julia and this depot.
 """
 function make_executable(@nospecialize(main), path::AbstractString; project = Base.active_project(),
-                         trim::Symbol = :safe, keep::Bool = false, session = nothing)
+                         trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false)
     _in_build() && return abspath(path)
+    out = _product_path(path, :exe, bundle)
     hasmethod(main, Tuple{Vector{String}}) ||
         throw(ArgumentError("make_executable takes a function with a method `main(args::Vector{String})`"))
     rt = Base.infer_return_type(main, Tuple{Vector{String}})
@@ -342,6 +354,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     driver = joinpath(dir, "driver.jl")
     open(driver, "w") do io
         foreach(l -> println(io, l), _load_lines([src]))
+        bundle && foreach(l -> println(io, l), _bundle_lines())
         # the program asks to be fully typed: its own code's calls that no method takes are refused (rule 15)
         println(io, _program_line(_ref(src), "Tuple{Vector{String}}"))
         # `juliac` builds `Main.main`, marked as the program's entry
@@ -352,20 +365,22 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
             println(io, "function (@main)(args::Vector{String})::Cint\n    r = __program_main(args)\n    return r === nothing ? Cint(0) : Cint(r)\nend")
         end
     end
-    return _run_build(driver, abspath(path), :exe; project, trim, keep)
+    return _run_build(driver, out, :exe; project, trim, keep, bundle)
 end
 
 """
-    make_library(functions, path; project = Base.active_project(), trim = :safe, keep = false) -> path
+    make_library(functions, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false) -> path
 
 Write a shared library at `path` (traits §16) that exports each function of `functions` under its
 name, with C's calling convention. `functions` lists `f => (R, (A...))`: the function, its result
 type and its argument types, each a type C can pass (a bits type, a pointer, `Cstring`, `Nothing`).
 Each function is one of `Main` written in a file, or of a package. Built as `make_executable` builds.
+With `bundle = true`, `path` is a directory that holds `lib/<name>.so` and all it uses.
 """
 function make_library(functions, path::AbstractString; project = Base.active_project(),
-                      trim::Symbol = :safe, keep::Bool = false, session = nothing)
+                      trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false)
     _in_build() && return abspath(path)
+    out = _product_path(path, :lib, bundle)
     srcs = Any[]
     decls = String[]
     for (f, sig) in functions
@@ -388,10 +403,11 @@ function make_library(functions, path::AbstractString; project = Base.active_pro
     driver = joinpath(dir, "driver.jl")
     open(driver, "w") do io
         foreach(l -> println(io, l), _load_lines(srcs))
+        bundle && foreach(l -> println(io, l), _bundle_lines())
         for (s, (f, sig)) in zip(srcs, functions)
             println(io, _program_line(_ref(s), "Tuple{$(join(string.(sig[2]), ", "))$(length(sig[2]) == 1 ? "," : "")}"))
         end
         foreach(l -> println(io, l), decls)
     end
-    return _run_build(driver, abspath(path), :lib; project, trim, keep)
+    return _run_build(driver, out, :lib; project, trim, keep, bundle)
 end
