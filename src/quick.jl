@@ -500,6 +500,9 @@ function _write_quick_bundle(out::String, new::String, over::String, loads::Vect
         u = _uses_of_image(read(image), basename(image))
         append!(uses.libraries, u.libraries); append!(uses.artifacts, u.artifacts); append!(uses.refused, u.refused)
     end
+    # A package's image holds constants that nothing opens: Cairo.jl's deprecated names of its libraries are their paths here. So
+    # the path of a library in an artifact that the bundle holds is not refused, as it is in a trimmed program.
+    filter!(((l, _),) -> !any(((dir, _),) -> startswith(l, dir * "/"), uses.artifacts), uses.libraries)
     return _write_bundle(dirname(dirname(out)), relpath(out, dirname(dirname(out))), uses, Sys.which("strip"), _quick_processor()) do tmp
         dir = mkpath(joinpath(tmp, "share", "julia", "quick"))
         cp(over, joinpath(dir, "image.so"); follow_symlinks = true)
