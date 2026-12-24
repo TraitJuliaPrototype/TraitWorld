@@ -45,3 +45,93 @@ end
     Core.eval(Main, Meta.parse("__tw_noprompt_main(args::Vector{String}) = 0"))
     @test_throws ArgumentError make_executable(Main.__tw_noprompt_main, "x")
 end
+
+# `bundle = true`: what goes into a bundle and what is refused. The programs here are C's, linked by `cc`, that hold what
+# Julia's image holds: the path of an `Artifacts.toml`, an artifact's hash, the names of the libraries. A Julia program's
+# bundle runs in `experiments/implementation/gates/n270_a_program_to_give_away.jl`.
+if Sys.islinux() && Sys.WORD_SIZE == 64 && Sys.which("cc") !== nothing
+    @testset "a bundle's place" begin
+        d = mktempdir()
+        @test TraitWorld._product_path(joinpath(d, "p"), :exe, false) == joinpath(d, "p")
+        @test TraitWorld._product_path(joinpath(d, "p"), :exe, true) == joinpath(d, "p", "bin", "p")
+        @test TraitWorld._product_path(joinpath(d, "p/"), :lib, true) == joinpath(d, "p", "lib", "p.so")
+        @test TraitWorld._product_path(joinpath(d, "p.so"), :lib, true) == joinpath(d, "p.so", "lib", "p.so")
+        write(joinpath(d, "file"), "x")
+        @test_throws ArgumentError TraitWorld._product_path(joinpath(d, "file"), :exe, true)
+        @test_throws ArgumentError TraitWorld._product_path(d, :exe, true)          # a directory with other files is not replaced
+        @test_throws ArgumentError TraitWorld._product_path(d, :exe, false)
+    end
+
+    @testset "a bundle: what the program names is in it, or refused by name" begin
+        d = mktempdir()
+        depot = joinpath(d, "depot"); pkg = mkpath(joinpath(d, "pkgs", "Small_jll"))
+        write(joinpath(pkg, "Project.toml"), "name = \"Small_jll\"\n")
+        hash(i) = string(i; base = 16, pad = 2)^20
+        toml(entries...) = write(joinpath(pkg, "Artifacts.toml"), join("[[$n]]\ngit-tree-sha1 = \"$(hash(h))\"\nlazy = $lazy\n" for (n, h, lazy) in entries))
+        clib(path, name, flags...) = (mkpath(dirname(path)); run(pipeline(`cc -shared -Wl,-soname,$name $(collect(String, flags)) -o $path -x c -`; stdin = IOBuffer("int $(first(split(name, '.')))(void) { return 1; }"))))
+        # an artifact as a JLL package's: a library that needs another one of it, a link, a data file, and what serves building only
+        a = mkpath(joinpath(depot, "artifacts", hash(0xa1)))
+        clib(joinpath(a, "lib", "libtwo.so.1"), "libtwo.so.1")
+        symlink("libtwo.so.1", joinpath(a, "lib", "libtwo.so"))
+        clib(joinpath(a, "lib", "libone.so"), "libone.so", "-Wl,--no-as-needed", "-L$(joinpath(a, "lib"))", "-ltwo", "-Wl,--enable-new-dtags", "-Wl,-rpath,\$ORIGIN")
+        foreach(f -> write(joinpath(mkpath(joinpath(a, dirname(f))), basename(f)), "x"), ("share/small/table.dat", "include/one.h", "lib/libone.a", "share/doc/one.txt"))
+        b = mkpath(joinpath(depot, "artifacts", hash(0xb2)))
+        clib(joinpath(d, "gone", "libgone.so"), "libgone.so")
+        clib(joinpath(b, "lib", "libthree.so"), "libthree.so", "-Wl,--no-as-needed", "-L$(joinpath(d, "gone"))", "-lgone")
+
+        # the bundle of a program that holds these texts, hashes and names of `ccall`'s libraries; its error's text where it is refused
+        function bundled(texts...; hashes = (), ccalls = ())
+            src = join(vcat(["const char t$i[] = $(repr(t));" for (i, t) in enumerate(texts)],
+                            ["const unsigned char h$i[20] = {$(join(fill(h, 20), ','))};" for (i, h) in enumerate(hashes)],
+                            ["void *c$i asm(\"ccalllib_$(replace(c, "." => "DOT."))$(i)23\"); const char n$i[] = \"$c\";" for (i, c) in enumerate(ccalls)],
+                            ["int main(void) { return 0; }"]), "\n")
+            prog = joinpath(d, "prog")
+            run(pipeline(`cc -o $prog -x c -`; stdin = IOBuffer(src)))
+            old = copy(DEPOT_PATH)
+            try
+                pushfirst!(empty!(DEPOT_PATH), depot)
+                return dirname(dirname(TraitWorld._make_bundle(prog, joinpath(d, "out", "bin", "prog"), "cc")))
+            catch e
+                e isa BuildError || rethrow()
+                @test !any(startswith(".bundle-"), readdir(d))
+                return e.log
+            finally
+                append!(empty!(DEPOT_PATH), old)
+            end
+        end
+        table = joinpath(pkg, "Artifacts.toml")
+
+        toml(("Small", 0xa1, false))
+        out = bundled(table, "libmpfr.so.6"; hashes = [0xa1])
+        @test success(`$(joinpath(out, "bin", "prog"))`)
+        lib = joinpath(out, "lib")
+        private = isfile(joinpath(lib, "libjulia-internal.so.$(VERSION.major).$(VERSION.minor)")) ? lib : joinpath(lib, "julia")
+        @test isfile(joinpath(private, "libmpfr.so.6")) && isfile(joinpath(private, "libgmp.so.10"))      # named, and needed by it
+        @test !isfile(joinpath(private, "libblastrampoline.so.5"))                                        # named by nothing
+        @test !any(contains(r"libLLVM|libjulia-codegen"), readdir(private))
+        art = joinpath(out, "share", "julia", "artifacts", hash(0xa1))
+        @test isfile(joinpath(art, "share", "small", "table.dat")) && readlink(joinpath(art, "lib", "libtwo.so")) == "libtwo.so.1"
+        @test !ispath(joinpath(art, "include")) && !ispath(joinpath(art, "lib", "libone.a")) && !ispath(joinpath(art, "share", "doc"))
+        # its own directory comes before `LD_LIBRARY_PATH`
+        one = TraitWorld._elf(read(joinpath(a, "lib", "libone.so")))
+        @test one.soname == "libone.so" && "libtwo.so.1" in one.needed && length(one.runpath) == 1
+        @test isempty(TraitWorld._elf(read(joinpath(art, "lib", "libone.so"))).runpath)
+        @test TraitWorld._product_path(out, :exe, true) == joinpath(out, "bin", "out")                     # an earlier bundle is replaced
+        @test bundled(table; hashes = [0xa1]) == out
+        write(joinpath(out, "bin", "result.csv"), "x")                                                     # not with somebody's file in it
+        @test_throws "holds bin/result.csv" TraitWorld._product_path(out, :exe, true)
+        rm(joinpath(out, "bin", "result.csv"))
+
+        @test contains(bundled("x"; ccalls = ["libnowhere.so.1"]), "library libnowhere.so.1, which prog needs")
+        @test contains(bundled("libopened.so.3"), "library libopened.so.3, which prog needs")
+        @test isdir(bundled("x"; ccalls = ["libmpfr.so.6"]))
+        mine = joinpath(d, "gone", "libgone.so")
+        @test contains(bundled(mine), "library $mine, which ")
+        toml(("Broken", 0xb2, false))
+        @test contains(bundled(table; hashes = [0xb2]), "library libgone.so, which libthree.so needs")
+        toml(("Small", 0xa1, false), ("Large", 0xc3, true))
+        @test contains(bundled(table; hashes = [0xc3]), "artifact Large of Small_jll, which is lazy and not installed here")
+        @test contains(bundled(table), "an artifact of Small_jll, which the program chooses when it runs (one of Large, Small)")
+        @test isdir(out)                                                                                   # a refused build leaves the earlier bundle
+    end
+end
