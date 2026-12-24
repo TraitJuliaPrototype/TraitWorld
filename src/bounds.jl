@@ -2648,6 +2648,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :fault, atype)
         return done(argtypes[2].val)
     end
+    # (a conversion of a container converts each item: stated for each, or a fault as at one value)
+    if kft === typeof(convert) && ft === kft && length(argtypes) == 3 && !julia_frame(st, sv) && (i = unstated_item(interp, st, sv, argtypes)) !== nothing
+        mark!(st, sv, :obligation)
+        fault!(st, sv, :nomethod, fm, Msg("no method for some type of the call: ", atype, " converts each item, ", i, stated_by(i)))
+        row!(st, sv, :fault, atype)
+        return done(target_of(argtypes[2]))
+    end
     if open && kft === typeof(convert) && converts_to_own(st, atype, argtypes)
         mark!(st, sv, :residual)
         fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
@@ -2852,6 +2859,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             fault!(st, sv, :notyet, fm, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at the declared result of ", atype))
             return done(Any)
         end
+    end
+    # (an item of an abstract container, `v[i]` at `v::AbstractVector{X}`: Julia infers none, the container's contract states it)
+    if drt === nothing && !open && own_frame(st, sv) && any(p -> of_abstract(st, p), u.parameters[2:end]) && !isconcretetype(widenconst(first(julia_rtx(st, atype, max_methods))))
+        drt = member_result(st, sv, kft, atype)
     end
     if drt !== nothing
         mark!(st, sv, :declared)
@@ -3138,12 +3149,26 @@ end
 # function's and Julia's, which no later package adds to. (Julia's says so of every array: named, as the call rests on it.)
 # So at a value of one of Julia's abstract types that the library declares a member with every type under it, `v[i]` at `v::AbstractVector{T}`:
 # no method is asked, for the type that has it is not known; the contract states it, and the call rests on it by name.
-of_abstract(st::State, @nospecialize(p)) = p isa DataType && isabstracttype(p) && p !== Any && !isstandin(st, p) && holds_standin(st, p) &&
-    is_julias(p.name.module) && !TW._istrait_type(p)
+is_open_container(@nospecialize(J)) = J isa DataType && isabstracttype(J) && J !== Any && !isempty(J.parameters) && is_julias(J.name.module) && !TW._istrait_type(J)
+of_abstract(st::State, @nospecialize(p)) = container_at(st, p) !== nothing
+# (the abstract container at a place: the type itself, or what a variable is bounded by, `P <: AbstractVector{T}`; the variables a bound
+# leaves open, `P <: AbstractVector{<:Floatable}`, are a stand-in each, the same at each question)
+function container_at(st::State, @nospecialize(p))
+    isstandin(st, p) || return is_open_container(p) && !Base.has_free_typevars(p) ? p : nothing
+    B = get(st.bound, p, nothing)
+    is_open_container(Base.unwrap_unionall(B)) || return nothing
+    B isa UnionAll || return B
+    F = narrow_to!(st, p, B)
+    return F isa DataType && F !== p ? supertype(F) : nothing
+end
 function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
     d = nothing
     for p in (Base.unwrap_unionall(atype)::DataType).parameters[2:end]
-        if !of_abstract(st, p)
+        A = container_at(st, p)
+        at = atype
+        if A !== nothing
+            A === p || (at = substitute(atype, IdDict{Any,Any}(p => A)); p = A)
+        else
             (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && other_package(st, p.name.module)) || continue
             asked!(st, :passed, TW._package_root(p.name.module))
             passed(p.name.module) || continue
@@ -3154,7 +3179,7 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
             es = Any[]
             CC.operation_entries!(es, kft, X, 0)
             for e in es
-                r = CC.operation_entry_result(e::Core.SimpleVector, atype)
+                r = CC.operation_entry_result(e::Core.SimpleVector, at)
                 r === nothing && continue
                 is_julias(m.module) && fault!(st, sv, :residual, m.module, Msg("rests on ", p, " being a member of ", X, " as every such type is, at ", atype); residual = true)
                 d = d === nothing ? r : ask_meet(st, d, r)
@@ -3204,6 +3229,64 @@ function declared_splits(interp::BoundsInterp, st::State, sv, @nospecialize(kft)
         d = Union{d, widenconst(r)}
     end
     return d
+end
+# **The conversion of a container is one of each item** (`Vector{T}` to `Vector{Int}`; a tuple, a named tuple, a dictionary, a set): the first
+# that no method takes at every type, no declaration states and that is not of a value to its own type, as a call's type; else `nothing`.
+target_of(@nospecialize(a)) = a isa Const ? (a.val isa Type ? a.val : Any) : (T = widenconst(a); T isa DataType && T.name === Type.body.name && !(T.parameters[1] isa TypeVar) ? T.parameters[1] : Any)
+function unstated_item(interp::BoundsInterp, st::State, sv, argtypes::Vector{Any})
+    T, S = target_of(argtypes[2]), widenconst(argtypes[3])
+    (T isa DataType && !Base.has_free_typevars(T) && !isstandin(st, T)) || return nothing
+    for U in (S isa Union ? Base.uniontypes(S) : Any[S])
+        i = _unstated_item(interp, st, sv, T, U, 0)
+        i === nothing || return i
+    end
+    return nothing
+end
+function _unstated_item(interp::BoundsInterp, st::State, sv, T::DataType, @nospecialize(S), depth::Int)
+    (depth > 4 || S === Union{} || ask_below(st, S, T)) && return nothing
+    for (t, s) in item_types(T, S), u in Base.uniontypes(open_vars(s))
+        ask_below(st, u, t) && continue
+        if t isa DataType && !isempty(item_types(t, u))
+            i = _unstated_item(interp, st, sv, t, u, depth + 1)
+            i === nothing || return i
+            continue
+        end
+        c = Tuple{typeof(convert), Type{t}, u}
+        if holds_standin(st, c)
+            ask_declared!(st, typeof(convert), c)
+            r = try CC.declared_operation_result(interp, Any[c.parameters...], c) catch; nothing end
+            r === nothing || continue
+        else
+            Base.isdispatchtuple(Tuple{u}) && taken(st, c) && continue
+        end
+        return c
+    end
+    return nothing
+end
+# (a tuple's places, a named tuple's with its names)
+function places_of(@nospecialize(T))
+    u = Base.unwrap_unionall(T)
+    u isa DataType || return nothing
+    names = ()
+    if u.name === Base.unwrap_unionall(NamedTuple).name
+        names, t = u.parameters
+        names isa Tuple || return nothing
+        u = Base.unwrap_unionall(t isa TypeVar ? t.ub : t)
+    end
+    (u isa DataType && u <: Tuple && !any(p -> p isa Core.TypeofVararg, u.parameters)) || return nothing
+    return names, Any[u.parameters...]
+end
+# the types of the items of two containers of one kind, place by place; none where they are not
+function item_types(T::DataType, @nospecialize(S))
+    out = Tuple{Any,Any}[]
+    if T <: AbstractArray ? S <: AbstractArray : T <: AbstractSet ? S <: AbstractSet : false
+        push!(out, (eltype(T), eltype(S)))
+    elseif T <: AbstractDict && S <: AbstractDict
+        push!(out, (keytype(T), keytype(S)), (valtype(T), valtype(S)))
+    elseif (a = places_of(T)) !== nothing && (b = places_of(S)) !== nothing && a[1] == b[1] && length(a[2]) == length(b[2])
+        append!(out, Tuple{Any,Any}[(x, open_vars(y)) for (x, y) in zip(a[2], b[2])])
+    end
+    return out
 end
 # A call of Julia's function at a union, where each split is an operation of the set of an open value, a call that a declared signature states, or
 # a call at types that hold none, which Julia's own inference answers; one at least the first. The union of the results, or `nothing`.

@@ -369,7 +369,9 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
         end
         push!(reqs, (e, s))
     end
-    if !within_some && !own && !isempty(es)
+    # (Julia declares a part of what its functions take, `copy(::AbstractArray)`: a declaration states that part, and a package's own method
+    # beside it, `Base.copy(x::Own)`, `Base.write(io::IO, x::Own)`, is one of an undeclared function)
+    if !within_some && !own && !isempty(es) && owner(_callee_module(f)) !== owner(Base)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
     end
     return out, reqs
