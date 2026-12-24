@@ -188,7 +188,7 @@ const _PROGRAM_ENTRY = Ref{Any}(nothing)
 function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
     keep = get(_CHECKS_KEPT, base, nothing)
     if keep === nothing
-        keep = CC.ClosedCheck(base; package = false, modular = false, kept = _kept_owner())
+        keep = CC.ClosedCheck(base; package = false, modular = false, kept = _KEEP_CHECKS[])
         CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
         return keep
     end
