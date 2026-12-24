@@ -325,6 +325,27 @@ nomethod_throw(x::Int) = x > 0 ? x : throw(ArgumentError("negative"))
     @test isfullytyped(fully_typed(nomethod_throw, (Int,)))
 end
 
+# A call that raises at the types and constants it is given, and that can return at others its method takes, is refused in the
+# program's own code (traits §14), with what it raises; a raise on purpose, and one that the function catches, are none
+struct RaisingPoint
+    x::Int
+    y::Int
+end
+raising_need(x::Int) = x > 0 ? x : throw(ArgumentError("a positive number"))
+raising_end(code) = code == 0 ? "ok" : exit(code)
+@testset "a call that can only raise" begin
+    for (f, text) in ((() -> RaisingPoint(1, 2).z, "`RaisingPoint(1, 2).z` raises FieldError: type RaisingPoint has no field `z`"),
+                      (() -> raising_need(-1), "`raising_need(-1)` raises ArgumentError: a positive number"),
+                      (() -> sqrt(-1.0), "`sqrt(-1.0)` raises DomainError with -1.0"), (() -> (1, 2)[3], "raises BoundsError"))
+        r = fully_typed(f, ())
+        @test !isfullytyped(r) && length(r.raising) == 1 && isempty(r.sites) && occursin(text, sprint(show, MIME"text/plain"(), r))
+    end
+    for f in (() -> error("todo"), () -> nomethod_throw(1), () -> raising_end(2), () -> (try raising_need(-1) catch; 0 end), () -> [1, 2][3])
+        @test isfullytyped(fully_typed(f, ()))
+    end
+    @test fully_typed(x -> x > 0 ? raising_need(-1) : x, (Int,)).raising[1].call == "raising_need(-1)"
+end
+
 # A package's check (traits §14): a trait with no member yet passes no code vacuously. An operation's call at it is
 # typed by its declared result, and the code after it is checked; a program's check takes the call as raising
 @trait Unmet begin

@@ -145,9 +145,10 @@ end
 
 # what a build refuses, in a line
 function _refused(r::FullyTypedReport)
-    what = isempty(r.sites) ? "" : _refused_count(r)
     m = length(r.nomethods)
-    return m == 0 ? what : string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known")
+    parts = [isempty(r.sites) ? "" : _refused_count(r), m == 0 ? "" : string(m, m == 1 ? " call has" : " calls have", " no method at the types known"),
+             isempty(r.raising) ? "" : _raising_count(r)]
+    return join(filter(!isempty, parts), ", and ")
 end
 # the driver's report of an error that leaves the program, checked with it (`_build_base` defines it)
 _beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
@@ -164,7 +165,7 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); b
     end
     what = _refused(r)
     # (the report without its head, which is the error's)
-    text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) ? 2 : 3)
+    text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) && !isempty(r.nomethods) ? 2 : 3)
     throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what", String(last(text))))
 end
 
@@ -204,6 +205,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     hasmethod(main, Tuple{Vector{String}}) ||
         throw(ArgumentError("make_executable takes a function with a method `main(args::Vector{String})`"))
     rt = Base.infer_return_type(main, Tuple{Vector{String}})
+    rt === Union{} && _check_before_build(main, (Vector{String},))     # (it never returns: where a call can only raise, that is why)
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)

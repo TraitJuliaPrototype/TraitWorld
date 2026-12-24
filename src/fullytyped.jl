@@ -66,6 +66,7 @@ struct FullyTypedReport
     asserted::Vector{String}  # the members by use whose result the build asserts within an operation's declaration (compiler §7.6)
     causes::Vector{Any}       # the causes of the refused calls (`sites`), each a `RefusalCause` with the calls it answers for
     by_name::Vector{Any}      # the exceptions the program prints by type and message, each with the call in its `showerror` that is refused
+    raising::Vector{Any}      # the calls of the program's own code that can only raise, each a `RaisingCall`
 end
 
 """
@@ -96,11 +97,14 @@ end
     isfullytyped(report; session = false) -> Bool
 
 Whether the code `fully_typed` checked is fully typed when closed: no call a closed build refuses, and no call that
-no method takes at the types it knows in code that answers for it (`nomethods`, rule 15). With `session = true`, fully typed in a session too: no call left to run time
+no method takes at the types it knows in code that answers for it (`nomethods`, rule 15), and no call of the program's own
+code that can only raise (`raising`). With `session = true`, fully typed in a session too: no call left to run time
 in a session either (traits §14).
 """
 isfullytyped(r::FullyTypedReport; session::Bool = false) =
-    isempty(r.sites) && isempty(r.nomethods) && (!session || isempty(r.session_sites))
+    _resolved(r) && isempty(r.raising) && (!session || isempty(r.session_sites))
+# (what a method's own mode asks: a call that can only raise raises there, as in any session)
+_resolved(r::FullyTypedReport) = isempty(r.sites) && isempty(r.nomethods)
 
 """
     fully_typed(f, argtypes; package = false) -> FullyTypedReport
@@ -110,7 +114,10 @@ resolve (traits §14, §16), each with its root cause through any number of laye
 method takes at the types they know (rule 15). Such a call is refused (`nomethods`) where its frame is in
 `@enforce_fully_typed` or is the program's own code (`f`'s method's module and its submodules), or where a call
 there can only raise because of it; reported (`nomethods_reported`) in `@warn_not_fully_typed`; counted elsewhere
-(`nomethods_elsewhere`, `nomethod_counts`). `f` is fully typed there exactly where the sites and the refused list
+(`nomethods_elsewhere`, `nomethod_counts`). A call of the program's own code that raises at the types and constants it is
+given, and that can return at others its method takes, is refused too (`raising`), with what it raises: a column that a
+table's schema lacks, a field that a struct lacks, `sqrt(-1.0)`. A raise on purpose is none: `error("…")`, `throw(e)`, a
+helper that only raises, a raise that the function itself catches. `f` is fully typed there exactly where these lists
 are empty: it then builds under `juliac --trim`, and the build refuses the calls listed. The check is the
 build's own, run in the session with every member the session has: a call on a value known only by its
 trait is resolved by the members. The report lists apart the calls a build resolves and a session leaves
@@ -165,13 +172,13 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     end
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
                                                String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[],
-                                               _causes_unread(q.sites), Any[])
+                                               _causes_unread(q.sites), Any[], Any[])
     sites, used, refusals, nm, asserted, pirates = got[1:6]
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
-                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME])
+                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10])
 end
 
 # The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
@@ -302,8 +309,9 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
-    keep.reader = (errors, parents, interp) -> _read_refusals(errors, parents, interp, q, program, pm, package, keep, world)
-    read, codes = try
+    keep.reader = (errors, parents, interp) -> (_read_refusals(errors, parents, interp, q, program, pm, package, keep, world),
+        package ? Any[] : _raising_calls(_reached_codes(keep, mi, world), pm, interp, world))
+    (read, raising), codes = try
         found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
         reached = _reached_codes(keep, mi, world)
         whole = true
@@ -312,7 +320,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
         package || _keep_program_check!(keep, sig, world, base, whole)
     end
     sites, used, refusals, nomethods, asserted, by_name, causes = read
-    return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes
+    return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes, raising
 end
 function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, keep, world::UInt)
     known = q.sites
@@ -1141,6 +1149,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
         isempty(r.sites) || print(io, "\n  ", _refused_count(r), ":")
         _show_causes(io, r)
         _show_nomethods(io, r.nomethods, " no method at the types known, and can only raise `MethodError` (refused):")
+        _show_raising(io, r)
         _show_counts(io, r)
         return nothing
     end
@@ -1222,6 +1231,10 @@ function _show_counts(io::IO, r::FullyTypedReport)
     isempty(r.asserted) || push!(parts, "$(length(r.asserted)) results asserted (`asserted`)")
     isempty(r.session_sites) || push!(parts, "$(length(r.session_sites)) dispatched in a session only (`session_sites`)")
     isempty(r.pirates) || push!(parts, "$(length(r.pirates)) at a pirate's method (`pirates`)")
+    if isempty(r.sites) && isempty(r.nomethods)
+        isempty(parts) || print(io, "\n\n  not refused: ", join(parts, ", "))
+        return nothing
+    end
     print(io, "\n\n  each refused call: `", _report_call(r), ".sites`")
     isempty(parts) || print(io, "; not refused: ", join(parts, ", "))
     return nothing
@@ -1246,6 +1259,7 @@ function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
 end
 Base.show(io::IO, r::FullyTypedReport) =
     print(io, isfullytyped(r) ? "FullyTypedReport(fully typed" : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
+          isempty(r.raising) ? "" : ", $(length(r.raising)) can only raise",
           isempty(r.nomethods_reported) ? "" : ", $(length(r.nomethods_reported)) reported",
           isempty(r.nomethods_elsewhere) ? "" : ", $(length(r.nomethods_elsewhere)) counted elsewhere", ")")
 
@@ -1289,7 +1303,7 @@ function _ft_error(mi::Core.MethodInstance)
         nothing
     end
     # (a "no method" reported in `@warn_not_fully_typed` code warns, in either mode: rule 15)
-    return r !== nothing && isfullytyped(r) && isempty(r.nomethods_reported) ? nothing : NotFullyTypedError(mi.specTypes, r)
+    return r !== nothing && _resolved(r) && isempty(r.nomethods_reported) ? nothing : NotFullyTypedError(mi.specTypes, r)
 end
 
 # **An entry its package's check passed, at declared types, does not stop a program:** what the compiler still leaves to run
