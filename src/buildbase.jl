@@ -8,25 +8,32 @@
 
 Base.Experimental.@MethodTable _BUILD_BASE
 
+# a setting the build makes of a function or a method (`_setting`)
+struct _BuildSetting
+    of::Any                             # a function's `TypeName`, or a `Method`
+    field::Symbol
+    value::Any
+end
 "What the session read of the build's replacements: the definitions laid over, and the statements left out."
 mutable struct BuildBase
     read::Bool
     files::Vector{String}
     replaced::Vector{Any}     # (module, definition)
     left_out::Vector{Any}     # (module, statement): what an overlay cannot hold
-    settings::Vector{Any}     # (TypeName, field, value): a function's setting the build makes (`max_args`), applied
-                              # for the check's duration (`_with_build_settings`)
+    settings::Vector{_BuildSetting}     # applied for the check's duration (`_with_build_settings`)
 end
-const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], Any[])
+const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], _BuildSetting[])
 
 # the files of replacements, beside the build script
 function _build_base_files()
     script = try _juliac_buildscript() catch; return String[] end
     return String[f for f in (joinpath(dirname(script), "juliac-trim-base.jl"),
-                              joinpath(dirname(script), "juliac-trim-stdlib.jl"), _BUILD_ERRORS) if isfile(f)]
+                              joinpath(dirname(script), "juliac-trim-stdlib.jl"), _BUILD_ERRORS, _BUILD_IO) if isfile(f)]
 end
 # the errors and the logging of a program built by this library: read by the check, and by the build after its own files
 const _BUILD_ERRORS = joinpath(@__DIR__, "build_errors.jl")
+# what a program prints of its values, and the lines it reads: the check reads it after the errors' file, which includes it in the build
+const _BUILD_IO = joinpath(@__DIR__, "build_io.jl")
 
 # The errors whose `showerror` the build cannot compile (traits §16): a program prints each by its type and its message,
 # as a method of the build's Base says. Decided by the program's check, in the world it read; definitions made after it
@@ -62,6 +69,13 @@ function _definition_name(@nospecialize(ex))
     return Meta.isexpr(sig, :call) ? sig.args[1] : nothing
 end
 
+# A definition as it is evaluated: of a function the files add, as it is written, for it replaces nothing; else laid over
+function _definition(mod::Module, @nospecialize(ex))
+    name = _definition_name(ex)
+    name isa Symbol && !isdefined(mod, name) && return ex
+    return Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@overlay")), LineNumberNode(0, :none), GlobalRef(@__MODULE__, :_BUILD_BASE), ex)
+end
+
 # one statement of the files, written for `mod`: a method's definition goes to the overlay table
 function _overlay_eval(mod::Module, @nospecialize(ex))
     st = _BUILD_BASE_STATE
@@ -71,21 +85,14 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
             _overlay_eval(mod, a)
         end
     elseif ex isa Expr && _is_overlay_definition(ex)
-        name = _definition_name(ex)
         try
-            if name isa Symbol && !isdefined(mod, name)
-                # a function the files add: it replaces nothing, and is defined as it is written
-                Core.eval(mod, ex)
-            else
-                Core.eval(mod, Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@overlay")), LineNumberNode(0, :none),
-                                    GlobalRef(@__MODULE__, :_BUILD_BASE), ex))
-            end
+            Core.eval(mod, _definition(mod, ex))
             push!(st.replaced, (mod, ex))
         catch
             push!(st.left_out, (mod, ex))
         end
-    elseif _setting(mod, ex) !== nothing
-        push!(st.settings, _setting(mod, ex))
+    elseif (setting = _setting(mod, ex)) !== nothing
+        push!(st.settings, setting)
         push!(st.replaced, (mod, ex))
     elseif _rebinding(mod, ex) !== nothing
         # `const f = g`, `g` a function the files add: the build's calls through the name `f` are calls of `g`.
@@ -105,16 +112,46 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
     return nothing
 end
 
-# `setfield!(typeof(f).name, :max_args, Int32(n), :monotonic)`: `(f's TypeName, :max_args, n)`, else `nothing`. The only
-# setting of a type the build script makes; it decides how many arguments of a varargs call are specialized
-function _setting(mod::Module, @nospecialize(ex))
+# `setfield!(typeof(f).name, :max_args, Int32(n), :monotonic)`: `(f's TypeName, :max_args, n)`, else `nothing`: how many
+# arguments of a varargs call are specialized. `setfield!(m, :nospecialize, Int32(0))`, `m` a method: `(m, :nospecialize, 0)`,
+# its arguments are specialized though it says `@nospecialize`. And `:declared`, a function's declared signatures (traits §10.4),
+# where Base has none and a build relies on them. The only settings the build's files make
+function _setting(mod::Module, @nospecialize(ex))::Union{Nothing,_BuildSetting}
     (Meta.isexpr(ex, :call) && length(ex.args) >= 4 && ex.args[1] === :setfield!) || return nothing
-    ex.args[3] == QuoteNode(:max_args) || return nothing
-    tn = try Core.eval(mod, ex.args[2]) catch; return nothing end
-    tn isa Core.TypeName || return nothing
+    q = ex.args[3]
+    fld = q isa QuoteNode ? q.value : nothing
+    (fld === :max_args || fld === :nospecialize || fld === :declared) || return nothing
+    x = try Core.eval(mod, ex.args[2]) catch; return nothing end
     v = try Core.eval(mod, ex.args[4]) catch; return nothing end
-    v isa Int32 || return nothing
-    return (tn, :max_args, v)
+    (fld === :nospecialize ? x isa Method : x isa Core.TypeName) || return nothing
+    (fld === :declared ? v isa Core.SimpleVector : v isa Int32) || return nothing
+    return _BuildSetting(x, fld::Symbol, v)
+end
+# what a setting's field holds, and a new value for it. (A function with no declared signature has an empty list)
+function _held(s::_BuildSetting)
+    x = s.of
+    x isa Method && return x.nospecialize
+    tn = x::Core.TypeName
+    s.field === :max_args && return getfield(tn, :max_args, :monotonic)
+    return isdefined(tn, :declared) ? getfield(tn, :declared, :monotonic)::Core.SimpleVector : Core.svec()
+end
+function _with_declared(new::Core.SimpleVector, held::Core.SimpleVector)
+    all = Any[x for x in new]
+    for x in held
+        any(y -> y === x, all) || push!(all, x)
+    end
+    return Core.svec(all...)
+end
+function _hold!(s::_BuildSetting, @nospecialize(v))
+    x = s.of
+    if x isa Method
+        setfield!(x, :nospecialize, v::Int32)
+    elseif s.field === :max_args
+        setfield!(x::Core.TypeName, :max_args, v::Int32, :monotonic)
+    else
+        setfield!(x::Core.TypeName, :declared, v::Core.SimpleVector, :monotonic)
+    end
+    return nothing
 end
 
 """
@@ -122,16 +159,19 @@ Run `f()` with the build's settings of functions applied (`max_args`, `_setting`
 whole process; each is restored after. The check's own inference reads them (traits §16).
 """
 function _with_build_settings(f)
-    st = _BUILD_BASE_STATE
-    old = Any[(tn, fld, getfield(tn, fld, :monotonic)) for (tn, fld, _) in st.settings]
+    settings = _BUILD_BASE_STATE.settings
+    old = Any[]
+    for s in settings
+        push!(old, _held(s))
+    end
     try
-        for (tn, fld, v) in st.settings
-            setfield!(tn, fld, v, :monotonic)
+        for s in settings
+            _hold!(s, s.field === :declared ? _with_declared(s.value::Core.SimpleVector, _held(s)::Core.SimpleVector) : s.value)
         end
         return f()
     finally
-        for (tn, fld, v) in old
-            setfield!(tn, fld, v, :monotonic)
+        for i in length(old):-1:1
+            _hold!(settings[i], old[i])
         end
     end
 end
@@ -150,13 +190,44 @@ function _rebinding(mod::Module, @nospecialize(ex))
     return (name, other)
 end
 
-# the library's own file holds only `@eval Mod begin … end`: each definition is laid over as it is read, with no `include`
-function _read_build_errors(file::String)
+# The library's own files hold only `@eval Mod begin … end`. Their statements are read and lowered when the library's image
+# is made, and a session's first check only evaluates them: `(module, statement, its lowered form)`, `nothing` for the form
+# of a statement `_overlay_eval` reads as it stands (a setting)
+function _lowered_statements(file::String)
+    out = Tuple{Module,Any,Any}[]
     for ex in Meta.parseall(read(file, String); filename = file).args
-        Meta.isexpr(ex, :macrocall) && _overlay_eval(Core.eval(Main, ex.args[3])::Module, ex.args[4])
+        Meta.isexpr(ex, :macrocall) || continue
+        mod = Core.eval(@__MODULE__, ex.args[3])::Module
+        for st in (Core.eval(@__MODULE__, Expr(:quote, ex.args[4]))::Expr).args
+            st isa Expr || continue
+            form = _is_overlay_definition(st) ? _definition(mod, st) : Meta.isexpr(st, :struct) ? st : nothing
+            push!(out, (mod, st, form === nothing ? nothing : Meta.lower(mod, form)))
+        end
+    end
+    return out
+end
+const _LOWERED = Dict{String,Vector{Tuple{Module,Any,Any}}}(_BUILD_ERRORS => _lowered_statements(_BUILD_ERRORS), _BUILD_IO => _lowered_statements(_BUILD_IO))
+foreach(include_dependency, (_BUILD_ERRORS, _BUILD_IO))
+function _read_build_errors(file::String)
+    st = _BUILD_BASE_STATE
+    for (mod, ex, form) in _LOWERED[file]
+        form === nothing && (_overlay_eval(mod, ex); continue)
+        try
+            Core.eval(mod, form)
+            push!(st.replaced, (mod, ex))
+        catch
+            push!(st.left_out, (mod, ex))
+        end
     end
     return nothing
 end
+
+# a statement of the build script's own files, for `include`: a definition is laid over
+struct _LaidOver <: Function
+    mod::Module
+end
+(l::_LaidOver)(@nospecialize(ex)) =
+    ex isa Expr && _is_overlay_definition(ex) ? Expr(:call, GlobalRef(@__MODULE__, :_overlay_eval), l.mod, QuoteNode(ex)) : ex
 
 """
 The overlay method table with the build's replacements of Base's methods, read from the build
@@ -170,15 +241,14 @@ function _build_base()
         st.read = true
         st.files = _build_base_files()
         for file in st.files
-            file == _BUILD_ERRORS && (_read_build_errors(file); continue)
+            file in (_BUILD_ERRORS, _BUILD_IO) && (_read_build_errors(file); continue)
             # the file's `@eval Mod begin … end` is this module's: it lays the definitions over
             M = Module(:BuildBase)
             ev = GlobalRef(@__MODULE__, :_overlay_eval)
             Core.eval(M, :(macro eval(mod, ex); Expr(:call, $ev, esc(mod), esc(Expr(:quote, ex))); end))
             Core.eval(M, :(macro eval(ex); Expr(:call, $ev, $M, esc(Expr(:quote, ex))); end))
-            mapexpr = ex -> (ex isa Expr && _is_overlay_definition(ex)) ? Expr(:call, ev, M, QuoteNode(ex)) : ex
             try
-                Base.invokelatest(Base.include, mapexpr, M, file)
+                Base.invokelatest(Base.include, _LaidOver(M), M, file)
             catch err
                 _runtime_site(() -> @warn "the build's replacements of Base could not be read; the fully typed check runs without them" file err)
             end
@@ -199,3 +269,19 @@ function build_base_report()
     st = _BUILD_BASE_STATE
     return (; files = copy(st.files), replaced = copy(st.replaced), left_out = copy(st.left_out))
 end
+
+# The files are read at a session's first check, never while an image is made: their reading is compiled here
+precompile(_build_base, ())
+precompile(_read_build_errors, (String,))
+precompile(_overlay_eval, (Module, Expr))
+precompile(_setting, (Module, Expr))
+precompile(_rebinding, (Module, Expr))
+precompile(_held, (_BuildSetting,))
+precompile(_hold!, (_BuildSetting, Int32))
+precompile(_hold!, (_BuildSetting, Core.SimpleVector))
+precompile(_with_declared, (Core.SimpleVector, Core.SimpleVector))
+precompile(Tuple{_LaidOver, Expr})
+precompile(Base.include, (_LaidOver, Module, String))
+precompile(Base.include_string, (_LaidOver, Module, String, String))
+precompile(Base.Experimental.overlay_def!, (GlobalRef, Any))
+precompile(Core.kwcall, (@NamedTuple{filename::String}, typeof(Meta.parseall), String))
