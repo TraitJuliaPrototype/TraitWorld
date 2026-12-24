@@ -45,6 +45,15 @@ end
     end
 end
 
-@testset "quick: the prepared image has the terminal's code, whoever asks" begin
-    @test any(contains("Base.TTY"), TW._stream_statements())
+# a check of a program does not depend on where this session reads and prints: here files, whose reads and prints are typed
+@testset "quick: the streams are those a process can have" begin
+    @eval Here fromstdin(args::Vector{String}) = (println(readline(stdin)); 0)
+    file = tempname()
+    sig = Tuple{typeof(Here.fromstdin),Vector{String}}
+    r, statements = redirect_stdio(stdin = devnull, stdout = file, stderr = file) do
+        beside = TW._beside_main()
+        TW.fully_typed_by_type(sig; beside), TW._quick_statements(Any[sig; beside])
+    end
+    @test !TW.isfullytyped(r)
+    @test any(contains("Base.TTY"), statements)
 end

@@ -370,7 +370,7 @@ function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundl
         # the check, in the session, while the process loads and compiles what `main` calls by its types
         statements = String[]
         try
-            sig, beside = Base.signature_type(main, (Vector{String},)), _error_report()
+            sig, beside = Base.signature_type(main, (Vector{String},)), _beside_main()
             r = fully_typed_by_type(sig; beside)
             statements = _quick_statements(Any[sig; beside])
         catch
@@ -415,7 +415,7 @@ const _LOADED_AT = Ref(0.0)
 _note_included(mod::Module, path::String) = (Base.moduleroot(mod) === Main && (_INCLUDED[path] = mtime(path)); nothing)
 function _quick_init!()
     _LOADED_AT[] = time()
-    any(f -> f === _note_included, Base.include_callbacks) || push!(Base.include_callbacks, _note_included)
+    _callback_once!(_note_included, false, Base.include_callbacks)
     return nothing
 end
 function _changed(loads::Vector{_Held}, files::Vector{String})
@@ -583,7 +583,7 @@ function _prepare(roots::Vector{Base.PkgId}, loaded::Vector{Module}, more::Strin
         foreach(d -> startswith(basename(d), key * ".new") && rm(d; recursive = true, force = true), readdir(_quick_dir(); join = true))
         tmp = mkpath(joinpath(_quick_dir(), string(key, ".new")))
         t = time()
-        n = _write_prepared(tmp, held, unique!(append!(_image_statements(), statements, _stream_statements())))
+        n = _write_prepared(tmp, held, unique!(append!(_image_statements(), statements)))
         _all_fresh(held) || (rm(tmp; recursive = true); println("a package changed while its image was written: not kept"); return nothing)
         _write_record(_Prepared(tmp, julia, roots, held))
         mv(tmp, dir)
@@ -617,17 +617,6 @@ function _image_statements()
         end
     end
     return out
-end
-
-# What printing reaches at each type of stream. The check of a program takes `stdout` as the session has it: at a prompt it
-# reaches how Julia reads what the terminal can do (1,500 instances), in a script it does not. The image is for both.
-function _stream_statements()
-    sigs = Any[Tuple{typeof(Base.get_have_color)}]
-    for S in _STREAMS, T in (String, Float64)
-        push!(sigs, Tuple{typeof(println),S,T})
-    end
-    fully_typed_by_type(sigs[1]; beside = sigs[2:end])
-    return _quick_statements(sigs)
 end
 
 function _write_prepared(tmp::String, held::Vector{_Held}, statements::Vector{String})
@@ -704,7 +693,7 @@ precompile(in!, (Tuple{Symbol,String,Symbol}, Set{Any}))
 precompile(_find_prepared, (Vector{Base.PkgId},))
 precompile(_image_process, (Base.PkgId, String, String, String, Vector{String}, String))
 precompile(_quick_statements, (Vector{Any},))
-precompile(_error_report, ())
+precompile(_beside_main, ())
 precompile(_instances, (Vector{Any}, UInt))
 precompile(_finish_image, (String,))
 precompile(_read_loaded, (String,))

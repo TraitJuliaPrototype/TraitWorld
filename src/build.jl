@@ -327,8 +327,10 @@ function _refused(r::FullyTypedReport)
     m = length(r.nomethods)
     return m == 0 ? what : string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known")
 end
-# the driver's report of an error that leaves the program, checked with it (`_build_base` defines it)
-_error_report() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
+# What a program holds beside `main`, checked with it: the driver's report of an error that leaves the program (`_build_base`
+# defines it), and the start, which gives `stdin`, `stdout` and `stderr` each type a process can have. (Without the start the
+# check would take them as this session has them: a file, a pipe or a terminal.)
+_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}, Tuple{typeof(Base.reinit_stdio)}])
 
 # A program builds exactly where its entry is fully typed (traits §14, §16): the build's check runs in
 # the session first, and a program that is not fully typed is refused here, with the report.
@@ -388,7 +390,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
         project == Base.active_project() || throw(ArgumentError("`quick = true` builds in the session's project"))
         return _make_quick(main, out, src; bundle, keep)
     end
-    r = _check_before_build(main, (Vector{String},); beside = _error_report())
+    r = _check_before_build(main, (Vector{String},); beside = _beside_main())
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
     dir = mktempdir(; cleanup = false)

@@ -199,8 +199,7 @@ end
 
 # `__init__` installs: run again, it adds no second callback or hint. Julia runs it where a process loads the library
 # and again where an output that process writes starts (compiler §10.1, the library's module).
-function _callback_once!(f, first::Bool = false)
-    cbs = Base.package_callbacks
+function _callback_once!(f, first::Bool = false, cbs::Vector{Any} = Base.package_callbacks)
     for i in 1:length(cbs)
         cbs[i] === f && return nothing
     end
