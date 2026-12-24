@@ -243,7 +243,7 @@ end
 @testset "the build's settings, for the check" begin
     if !isempty(TraitWorld.build_base_report().files)
         st = TraitWorld._BUILD_BASE_STATE
-        @test length(st.settings) == 11
+        @test count(s -> s.field === :max_args, st.settings) == 11
         tn = typeof(println).name
         before = getfield(tn, :max_args, :monotonic)
         during = TraitWorld._with_build_settings(() -> getfield(tn, :max_args, :monotonic))
