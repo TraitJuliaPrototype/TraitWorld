@@ -521,9 +521,10 @@ CC.isoverlayed(t::BoundsMT) = CC.isoverlayed(t.inner)
 CC.findsup(@nospecialize(sig::Type), t::BoundsMT) = CC.findsup(sig, t.inner)
 # the result of a call of Julia's that no method of the session takes and a replacement of the build does, else `nothing`
 # (`lookup` asks the session's methods alone)
-function replaced_result(interp::BoundsInterp, st::State, @nospecialize(sig))
+function replaced_result(interp::BoundsInterp, st::State, @nospecialize(sig); alone::Bool = false)       # (`alone`: by a replacement, not by Julia's method)
     r = CC.findall(sig, interp.mt.inner; limit = 1)
     (r === nothing || length(r.matches) != 1 || !(r.matches[1]::Core.MethodMatch).fully_covers) && return nothing
+    alone && !isdefined((r.matches[1]::Core.MethodMatch).method, :external_mt) && return nothing
     mi = CC.specialize_method(r.matches[1]::Core.MethodMatch)
     return Base.invoke_in_typeinf_world(CC.typeinf_type, NativeInterpreter(st.world), mi)
 end
@@ -2942,7 +2943,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     rt, exct, by = julia_known(st, atype, known, max_methods)
     # (the same of a call that Julia's method takes and raises in, a value that the replacements make given to it: `logging_error`)
     if rt === Union{} && is_julias(fm)
-        r = replaced_result(interp, st, atype)
+        r = replaced_result(interp, st, atype; alone = true)
         r === nothing || r === Union{} || return done(r)
     end
     split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
@@ -3465,7 +3466,7 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
             return clean(call)::CC.CallMeta
         end
         # (what the bound does not state is said of a reading that failed too, where the arguments are known there)
-        note_lacks!(st, sv, kft, Tuple{Any,Bool}[(l[1], l[2] && is_conversion(l[1])) for l in lacks_of(st, interp.owner, es) if (l[2] && is_conversion(l[1])) || farness(l[1])[1:2] == (0, 0)])
+        note_lacks!(st, sv, kft, Tuple{Any,Bool}[(l[1], l[2] && is_conversion(l[1])) for l in lacks_of(st, interp.owner, es) if (l[2] && is_conversion(l[1]) && !to_abstract(l[1])) || farness(l[1])[1:2] == (0, 0)])
         dropped!(st, es, from)
         resize!(cs, n)
         r = fallback(Msg("; read, ", innermost(f)))::CC.Future
@@ -3516,7 +3517,7 @@ function Base.print(io::IO, x::CallText)
 end
 function lack!(st::State, sv, @nospecialize(gen), @nospecialize(atype), none::Bool)
     names_open(st, atype) || return nothing
-    known_conversion(atype) && return add_lack!(frame_notes(st, sv).beyond, gen, true)
+    known_conversion(atype) && !to_abstract(atype) && return add_lack!(frame_notes(st, sv).beyond, gen, true)
     n = frame_notes(st, sv).lacks
     return add_lack!(n, gen, none && names_own(st, atype))
 end
@@ -3531,6 +3532,8 @@ function known_conversion(@nospecialize(sig))
         (isconcretetype(S) || S.name === Type.body.name)
 end
 is_conversion(@nospecialize(sig)) = (Base.unwrap_unionall(sig)::DataType).parameters[1] === typeof(convert)
+# (`convert(Real, x)`, an arm of Julia's code that the value's own type does not take: `sum`)
+to_abstract(@nospecialize(sig)) = (T = target_of((Base.unwrap_unionall(sig)::DataType).parameters[2]); T isa DataType && isabstracttype(T))
 # What a refused call of a conversion or of a number needs in the package's text: a bound that states it, or the call that converts
 function stated_by(@nospecialize(sig))
     ps = Any[(Base.unwrap_unionall(sig)::DataType).parameters...]
