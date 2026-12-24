@@ -50,6 +50,42 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
     return (inst, receiver, problems)
 end
 
+# **A type under one of Julia's abstract containers is held to what the library states of every such type**, at the end of its module in a
+# fully typed mode: `struct Vec{T} <: AbstractVector{T}` says that a `Vec` is read as any vector is, and code at a field `v::AbstractVector{T}`
+# rests on the family's membership alone (`@implement Indexable{T} AbstractVector{T}`). As a member's, each operation has a method within the
+# stated result; and one that can only raise there (`length` where `size` has no method) is none. A family is asked at a stand-in for each variable.
+function _check_container(@nospecialize(T), M::Module)
+    S = isconcretetype(T) ? T : _open_type(T)
+    (S isa DataType && isconcretetype(S)) || return nothing
+    problems = Tuple{Any,Vector{String}}[]
+    A = supertype(S)
+    while A !== Any
+        if Base.moduleroot(A.name.module) in (Base, Core) && (!isempty(A.parameters) || A === AbstractString)
+            for en in getfield(A.name, :memberships, :acquire)
+                getfield(en, :max_world, :acquire) == typemax(UInt64) || continue
+                X = getfield(en, :set).wrapper
+                (contract(X) === nothing || !(S <: X)) && continue
+                r = _member_instance_at(S, X)
+                r === nothing && continue
+                _, _, ps = check_member(bare(X), S; stated = r.inst, how = r.how)
+                for (c, env) in _contracts_of(r.inst), op in c.operations
+                    tt = op.hasdefault ? nothing : _call_types(c, op, env, S)
+                    (tt === nothing || _serving_method(op, tt) === nothing) && continue
+                    Base.infer_return_type(op.f, tt) === Union{} && push!(ps, "$(op.name) at $S can only raise: a method it calls is missing (`@code_warntype` shows which)")
+                end
+                isempty(ps) || push!(problems, (r.inst, unique!(ps)))
+            end
+        end
+        A = supertype(A)
+    end
+    isempty(problems) && return nothing
+    X, ps = problems[1]
+    err = ImplementError(X, T, vcat(ps, "every $(supertype(S)) is a member of $(bare(X)), and code that takes one rests on it: define what is missing, or give the type another supertype"))
+    _module_mode(M) == 2 && throw(err)
+    @warn sprint(showerror, err)
+    return nothing
+end
+
 # What a contract asks of one function's methods at a member beside their results, which the bounds check reads (`held!` in
 # bounds.jl: a method defined after the membership): one method serves each call the contract states, each equation that
 # reads the function gives the parameter the membership states, and what stands beside the contract agrees with it

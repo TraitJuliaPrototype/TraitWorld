@@ -729,6 +729,7 @@ end
 function _module_end_hook(m::Module)
     _end_pending_bounded(m)
     _end_implicit_declarations(m)
+    containers = Any[]                  # its own types under one of Julia's abstract containers
     for name in names(m; all = true)
         isdefined(m, name) || continue
         T = try getglobal(m, name) catch; continue end
@@ -740,6 +741,7 @@ function _module_end_hook(m::Module)
         while X !== Any && !istrait(X)
             X = supertype(X)
         end
+        X === Any && _module_mode(m) != 0 && !isabstracttype(S) && push!(containers, S.name.wrapper)
         X === Any && continue
         # a set whose contract no `@trait` declared (Base's `IO`, traits §9b): a declared subtype is a
         # member, as in Julia
@@ -764,6 +766,10 @@ function _module_end_hook(m::Module)
     _outside_the_image() do
         # a module restricted to a surface (traits §13): the names it uses outside it, at their lines
         haskey(_SURFACE, m) && _runtime_site(_surface_at_end, m)
+        # its containers, each held to what is stated of every type under Julia's abstract one (traits §5.10)
+        for T in containers
+            _runtime_site(_check_container, T, m)
+        end
         if _module_mode(m) != 0 || string(nameof(m)) in split(get(ENV, "JULIA_TW_PACKAGE_CHECK", ""), ',')
             _runtime_site(_package_check_at_end, m)
         else

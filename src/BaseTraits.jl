@@ -51,12 +51,16 @@ let N = Union{IntegerLike, FloatLike}
         for f in (/, max, min)
             kept(:((::$(typeof(f)))(n::Int, a::$K{<:FloatLike})), :($f(n, getfield(a, :object))))
         end
-        # beside a `Float64` (`0.5 * x`), and a number's `Float64`
+        # beside a `Float64` (`0.5 * x`), and a number's `Float64` or `Int`
         for f in (+, -, *, /, max, min, <, <=)
             kept(:((::$(typeof(f)))(a::$K{<:FloatLike}, x::Float64)), :($f(getfield(a, :object), x)))
             kept(:((::$(typeof(f)))(x::Float64, a::$K{<:FloatLike})), :($f(x, getfield(a, :object))))
         end
         kept(:((::Type{Float64})(a::$K{<:Floatable})), :($Float64(getfield(a, :object))))
+        # (a conversion to a type of its own meets no method of the identity's at a box, as one to any `T` does: traits T-198)
+        for (T, X) in ((Float64, Floatable), (Int, IntegerLike))
+            kept(:((::$(typeof(convert)))(::Type{$T}, a::$K{<:$X})), :($convert($T, getfield(a, :object))))
+        end
     end
 end
 # `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept

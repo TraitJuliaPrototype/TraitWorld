@@ -3545,13 +3545,17 @@ function stated_by(@nospecialize(sig))
     f = popfirst!(ps)
     any(p -> p isa Core.TypeofVararg, ps) && return ""
     of(@nospecialize(p)) = p isa DataType && p.name === Type.body.name ? p.parameters[1] : nothing
+    of_float(@nospecialize(p)) = p isa Union ? of_float(p.a) || of_float(p.b) : p isa TypeVar ? of_float(p.ub) : p isa Type && p !== Union{} && (TW.is_standin(p) || !isconcretetype(p)) && p <: Base.FloatLike
     if f === typeof(convert) && length(ps) == 2
         S = ps[2] isa TypeVar ? ps[2].ub : ps[2]
         T = of(ps[1])
-        T === Float64 && return "; write `Float64(x)`, which `x::T where {T <: Floatable}` states"
+        T === Float64 && return string("; write `Float64(x)`, which `x::T where {T <: Floatable}` states",
+                                       of_float(S) ? "; where a `T` stands beside a `Float64`, `0.5 * x`, `oftype(x, 0.5) * x` is a `T`" : "")
         T === Int && return "; write `Int(x)`, which `x::T where {T <: IntegerLike}` states"
         S === Int && return "; `T <: Arithmetic` states that a `T` takes an `Int`"
         S === Float64 && return "; `T <: FloatLike` states that a `T` takes a `Float64`"
+        # (a number beside a `Float64` where one of its own type is asked for)
+        of_float(T) && (of_float(S) || S isa Union && Float64 <: S) && return "; a `T` beside a `Float64`, `0.5 * x`, is a `T` or a `Float64`: write `oftype(x, 0.5) * x`, which is a `T`"
         return "; no declaration states this conversion: convert the value where both types are known, or take a value of the type"
     end
     of(f) === Float64 && length(ps) == 1 && return "; `T <: Floatable` states `Float64(x)`"
@@ -5226,6 +5230,11 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                     (drt === nothing || ask_below(st, rt, drt)) && continue
                     push!(n.faults, BoundsFault(:result, Msg("returns ", rt, ", outside the declared ", drt), m.module, m.file, Int(m.line)))
                 end
+                try
+                    in_parts!(st, n, m, sig, rt, native, owner, read, rests)
+                catch e
+                    push!(n.faults, BoundsFault(:notyet, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at a part the method has of a declared signature"), m.module, m.file, Int(m.line)))
+                end
                 v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
                                   append!(rests, st.loose), cs.sampled)
                 C.verdicts[(m, sig)] = v
@@ -5246,6 +5255,71 @@ end
 # and with the method in place the function keeps what else the contract asks of it: one method serves each call it states, its equations and
 # what stands beside it hold (`TW.function_problems`). At a type of another package's (or Julia's) family a caller
 # also knows the result of the method that serves the family, where the contract says less (the state of an iteration): it holds for this one too.
+# **A method is held to a declared signature it meets in a part of its own too** (rule 10, traits §6.8): `isempty(::Union{Vec{Int}, Own})`
+# serves the declared `isempty(::AbstractArray)::Bool` at a `Vec{Int}`. It is read at the part, whose result lies within the declared one there.
+# A part that holds only types nobody has is none (`TW._nobodys`), until a membership makes one: a question of the verdict's. And to what its
+# function means (`TW._owed_entry`): a conversion into `T` gives a `T`; a sum or a product of three values is within that of two at a time.
+# And to another package's method at a trait, where it takes a member (`TW._trait_entries`).
+function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospecialize(rt), native, owner, read::Vector{Method}, rests::Vector{Any})
+    is_kwcall(m) && return nothing
+    outside!(@nospecialize(r), @nospecialize(d), at...) = ask_below(st, r, d) || push!(n.faults, BoundsFault(:result, Msg("returns ", r, at..., d), m.module, m.file, Int(m.line)))
+    F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
+    for e in TW._entries_at(F)
+        e = e::Core.SimpleVector
+        s = typeintersect(m.sig, e[1])
+        (s === Union{} || m.sig <: e[1]) && continue
+        asked!(st, :nobodys, s)
+        TW._nobodys(s) && continue
+        cs = TW.check_signature(m; sig = s)
+        if cs.sig === nothing
+            push!(n.faults, BoundsFault(:notyet, Msg("not yet: the method at the part it has of the declared ", e[1]), m.module, m.file, Int(m.line)))
+            continue
+        end
+        r = result_at(st, m, cs.sig, cs.vars, native, owner, read, rests)
+        d = CC.declared_result_at(e[1], e[2], cs.sig)
+        outside!(r, d, " at ", cs.sig, ", a part of the declared ", e[1], ": outside its result ")
+    end
+    for e in TW._trait_entries(m, m.sig)
+        s = typeintersect(m.sig, (e::Core.SimpleVector)[1])
+        s === Union{} && continue
+        asked!(st, :nobodys, s)
+        TW._nobodys(s) && continue
+        cs = m.sig <: e[1] ? nothing : TW.check_signature(m; sig = s)
+        at = cs === nothing ? sig : cs.sig
+        at === nothing && continue
+        r = cs === nothing ? rt : result_at(st, m, at, cs.vars, native, owner, read, rests)
+        e = TW._owed_at(e, at, st.world)
+        outside!(r, CC.declared_result_at(e[1], e[2], at), " at a type of the trait of ", e[4], ", whose own method (", basename(string(e[5])), ":", e[6], ") its callers read: outside ")
+    end
+    TW._owes(F) || return nothing
+    e = TW._owed_entry(m.sig)
+    e === nothing && return nothing
+    if e[2] !== Any
+        outside!(rt, CC.declared_result_at(e[1], e[2], sig), ", and a conversion into a type gives one of its values: outside ")
+        return nothing
+    end
+    s = TW._at_three(sig)
+    s === nothing && return nothing
+    r = s === sig ? rt : result_at(st, m, s, TW.StandInVar[], native, owner, read, rests)
+    d = result_at(st, which(TW._chain, Tuple{Any,Any,Any,Any,Vararg{Any}}), TW._chain_sig(s), TW.StandInVar[], native, owner, read, rests)
+    d === Union{} || outside!(r, d, ", and a caller reads the call as that of two values at a time: outside ")
+    return nothing
+end
+# (the method's result at another signature, by the entry's check; what it reads is the verdict's)
+function result_at(st::State, m::Method, @nospecialize(sig), vars, native, owner, read::Vector{Method}, rests::Vector{Any})
+    register!(st, vars); register_all!(st, sig)
+    loose = copy(st.loose)
+    env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), sig, m.sig)::Core.SimpleVector
+    mi = CC.specialize_method(m, sig, env[2]::Core.SimpleVector)
+    haskey(st.notes, mi) && delete!(st.notes, mi)
+    empty!(st.pass); empty!(st.cands); st.sv = nothing
+    mtv = MTS[st.world]
+    fr = CC.typeinf_frame(BoundsInterp(native, st, BoundsMT(mtv, st), owner), mi, false)
+    reach_notes(st, mi, fr, owner, read, rests)
+    st.sv = nothing
+    prepend!(st.loose, loose)
+    return fr === nothing ? Any : widenconst(CC.ignorelimited(fr.result.result))
+end
 in_identity(xs::Vector{Any}, @nospecialize(x)) = (for y in xs; y === x && return true; end; false)
 function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospecialize(rt))
     ps = (Base.unwrap_unionall(sig)::DataType).parameters
@@ -5427,6 +5501,7 @@ function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt
     kind === :subtype && return a <: b
     kind === :meet && return typeintersect(a, b)
     kind === :signature && return check_signature_of(a::Method).sig
+    kind === :nobodys && return TW._nobodys(a)
     kind === :passed && return passed(a::Module)
     kind === :checked && return checked(a::Module)
     kind === :discharged && return discharged(a::Method)
