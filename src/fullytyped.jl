@@ -64,6 +64,8 @@ struct FullyTypedReport
     nomethods_reported::Vector{NoMethodSite}   # in code in `@warn_not_fully_typed`
     nomethods_elsewhere::Vector{NoMethodSite}  # in code of no mode that is not the program's: counted per owner
     asserted::Vector{String}  # the members by use whose result the build asserts within an operation's declaration (compiler §7.6)
+    causes::Vector{Any}       # the causes of the refused calls (`sites`), each a `RefusalCause` with the calls it answers for
+    by_name::Vector{Any}      # the exceptions the program prints by type and message, each with the call in its `showerror` that is refused
 end
 
 """
@@ -126,20 +128,30 @@ fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}); package::B
 # `verify_main` reads a whole program
 const _VERIFY_BOUND = 100_000
 
-function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false)
+# (`beside`: signatures a build compiles beside the program, for its driver)
+function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     _build_base()                                   # (read before the world is taken)
+    package || world !== nothing || _forget_by_name!()
+    latest = world === nothing
     world === nothing && (world = Base.get_world_counter())
     # the session's calls left to run time and their root causes, from the record of each inferred call (compiler §3.4)
     q = _record_sites(sig, world)
-    got = _build_sites(sig, world, q; package)
+    got = _build_sites(sig, world, q; package, beside)
+    # an error whose `showerror` the build cannot compile prints by its type and its message, and the check is asked again:
+    # each time for the errors the code below them hid
+    while latest && !package && got !== nothing && !isempty(got[8])
+        foreach(_print_by_name!, got[8])
+        got = _build_sites(sig, Base.get_world_counter(), q; package, beside)
+    end
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
-                                               String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[])
-    sites, used, refusals, nm, asserted, pirates = got
+                                               String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[],
+                                               _causes_unread(q.sites), Any[])
+    sites, used, refusals, nm, asserted, pirates = got[1:6]
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
-                            nm[1], package, nm[2], nm[3], asserted)
+                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME])
 end
 
 # The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
@@ -175,7 +187,11 @@ end
 const _PROGRAM_ENTRY = Ref{Any}(nothing)
 function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
     keep = get(_CHECKS_KEPT, base, nothing)
-    keep === nothing && return CC.ClosedCheck(base; package = false, modular = false)
+    if keep === nothing
+        keep = CC.ClosedCheck(base; package = false, modular = false)
+        CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
+        return keep
+    end
     keep = keep::CC.ClosedCheck
     delete!(_CHECKS_KEPT, base)
     _PROGRAM_ENTRY[] === sig && return keep
@@ -247,7 +263,7 @@ Returns the sites, the indices of the session's sites they name, the refusals' t
 lists, the asserted results, the calls that select a pirate's method (`_pirate_sites`) and the check's code the entry reaches;
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
-function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
+function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[])
     known = q.sites
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
@@ -266,7 +282,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
         _take_program_check!(sig, world, base)
     whole = false
     errors, parents, codes = try
-        found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep), CC.closed_check, Any[mi], world))
+        found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
         reached = _reached_codes(keep, mi, world)
         whole = true
         (found[1], found[2], reached)
@@ -275,6 +291,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
     end
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
+    places = Any[]                         # of each site: the statement and the calls above it, as written
     used = Set{Int}()
     refusals = String[]
     asserted = String[]
@@ -311,7 +328,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
             (f18, l18, c18) in seen && continue
             push!(seen, (f18, l18, c18))
             cause = String[why, string(e.desc, ": ", replace(call, r"\s+" => " "), " at ", file, ":", line)]
-            push!(sites, RuntimeSite(:instance, code, f18, l18, c18, cause))
+            push!(sites, RuntimeSite(:instance, code, f18, l18, c18, cause)); push!(places, ())
             # the session's sites on the way are this one's
             for (fmi, fpc) in _chain_places(e, parents)
                 k = get(q.at, (fmi, fpc), nothing)
@@ -349,7 +366,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
             x = known[k]
             (x.file, x.line, x.call) in seen && continue
             push!(seen, (x.file, x.line, x.call))
-            push!(sites, RuntimeSite(x.kind, x.code, x.file, x.line, x.call, x.cause))
+            push!(sites, RuntimeSite(x.kind, x.code, x.file, x.line, x.call, x.cause)); push!(places, _chain_places(e, parents))
             continue
         end
         kind = :build
@@ -361,9 +378,38 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
             push!(cause, "reached from $(f.func) at $(f.file):$(f.line)")
             length(cause) > 6 && break
         end
-        push!(sites, RuntimeSite(kind, code, file, line, call, cause))
+        push!(sites, RuntimeSite(kind, code, file, line, call, cause)); push!(places, _chain_places(e, parents))
     end
-    return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes
+    by_name = package || isempty(refusals) ? Any[] : _unprintable(errors, parents)
+    return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name,
+           _causes(sites, places, world, pm, keep)
+end
+_causes_unread(sites) = Any[_plain_cause(sites, Int[i]) for i in eachindex(sites)]
+function _instances(sigs::Vector{Any}, world::UInt)
+    out = Any[]
+    for s in sigs
+        ms = Base._methods_by_ftype(s, 1, world)
+        (ms isa Vector && length(ms) == 1) && push!(out, CC.specialize_method(ms[1]::Core.MethodMatch))
+    end
+    return out
+end
+# the exceptions whose `showerror` holds a refused call: of each, the nearest `showerror(io, e::T)` that reaches it, where
+# it does not print by name already
+function _unprintable(errors, parents)
+    out = Any[]
+    for (warn, e) in errors
+        (warn || !(e isa CC.TrimVerifier.CallMissing)) && continue
+        for (mi, _) in _chain_places(e, parents)
+            mi isa Core.MethodInstance || continue
+            ps = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
+            (length(ps) >= 3 && ps[1] === typeof(Base.showerror)) || continue
+            T = ps[3]
+            (T isa DataType && T <: Exception && isconcretetype(T)) || continue
+            any(x -> x[1] === T, _BY_NAME) || any(x -> x[1] === T, out) || push!(out, (T, sprint(show, e)))
+            break
+        end
+    end
+    return out
 end
 
 # the places in the code as written of a fault's statement and of the calls that reach it (the build's callers): each
@@ -405,6 +451,7 @@ function _pirate_sites(codes::Vector{Any}, world::UInt)
             T = sigx isa CC.CallSigBackedge ? sigx.sig : sigx isa Type ? sigx : e.specTypes
             _owned_or_julia(m) && continue
             definer = owner(m.module)
+            definer === (@__MODULE__) && continue          # (the library's own methods, of `Dynamic` and `compiled_for`: the design's)
             (_stakeholder(definer, T) || _no_pirate(m)) && continue
             file, line = _edge_place(ci, caller, e)
             any(p -> p.file === file && p.line == line, pirates) && continue
@@ -1064,18 +1111,11 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if isfullytyped(r)
         print(io, "fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
     else
-        n = length(r.sites)
         print(io, "not fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
-        n > 0 && print(io, "\n  ", n, n == 1 ? " call is" : " calls are", " left to run time, which a closed build refuses:")
-        for s in first(r.sites, 12)
-            print(io, "\n  ", s.file, ":", s.line, "  ", s.call)
-            for (k, c) in enumerate(s.cause)
-                print(io, "\n      ", k == 1 ? "" : "← ", c)
-            end
-            print(io, "\n      (", _KIND_HINT[s.kind], ")")
-        end
-        n > 12 && print(io, "\n  … ", n - 12, " more")
+        _show_causes(io, r)
         _show_nomethods(io, r.nomethods, " no method at the types known, and can only raise `MethodError` (refused):")
+        _show_counts(io, r)
+        return nothing
     end
     _show_nomethods(io, r.nomethods_reported, " no method at the types known, in code in `@warn_not_fully_typed` (reported):")
     if !isempty(r.nomethods_elsewhere)
@@ -1116,6 +1156,44 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     end
     r.complete || print(io, "\n  (the record's query stopped after $(_QUERY_BOUND) records, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
+# The refused calls by their causes (traits §14): each value that is not known, once, with the calls refused because of it
+function _show_causes(io::IO, r::FullyTypedReport)
+    n = length(r.sites)
+    n == 0 && return nothing
+    m = length(r.causes)
+    print(io, "\n  ", n, n == 1 ? " call is" : " calls are", " left to run time, which a closed build refuses, for ", m, m == 1 ? " cause:" : " causes:")
+    for c in first(r.causes, _CAUSES_SHOWN)
+        c = c::RefusalCause
+        print(io, "\n\n  ", _short_path(c.file), ":", c.line, "  `", c.what, "` ", c.why)
+        for f in c.repair
+            print(io, "\n      → ", f)
+        end
+        k = length(c.calls)
+        s = r.sites[c.calls[1]]
+        c.kind === :other && k == 1 && continue
+        print(io, "\n      ", k, k == 1 ? " call is" : " calls are", " refused because of it", k == 1 ? ": " : ", as ", "`", _short_call(s.call), "`")
+    end
+    m > _CAUSES_SHOWN && print(io, "\n\n  … ", m - _CAUSES_SHOWN, " more causes (`report.causes`)")
+    return nothing
+end
+const _CAUSES_SHOWN = 8
+_short_path(f::Symbol) = (s = String(f); isabspath(s) && startswith(s, homedir()) ? string("~", s[ncodeunits(homedir())+1:end]) : s)
+_short_call(s::String) = (t = replace(s, r"\s+" => " "); length(t) > 100 ? string(first(t, 97), "…") : t)
+# what else a refused report holds, a line each
+function _show_counts(io::IO, r::FullyTypedReport)
+    parts = String[]
+    isempty(r.nomethods_reported) || push!(parts, "$(length(r.nomethods_reported)) without a method in code in `@warn_not_fully_typed` (`nomethods_reported`)")
+    isempty(r.nomethods_elsewhere) || push!(parts, "$(length(r.nomethods_elsewhere)) without a method in other code (`nomethods_elsewhere`)")
+    isempty(r.asserted) || push!(parts, "$(length(r.asserted)) results asserted (`asserted`)")
+    isempty(r.session_sites) || push!(parts, "$(length(r.session_sites)) dispatched in a session only (`session_sites`)")
+    isempty(r.pirates) || push!(parts, "$(length(r.pirates)) at a pirate's method (`pirates`)")
+    print(io, "\n\n  each refused call: `fully_typed(…).sites`")
+    isempty(parts) || print(io, "; not refused: ", join(parts, ", "))
+    return nothing
+end
+# a refused call on one line, as the full list prints it
+Base.show(io::IO, s::RuntimeSite) = print(io, s.file, ":", s.line, "  ", replace(s.call, r"\s+" => " "), isempty(s.cause) ? "" : string("  ← ", join(s.cause, " ← ")))
+Base.show(io::IO, s::NoMethodSite) = print(io, s.file, ":", s.line, "  ", replace(s.call, r"\s+" => " "), isempty(s.cause) ? "" : string("  ← ", join(s.cause, " ← ")))
 function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
     m = length(xs)
     m > 0 || return

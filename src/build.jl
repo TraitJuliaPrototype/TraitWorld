@@ -265,6 +265,24 @@ _ref(s) = s[1] === :package ? join(string.(s[3]), ".") : "Main.$(s[3])"
 _program_line(ref::String, tt::String) =
     "isdefined(Base.Compiler, :trim_program!) && Base.Compiler.trim_program!(which($ref, $tt).module)"
 
+# a build's driver asks that the program's errors print (compiler §7.6), each error the check found unprintable by its name
+function _error_lines(by_name::Vector{Any})
+    lines = String["Base.Compiler.trim_errors!($(repr(_BUILD_ERRORS)))"]
+    for (T, _) in by_name
+        push!(lines, "Base.showerror(io::IO, e::$(_type_source(T))) = print(io, Base._built_name(e))")
+    end
+    return lines
+end
+# a type as an expression the build's process can read: each name from its package's module
+_module_source(m::Module) = m === Main ? "Main" : m === Core ? "Core" : m === Base ? "Base" :
+    Base.is_root_module(m) ? (id = Base.PkgId(m); "Base.loaded_modules[Base.PkgId(Base.UUID($(repr(string(id.uuid)))), $(repr(id.name)))]") :
+    string(_module_source(parentmodule(m)), ".", nameof(m))
+function _type_source(@nospecialize(T))
+    T isa DataType || return T isa Type ? string("(", T, ")") : T isa Symbol ? repr(T) : string(T)
+    s = string("getglobal(", _module_source(parentmodule(T)), ", ", repr(nameof(T)), ")")
+    return isempty(T.parameters) ? s : string(s, "{", join((_type_source(p) for p in T.parameters), ", "), "}")
+end
+
 function _run_build(driver::String, out::String, kind::Symbol; project, trim::Symbol, keep::Bool)
     dir = dirname(driver)
     obj = joinpath(dir, "program-o.a")
@@ -300,9 +318,14 @@ end
 
 # A program builds exactly where its entry is fully typed (traits §14, §16): the build's check runs in
 # the session first, and a program that is not fully typed is refused here, with the report.
-function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple))
-    r = fully_typed(f, argtypes)
-    isfullytyped(r) && return nothing
+function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); beside::Vector{Any} = Any[])
+    r = fully_typed_by_type(Base.signature_type(f, argtypes); beside)
+    if isfullytyped(r)
+        ts = Any[x[1] for x in r.by_name]
+        isempty(ts) || _runtime_site(() -> @warn string("the program prints ", join(ts, ", "), " by its type and message: ",
+            "its `showerror` is not fully typed (`fully_typed(showerror, (IO, ", ts[1], "))` says where)"))
+        return r
+    end
     n = length(r.sites)
     m = length(r.nomethods)
     what = n > 0 ? "a build refuses $n call$(n == 1 ? "" : "s") it cannot resolve" : ""
@@ -335,7 +358,8 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
-    _check_before_build(main, (Vector{String},))
+    _build_base()                      # (it defines the program's report of an error)
+    r = _check_before_build(main, (Vector{String},); beside = Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Exception}])
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
     dir = mktempdir(; cleanup = false)
@@ -344,13 +368,15 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
         foreach(l -> println(io, l), _load_lines([src]))
         # the program asks to be fully typed: its own code's calls that no method takes are refused (rule 15)
         println(io, _program_line(_ref(src), "Tuple{Vector{String}}"))
+        foreach(l -> println(io, l), _error_lines(r.by_name))
         # `juliac` builds `Main.main`, marked as the program's entry
         if src[1] !== :package && src[3] === :main
             println(io, "(@main)")
         else
-            println(io, "const __program_main = ", _ref(src))
-            println(io, "function (@main)(args::Vector{String})::Cint\n    r = __program_main(args)\n    return r === nothing ? Cint(0) : Cint(r)\nend")
+            println(io, "function (@main)(args::Vector{String})::Cint\n    r = $(_ref(src))(args)\n    return r === nothing ? Cint(0) : Cint(r)\nend")
         end
+        # the build script's call of the program: an error that leaves it prints as one line, and the program ends with 1
+        println(io, "__program(args::Vector{String}) = Base._built_main($(_ref(src)), args)")
     end
     return _run_build(driver, abspath(path), :exe; project, trim, keep)
 end
@@ -368,6 +394,7 @@ function make_library(functions, path::AbstractString; project = Base.active_pro
     _in_build() && return abspath(path)
     srcs = Any[]
     decls = String[]
+    by_name = Any[]
     for (f, sig) in functions
         R, A = sig
         A isa Tuple || throw(ArgumentError("$f => (R, (A...)): the argument types as a tuple"))
@@ -378,7 +405,7 @@ function make_library(functions, path::AbstractString; project = Base.active_pro
         rt = Base.infer_return_type(f, Tuple{A...})
         rt <: R || throw(ArgumentError("$f at $(Tuple{A...}) infers its result as $rt, declared $R"))
         s = _source_of(f, Tuple{A...}, session)
-        _check_before_build(f, A)
+        union!(by_name, _check_before_build(f, A).by_name)
         push!(srcs, s)
         name = string(s[1] === :package ? last(s[3]) : s[3])
         push!(decls, "Base._ccallable($(repr(name)), $R, Tuple{typeof($(_ref(s))), $(join(string.(A), ", "))$(isempty(A) ? "" : ",")})")
@@ -391,6 +418,7 @@ function make_library(functions, path::AbstractString; project = Base.active_pro
         for (s, (f, sig)) in zip(srcs, functions)
             println(io, _program_line(_ref(s), "Tuple{$(join(string.(sig[2]), ", "))$(length(sig[2]) == 1 ? "," : "")}"))
         end
+        foreach(l -> println(io, l), _error_lines(by_name))
         foreach(l -> println(io, l), decls)
     end
     return _run_build(driver, abspath(path), :lib; project, trim, keep)
