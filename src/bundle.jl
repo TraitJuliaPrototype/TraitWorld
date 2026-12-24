@@ -144,23 +144,22 @@ function _julia_library(b::_Bundle, name::String)
 end
 
 # A file into the bundle: a library without its debug information, with its own directory before `LD_LIBRARY_PATH`. The
-# libraries it needs are asked for.
+# libraries it needs are asked for. Gives the name it says of itself.
 function _add_file!(b::_Bundle, src::String, dest::String)
     mkpath(dirname(dest))
     cp(src, dest; follow_symlinks = true)
     chmod(dest, uperm(src) & 0x01 == 0x01 ? 0o755 : 0o644)
-    open(io -> read(io, 4), dest) == UInt8[0x7f, 'E', 'L', 'F'] || return nothing
+    open(io -> read(io, 4), dest) == UInt8[0x7f, 'E', 'L', 'F'] || return ""
     b.strip === nothing || success(pipeline(`$(b.strip) --strip-unneeded $dest`; stderr = devnull)) || cp(src, dest; force = true, follow_symlinks = true)
     bytes = read(dest)
     e = _elf(bytes)
-    e === nothing && return nothing
+    e === nothing && return ""
     if !isempty(e.runpath)
         open(io -> foreach(at -> (seek(io, at); write(io, htol(Int64(15)))), e.runpath), dest, "r+")
     end
     b.glibc = max(b.glibc, e.glibc)
-    union!(b.have, (basename(dest), e.soname))
     append!(b.asked, ((n, basename(src)) for n in e.needed))
-    return nothing
+    return e.soname
 end
 
 # this Julia's library `f`, at its place relative to `libjulia`; a link stays a link beside its file
@@ -197,7 +196,8 @@ function _add_artifact!(b::_Bundle, src::String, jll::Bool)
                 symlink(to, joinpath(dest, rel))
                 push!(b.have, name)
             else
-                _add_file!(b, f, joinpath(dest, rel))
+                # (a JLL package opens the libraries that its own needs first: they are found by the name they say)
+                push!(b.have, name, _add_file!(b, f, joinpath(dest, rel)))
             end
         end
     end
@@ -270,11 +270,9 @@ function _make_bundle(product::String, out::String, cc)
         elf = _elf(image)
         b.glibc = elf.glibc
         append!(b.asked, ((l, name) for l in elf.needed))
-        # the libraries of the standard library's JLL packages, each opened by its name
-        for dir in (b.libdir, joinpath(b.libdir, "julia")), f in (isdir(dir) ? readdir(dir) : String[])
-            contains(f, ".so") && f in texts && _add_julia_library!(b, joinpath(dir, f))
-        end
-        for l in _ccall_libraries(texts)
+        # the libraries it opens by name: this Julia's, or one that an artifact below must hold
+        opens = String[t for t in texts if contains(t, r"^lib[\w.+-]+\.so(\.\d+)*$")]
+        for l in sort!(append!(opens, _ccall_libraries(texts)))
             f = something(_julia_library(b, l), _julia_library(b, l * ".so"), Some(nothing))
             f === nothing ? push!(b.asked, (l, name)) : _add_julia_library!(b, f)
         end

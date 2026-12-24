@@ -119,6 +119,7 @@ if Sys.islinux() && Sys.WORD_SIZE == 64 && Sys.which("cc") !== nothing
         @test bundled(table; hashes = [0xa1]) == out                                                       # an earlier bundle is replaced
 
         @test contains(bundled("x"; ccalls = ["libnowhere.so.1"]), "library libnowhere.so.1, which prog needs")
+        @test contains(bundled("libopened.so.3"), "library libopened.so.3, which prog needs")
         @test isdir(bundled("x"; ccalls = ["libmpfr.so.6"]))
         mine = joinpath(d, "gone", "libgone.so")
         @test contains(bundled(mine), "library $mine, which ")
