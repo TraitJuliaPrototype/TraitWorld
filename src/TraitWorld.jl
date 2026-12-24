@@ -74,6 +74,7 @@ include("checkinstance.jl")
 include("ahead.jl")
 include("build.jl")
 include("bundle.jl")
+include("quick.jl")
 include("buildbase.jl")
 include("standin.jl")
 include("surface.jl")
@@ -179,6 +180,8 @@ function __init__()
     _strict_init!()
     # the pirate's report (traits §12.2): by default, after a definition, a declaration and a load
     _report_init!()
+    # the files a session includes, for a quick build (traits §16)
+    _quick_init!()
     ccall(:jl_set_method_deletion_hook, Cvoid, (Any,), _deletion_hook)
     # a member's check instances (traits §5.10; compiler §10.2): the runtime keeps those that end, and calls back
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
@@ -196,8 +199,7 @@ end
 
 # `__init__` installs: run again, it adds no second callback or hint. Julia runs it where a process loads the library
 # and again where an output that process writes starts (compiler §10.1, the library's module).
-function _callback_once!(f, first::Bool = false)
-    cbs = Base.package_callbacks
+function _callback_once!(f, first::Bool = false, cbs::Vector{Any} = Base.package_callbacks)
     for i in 1:length(cbs)
         cbs[i] === f && return nothing
     end

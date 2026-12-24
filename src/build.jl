@@ -321,6 +321,17 @@ function _run_build(driver::String, out::String, kind::Symbol; project, trim::Sy
     return out
 end
 
+# what a build refuses, in a line
+function _refused(r::FullyTypedReport)
+    what = isempty(r.sites) ? "" : _refused_count(r)
+    m = length(r.nomethods)
+    return m == 0 ? what : string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known")
+end
+# What a program holds beside `main`, checked with it: the driver's report of an error that leaves the program (`_build_base`
+# defines it), and the start, which gives `stdin`, `stdout` and `stderr` each type a process can have. (Without the start the
+# check would take them as this session has them: a file, a pipe or a terminal.)
+_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}, Tuple{typeof(Base.reinit_stdio)}])
+
 # A program builds exactly where its entry is fully typed (traits §14, §16): the build's check runs in
 # the session first, and a program that is not fully typed is refused here, with the report.
 function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); beside::Vector{Any} = Any[])
@@ -331,16 +342,14 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); b
             "its `showerror` is not fully typed (`fully_typed(showerror, (IO, ", ts[1], "))` says where)"))
         return r
     end
-    m = length(r.nomethods)
-    what = isempty(r.sites) ? "" : _refused_count(r)
-    m > 0 && (what = string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known"))
+    what = _refused(r)
     # (the report without its head, which is the error's)
     text = split(sprint(show, MIME"text/plain"(), r), '\n'; limit = isempty(r.sites) ? 2 : 3)
     throw(BuildError("$(_callform(Tuple{Core.Typeof(f), argtypes...})) is not fully typed: $what", String(last(text))))
 end
 
 """
-    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false) -> path
+    make_executable(main, path; project = Base.active_project(), trim = :safe, keep = false, bundle = false, quick = false) -> path
 
 Write an executable of `main(args::Vector{String})` at `path` (traits §16), by `juliac --trim`. The
 build is closed: generic code at traits is compiled for the members the program declares. A program
@@ -359,9 +368,16 @@ every library and artifact it uses, found by relative paths. It runs where there
 same architecture, with the glibc the build names or a later one. The system's fonts are not in it. What the
 program uses and the bundle cannot hold (a library of the system, an artifact chosen only when the program
 runs) is refused with its name. Without `bundle` the program runs only with this Julia and this depot.
+
+With `quick = true` the program is written in a second or two and not trimmed: a build for the work. `path` is a script
+that starts this Julia on the program's image (in `path.quick/`) and on one image of all its packages. The first quick
+build has that image written in the background, to `quick/` in the depot; it is some 300 MB, three are kept, and
+deleting the directory is safe. A program that is not fully typed is built too, with a warning, for Julia's compiler
+is there when it runs. No C compiler is needed. `trim` has no meaning then, and `project` is the session's.
 """
 function make_executable(@nospecialize(main), path::AbstractString; project = Base.active_project(),
-                         trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false)
+                         trim::Symbol = :safe, keep::Bool = false, session = nothing, bundle::Bool = false,
+                         quick::Bool = false)
     _in_build() && return abspath(path)
     out = _product_path(path, :exe, bundle)
     hasmethod(main, Tuple{Vector{String}}) ||
@@ -370,8 +386,11 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
     rt <: Union{Integer,Nothing} && rt !== Union{} ||
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
-    _build_base()                      # (it defines the program's report of an error)
-    r = _check_before_build(main, (Vector{String},); beside = Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
+    if quick
+        project == Base.active_project() || throw(ArgumentError("`quick = true` builds in the session's project"))
+        return _make_quick(main, out, src; bundle, keep)
+    end
+    r = _check_before_build(main, (Vector{String},); beside = _beside_main())
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
     dir = mktempdir(; cleanup = false)
@@ -391,7 +410,9 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
         # the build script's call of the program: an error that leaves it prints as one line, and the program ends with 1
         println(io, "__program(args::Vector{String}) = Base._built_main($(_ref(src)), args)")
     end
-    return _run_build(driver, out, :exe; project, trim, keep, bundle)
+    _run_build(driver, out, :exe; project, trim, keep, bundle)
+    bundle || _remove_files_beside(out)              # a quick program's, whose place this one takes
+    return out
 end
 
 """
