@@ -464,7 +464,7 @@ function _call_text(sv, st::Expr, at::Int, depth::Int)
 end
 
 _type_text(@nospecialize(T)) = (s = _tstr(T); length(s) > 160 ? string(first(s, 157), "…") : s)
-_kind_text(@nospecialize(T)) = (T = CC.widenconst(T); T === Any ? "`Any`" : string(T isa Union ? "one of " : "a ", "`", _type_text(T), "`"))
+_kind_text(@nospecialize(T)) = (T = CC.widenconst(T); T === Any ? "`Any`" : (t = _type_text(T); string(T isa Union ? "one of " : first(t) in "AEIOU" ? "an " : "a ", "`", t, "`")))
 
 # the places of a method's code as written, as the reports name them
 function _place_of(mi::Core.MethodInstance, sv, pc::Int)
@@ -547,8 +547,9 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
                             ": the build branches over at most $(CC.MAX_CLOSED_SPLITS)"),
                             String["hold it as a `Dynamic{$(_type_text(T))}`, or give it a concrete type"], calls)
     end
+    field = _field_of(sv, r)
     why = r.kind === :set ? string("is ", _kind_text(T), ", known only by its trait") :
-          r.kind === :field ? string("is ", _kind_text(T), ", as the field is declared") :
+          r.kind === :field ? string("is ", _kind_text(T), ": ", field === nothing ? "the field" : string("field `", field[2], "` of `", field[1].name.name, "`"), " is declared so") :
           r.kind === :element ? string("is ", _kind_text(T), ": its container may hold any") :
           r.kind === :assertion ? string("is ", _kind_text(T), ": no concrete type") :
           r.kind === :caught ? string("is ", _kind_text(T)) :
@@ -565,6 +566,11 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
         push!(fix, "pass values that hold none: `collect(skipmissing($may))`, or `Float64.($may)` where the missing ones are left out already")
     end
     text = r.kind === :caught || startswith(what, "[… ") || what == "…" ? nothing : what
+    if field !== nothing && _own_code(parentmodule(field[1]), tr.own)
+        N = field[1].name.name
+        push!(fix, T === Any || !(T isa DataType || T isa UnionAll) ? "declare the field with the type it holds, or with a parameter: `struct $N{T}; $(field[2])::T; end`" :
+                   "declare the field with a concrete type, or with a parameter: `struct $N{T <: $(_type_text(T))}; $(field[2])::T; end`")
+    end
     if _is_map(sv, r)
         push!(fix, "write a comprehension, whose element type is what the function returns: `[f(x) for x in xs]`")
     elseif may !== nothing
@@ -578,6 +584,14 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
         push!(fix, text === nothing ? "assert the type it must have, `x::T`" : "write `$text::T`, with `T` the type it must have")
     end
     return RefusalCause(r.kind, file, line, what, why, fix, calls)
+end
+# the struct and the field a value is read from
+function _field_of(sv, r::_Root)
+    (r.kind === :field && r.x isa Core.SSAValue) || return nothing
+    st = _statement(sv, r.x.id)
+    Meta.isexpr(st, :call) && length(st.args) >= 3 || return nothing
+    S, n = CC.widenconst(_operand_type(sv, st.args[2])), _operand_value(sv, st.args[3])
+    return S isa DataType && n isa Symbol && !(S <: Tuple) ? (S, n) : nothing
 end
 function _assigned_name(sv, @nospecialize(x))
     x isa Core.SSAValue || return nothing

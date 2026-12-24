@@ -281,9 +281,10 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
         _take_program_check!(sig, world, base)
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
-    reader = (errors, parents, interp) -> _read_refusals(errors, parents, interp, q, program, pm, package, keep, world)
+    # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
+    keep.reader = (errors, parents, interp) -> _read_refusals(errors, parents, interp, q, program, pm, package, keep, world)
     read, codes = try
-        found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, _CheckOptions((keep, reader, _instances(beside, world))), CC.closed_check, Any[mi], world))
+        found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
         reached = _reached_codes(keep, mi, world)
         whole = true
         (found[5], reached)
@@ -293,8 +294,6 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     sites, used, refusals, nomethods, asserted, by_name, causes = read
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes
 end
-# (one type for every reader: its method of the compiler is in the library's image)
-const _CheckOptions = NamedTuple{(:keep, :reader, :beside),Tuple{CC.ClosedCheck,Any,Vector{Any}}}
 function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, keep, world::UInt)
     known = q.sites
     sites = RuntimeSite[]
