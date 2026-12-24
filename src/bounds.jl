@@ -2724,7 +2724,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     given = first_given(st, kft, argtypes)
     if given === nothing && !isconcretetype(widenconst(rt)) && rt !== Union{}
         d = member_result(st, sv, kft, atype)
-        d === nothing || return done(d)
+        d === nothing || return done(both_results(st, d, open_vars(widenconst(rt))))
     end
     q = OpenCall(interp, st, sv, kft, fm, atype, gen, argtypes, max_methods, ms, known, rt, exct, by, given, quiet)
     given === nothing && (isconcretetype(widenconst(rt)) || rt === Union{}) && !tests_union(argtypes, rt) &&
@@ -2754,6 +2754,14 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
     end
     d === nothing || row!(st, sv, :declared, atype)
     return d
+end
+# The contract's result `d` and Julia's own at the bound, `rt`: each holds at every run that returns, so the call has the narrower (the contract
+# of `iterate` states no type of the state; the method's `Int` is Julia's). Julia's is in variables and `d` in stand-ins, and a stand-in lies
+# under no part of a union that bounds it: where the meet loses what the two share at the bound, the contract's result stands.
+function both_results(st::State, @nospecialize(d), @nospecialize(rt))
+    I = ask_meet(st, d, rt)
+    at(T) = holds_standin(st, T) ? first(generalize(st, T)) : T
+    return I !== Union{} && ask_below(st, ask_meet(st, at(d), rt), at(I)) ? I : d
 end
 # (each trait the type is a member of, at its parameters, by a membership of its own package's or of Julia's)
 function memberships(st::State, p::DataType)
