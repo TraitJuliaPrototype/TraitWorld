@@ -3,12 +3,15 @@
 # `Vector{Callable{A, S}}`) passed on to code compiled for its own type has the call that passes it checked against
 # the type inferred for it; so does an operation's call whose result its members' check does not reach (a further
 # argument declared abstract), passed on to code compiled for the member. The check of a `Callable`'s result is the
-# box's: "in Callable", with its addition for `Nothing`. A box checks where it is called; a wrapper is the function.
+# box's: "in Callable"; at `Callable{A, Nothing}` there is none, and the result is dropped. A box checks where it is called; a wrapper is the function.
 using TraitWorld, Test
 
 const CB = Callable{Tuple{Float64}, Bool}
 const CF = Callable{Tuple{Float64}, Float64}
 const CN = Callable{Tuple{Float64}, Nothing}
+const CU = Callable{Tuple{Float64}, Union{Nothing, Int}}
+foreffect(f::CN, x) = f(x)
+@noinline nint(t, x) = (r = t(x); r isa Int && error("an Int"); r)
 apply1(t, x) = t(x)
 @noinline lvl2(t, x) = apply1(t, x)
 struct Holder{T}; t::T; end
@@ -43,11 +46,19 @@ callable_error(f) = try f(); nothing catch e; e isa TypeError && e.func === :Cal
     end
     # a constant read from the instance at the signature is not taken: the function's own answer
     @test (isb(vb[1], 2.0) ? "yes" : "no") == "no"
-    # the addition for `Nothing`, at the direct call and at a call that passes the function on
+    # at `Nothing` the function is called for its effect, and its result dropped: at the direct call, at a call that
+    # passes the function on, in a box and in a wrapper where a method states the signature
     vn = CN[x -> 1]
-    for f in (() -> vn[1](2.0), () -> apply1(vn[1], 2.0))
+    # (in compiled code: at the prompt `vn[1]` is the function, and the call its own)
+    for f in (() -> vn[1](2.0), () -> apply1(vn[1], 2.0), () -> lvl2(vn[1], 2.0))
+        @test f() === nothing
+    end
+    @test foreffect(x -> 1, 2.0) === nothing && foreffect(compiled_for(x -> 1), 2.0) === nothing && Dynamic{CN}(x -> 1)(2.0) === nothing
+    # (told by the signature, not by the type a use has narrowed the result to)
+    vu = CU[x -> "a", x -> 1]
+    for f in (() -> vu[1](2.0), () -> nint(vu[1], 2.0), () -> apply1(vu[1], 2.0))
         e = callable_error(f)
-        @test e isa TypeError && occursin("end the function with `nothing`", sprint(showerror, e))
+        @test e isa TypeError && e.got === "a"
     end
     # a function that keeps its contract passes, as before
     @test map(t -> t(2.0), CF[x -> 2x]) == [4.0] && all(t -> t(2.0), CB[x -> x > 1])

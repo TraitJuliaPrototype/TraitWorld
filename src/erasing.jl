@@ -230,24 +230,30 @@ function _wrapper_entry(atypes, katypes, ktvars, loc, code::Core.CodeInfo, pos, 
     va = katypes[end] isa Core.TypeofVararg
     fargs = Any[(va && j == n) ? Expr(:..., names[j - 1]) : names[j - 1] for j in 2:n]
     vnames = Symbol[Symbol("#sp", j) for j in 1:length(ktvars)]
-    vs = TypeVar[v for v in ktvars if any(w -> w === v, _free_vars(X))]
-    Xexpr = if isempty(vs)
-        QuoteNode(X)
-    else
-        UA = X
+    # (a type of the signature as the entry's body names it, at its static parameters)
+    function named(T)
+        vs = TypeVar[v for v in ktvars if any(w -> w === v, _free_vars(T))]
+        isempty(vs) && return QuoteNode(T)
+        UA = T
         for v in reverse(vs)
             UA = UnionAll(v, UA)
         end
-        Expr(:call, GlobalRef(Core, :apply_type), QuoteNode(UA), Any[vnames[findfirst(w -> w === v, ktvars)] for v in vs]...)
+        return Expr(:call, GlobalRef(Core, :apply_type), QuoteNode(UA), Any[vnames[findfirst(w -> w === v, ktvars)] for v in vs]...)
     end
+    Xexpr = named(X)
     invsig = Tuple{katypes[2:end]...}
     for v in reverse(ktvars)
         any(w -> w === v, _free_vars(invsig)) && (invsig = UnionAll(v, invsig))
     end
+    # (where every signature states the result `Nothing` the wrapper goes on as one whose call returns `nothing`)
+    gargs, sigs = Any[fargs...], _signatures_of(X)
+    if all(s -> s[2] === Nothing && s[1] isa DataType, sigs)
+        foreach(s -> gargs[i - 1] = Expr(:call, GlobalRef(TraitWorld, :_for_effect), named(s[1]), gargs[i - 1]), sigs)
+    end
     body = Expr(:block, loc, Expr(:meta, :erasing_forwarder), Expr(:meta, :bounded, false),
                 Expr(:call, GlobalRef(TraitWorld, :_callable_entry_check), Xexpr,
                      Expr(:call, GlobalRef(Core, :getfield), names[i - 1], QuoteNode(:object)), Symbol("#self#"), Expr(:tuple, fargs...)),
-                Expr(:return, Expr(:call, GlobalRef(Core, :invoke), Symbol("#self#"), QuoteNode(invsig), fargs...)))
+                Expr(:return, Expr(:call, GlobalRef(Core, :invoke), Symbol("#self#"), QuoteNode(invsig), gargs...)))
     sig = Expr(:call, Symbol("#entry#"), fargs...)
     isempty(vnames) || (sig = Expr(:where, sig, vnames...))
     lowered = Meta.lower(mod, Expr(:function, sig, body))

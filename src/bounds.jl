@@ -519,6 +519,14 @@ CC.closed_modular_result(i::BoundsInterp, @nospecialize(atype), @nospecialize(rt
     CC.closed_modular_result(i.native, atype, rt, sv)
 CC.isoverlayed(t::BoundsMT) = CC.isoverlayed(t.inner)
 CC.findsup(@nospecialize(sig::Type), t::BoundsMT) = CC.findsup(sig, t.inner)
+# the result of a call of Julia's that no method of the session takes and a replacement of the build does, else `nothing`
+# (`lookup` asks the session's methods alone)
+function replaced_result(interp::BoundsInterp, st::State, @nospecialize(sig))
+    r = CC.findall(sig, interp.mt.inner; limit = 1)
+    (r === nothing || length(r.matches) != 1 || !(r.matches[1]::Core.MethodMatch).fully_covers) && return nothing
+    mi = CC.specialize_method(r.matches[1]::Core.MethodMatch)
+    return Base.invoke_in_typeinf_world(CC.typeinf_type, NativeInterpreter(st.world), mi)
+end
 
 # Julia's lookup, kept across worlds as Julia keeps its own code: keyed by the signature's identity (egal, as Julia's
 # type caches are), valid from the world it was made in until the method table invalidates it. Its validity is an
@@ -599,7 +607,12 @@ function _gen(st::State, @nospecialize(T), vars, depth)
         isdefined(T, :N) && holds_standin(st, T.N) && return _cutvar(vars)
         return isdefined(T, :N) ? Vararg{_gen(st, T.T, vars, depth + 1), T.N} : Vararg{_gen(st, T.T, vars, depth + 1)}
     elseif T isa UnionAll
-        (holds_standin(st, T.var.ub) || holds_standin(st, T.var.lb)) && return _cutvar(vars)
+        holds_standin(st, T.var.lb) && return _cutvar(vars)
+        # (`NamedTuple{(:n,), <:Tuple{Union{Nothing, S}}}`, a keyword's value: its variable under the bound generalized)
+        if holds_standin(st, T.var.ub)
+            w = TypeVar(T.var.name, _gen(st, T.var.ub, vars, depth + 1))
+            return UnionAll(w, _gen(st, T{w}, vars, depth + 1))
+        end
         return UnionAll(T.var, _gen(st, T.body, vars, depth + 1))
     elseif T isa DataType
         ps = Any[_gen(st, p, vars, depth + 1) for p in T.parameters]
@@ -719,6 +732,78 @@ function open_vars(@nospecialize(T))
     end
     return T
 end
+# **A method that names one variable at two places takes the call where the two types are one.** `same(::Tag{T}, ::Tag{T})`
+# at `(Tag{S1}, Tag{S2})` runs where the stand-ins stand for the same type: its arm is read there, at one of them (under the
+# narrower bound). So is a method that asks for one type where the call names a variable: `Dict{K, Any}` at
+# `Dict{String, Union{Nothing, S}}` runs where `S` is `Any`. `sub`: what each stand-in is there. `nothing`: the method takes
+# no type under the bounds; `false`: these rules do not say.
+function one_type_each!(st::State, sub::IdDict{Any,Any}, ps, m::Method)
+    vals = IdDict{Any,Any}()
+    known = true
+    for i in 2:length(ps)
+        p, q = ps[i], place_type(m, i)
+        r = same_type!(st, sub, vals, p, Base.unwrap_unionall(q), true)
+        r === nothing && return nothing
+        known &= r
+    end
+    return known
+end
+at_sub(sub::IdDict{Any,Any}, @nospecialize(t)) = isempty(sub) ? t : substitute(t, sub)
+# the call's type `a` at a place `b` of the method, a type in the method's variables: `top`: `a` may be below it
+function same_type!(st::State, sub::IdDict{Any,Any}, vals::IdDict{Any,Any}, @nospecialize(a), @nospecialize(b), top::Bool = false, d::Int = 0)
+    d > 16 && return false
+    a = at_sub(sub, a)
+    if b isa TypeVar
+        haskey(vals, b) && return same_type!(st, sub, vals, a, at_sub(sub, vals[b]), false, d + 1)
+        (a isa Type && !Base.has_free_typevars(a)) || !(a isa Type || a isa TypeVar) || return false
+        vals[b] = a
+        return true
+    end
+    (a isa Type && b isa Type) || return a === b ? true : (a isa Type || b isa Type || a isa TypeVar) ? false : nothing
+    a === b && return true
+    if a isa DataType && b isa DataType && a.name === b.name && !isstandin(st, a) && !isstandin(st, b) && a.name !== Tuple.name
+        length(a.parameters) == length(b.parameters) || return false
+        known = true
+        for (x, y) in zip(a.parameters, b.parameters)
+            r = same_type!(st, sub, vals, x, y, false, d + 1)
+            r === nothing && return nothing
+            known &= r
+        end
+        return known
+    end
+    top && return !Base.has_free_typevars(b) && ask_below(st, a, b)
+    (Base.has_free_typevars(a) || Base.has_free_typevars(b)) && return false
+    isstandin(st, a) && return stands_for!(st, sub, a, b)
+    isstandin(st, b) && return stands_for!(st, sub, b, a)
+    # (a union that names a stand-in is the type where the stand-in is the rest of it)
+    if a isa Union && !holds_standin(st, b)
+        us = Base.uniontypes(a)
+        Ss = Any[u for u in us if holds_standin(st, u)]
+        (length(Ss) == 1 && isstandin(st, Ss[1])) || return false
+        rest = Any[u for u in us if u !== Ss[1]]
+        for u in rest; ask_below(st, u, b) || return nothing; end
+        X = b isa Union ? Union{Any[u for u in Base.uniontypes(b) if !(u in rest)]...} : b
+        return X === Union{} ? false : stands_for!(st, sub, Ss[1], X)
+    end
+    b isa Union && holds_standin(st, b) && return same_type!(st, sub, vals, b, a, false, d + 1)
+    return a isa DataType && b isa DataType && a.name !== b.name ? nothing : a == b
+end
+function stands_for!(st::State, sub::IdDict{Any,Any}, @nospecialize(S), @nospecialize(X))
+    if isstandin(st, X)
+        if ask_below(st, bound_of(st, S), bound_of(st, X))
+            S, X = X, S
+        elseif !ask_below(st, bound_of(st, X), bound_of(st, S))
+            return ask_meet(st, bound_of(st, S), bound_of(st, X)) === Union{} ? nothing : false
+        end
+    elseif holds_standin(st, X)
+        return false
+    elseif !ask_below(st, X, bound_of(st, S))
+        return nothing
+    end
+    for k in collect(keys(sub)); sub[k] = substitute(sub[k], IdDict{Any,Any}(S => X)); end
+    sub[S] = X
+    return true
+end
 function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     u = Base.unwrap_unionall(sig)
     u isa DataType || return nothing, "a call's type that is no tuple"
@@ -785,7 +870,14 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
                                          Msg("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
         sub[S] = v
     end
-    isempty(sub) && isempty(alts) && return Any[sig], ""
+    if isempty(sub) && isempty(alts)
+        # (each place alone takes every type under the bound, and yet the stand-ins are none of the method's: it asks for
+        # one type at two places, or for one the generalization says nothing of)
+        ask_meet(st, sig, m.sig) === Union{} || return Any[sig], ""
+        r = one_type_each!(st, sub, ps, m)
+        r === nothing && return nothing, ""
+        (r && !isempty(sub)) || return Any[sig], ""
+    end
     outs = Any[]
     for c in Iterators.product((a[2] for a in alts)...)
         foreach((a, X) -> sub[a[1]] = X, alts, c)
@@ -921,6 +1013,15 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
                 one = chk isa Vector && !ambiguous(chk) && length(chk) == 1 ? (chk[1]::Core.MethodMatch).method : nothing
                 # (at types that hold no stand-in, another method of the split takes the call: it is that method's arm)
                 one !== nothing && one !== m && !holds_standin(st, spec) && any(x -> (x::Core.MethodMatch).method === one, matches(G)) && continue
+                # (a place whose type is not one known type, `Fix2{typeof(isequal), <:Any}`: the method takes a part of it, and
+                # the arm is that part. What takes the rest is another arm, or nothing covers the call)
+                if one !== m
+                    part = ask_meet(st, spec, m.sig)
+                    if part isa DataType && part !== spec
+                        chk = ask_lookup(st, part, 4)
+                        chk isa Vector && !ambiguous(chk) && length(chk) == 1 && (chk[1]::Core.MethodMatch).method === m && ((spec, one) = (part, m))
+                    end
+                end
                 one === m ||
                     fault!(st, sv, :dispatch, fm, Msg("at ", spec, " dispatch does not choose ", m.sig, " (an ambiguity or another method)"))
             end
@@ -1674,7 +1775,9 @@ function outside_signature!(st::State, sv, @nospecialize(Z), argtypes::Vector{An
     As = Any[A for (A, _) in TW._signatures_of(Z) if A isa Type && !Base.has_free_typevars(A)]
     isempty(As) && return nothing
     T, G = CC.argtypes_to_type(argtypes[2:end]), CC.argtypes_to_type(gargs[2:end])
-    any(A -> ask_below(st, T, A) || ask_below(st, G, A), As) && return nothing
+    for A in As
+        (ask_below(st, T, A) || ask_below(st, G, A)) && return nothing
+    end
     return fault!(st, sv, :nomethod, nothing, Msg("a call outside its Callable's signature ", length(As) == 1 ? As[1] : Tuple(As), ": ", CC.argtypes_to_type(argtypes)))
 end
 function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo::CC.ArgInfo, si::CC.StmtInfo,
@@ -1768,6 +1871,10 @@ function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), argi
         mark!(st, sv, :test)
         c = CC.abstract_call_builtin(interp, ===, CC.ArgInfo(arginfo.fargs, Any[Const(===), argtypes[2], argtypes[3]]), sv)
         return done(c isa CC.Conditional ? CC.Conditional(c.slot, c.elsetype, c.thentype) : c isa Const ? Const(!c.val) : Bool)
+    elseif f === (!) && la == 2 && (c = argtypes[2]; c isa CC.Conditional || (c isa Const && c.val isa Bool))
+        # (`!isnothing(x)`: what the test told, the other way round)
+        mark!(st, sv, :test)
+        return done(c isa Const ? Const(!c.val) : CC.Conditional(c.slot, c.elsetype, c.thentype))
     elseif f === Core.:(>:) && la == 3
         # (Julia's `>:` is `<:` with its arguments swapped: the table's `<:`)
         mark!(st, sv, :test)
@@ -1924,12 +2031,15 @@ function reach_of(ci::Core.CodeInstance)
             push!(seen, x)
             mi = x isa Core.CodeInstance ? CC.get_ci_mi(x) : x::Core.MethodInstance
             m = mi.def
-            if m isa Method && !is_julias(m.module)
+            # (a membership the code rests on: an edge, and no call)
+            m isa Method && callee_type(m.sig) === typeof(Core.implements) && continue
+            if m isa Method && !julias_code(m)
                 any(y -> y === m, ms) || push!(ms, m)
                 push!(insts, mi)
                 push!(called, callee_type(mi.specTypes))
                 continue
             end
+            m isa Method && !is_julias(m.module) && push!(called, callee_type(mi.specTypes))     # (an implicit constructor: read here, and called)
             # (an instance where an edge names no code: a call inside a cycle, or one whose code Julia made since)
             c = x isa Core.CodeInstance ? x : owned_ci(mi, nothing)
             if c === nothing || !isdefined(c, :edges)
@@ -1941,10 +2051,10 @@ function reach_of(ci::Core.CodeInstance)
                 push!(work, c)
             end
         end
-        known && isempty(ms) && !lacks && foreach(x -> x isa Core.CodeInstance && push!(NO_REACH, x), seen)
+        known && isempty(called) && !lacks && foreach(x -> x isa Core.CodeInstance && push!(NO_REACH, x), seen)
         e = CC.decode_effects(ci.ipo_purity_bits)
         TRACE[] && trace(:reach, (CC.get_ci_mi(ci).specTypes, known, length(seen), called))
-        Reach(ms, insts, called, lacks ? lacks_through!(Tuple{Any,Bool}[], ci) : Tuple{Any,Bool}[], known && CC.is_nodyncall(e), CC.is_effect_free(e))
+        Reach(ms, insts, called, lacks ? lacks_through!(Tuple{Any,Bool}[], ci) : Tuple{Any,Bool}[], known && CC.is_nodyncall(e) && CC.is_nortsite(e), CC.is_effect_free(e))
     end
 end
 
@@ -1958,7 +2068,7 @@ function lacks_through!(lacks::Vector{Tuple{Any,Bool}}, ci::Core.CodeInstance)
         (x in seen || x in NO_REACH) && continue
         push!(seen, x)
         m = (x isa Core.CodeInstance ? CC.get_ci_mi(x) : x::Core.MethodInstance).def
-        m isa Method && !is_julias(m.module) && continue
+        m isa Method && !julias_code(m) && continue
         c = x isa Core.CodeInstance ? x : owned_ci(x, nothing)
         (c === nothing || !isdefined(c, :edges)) && continue
         taken_by_none!(lacks, c)
@@ -2027,9 +2137,40 @@ read_here(st::State, m::Method) = m in st.ms || read_by_check(m) ||
 
 # a method the library's macros wrote: a membership (`Core.implements`), a box's forwarder
 of_library(m::Method) = (Base.unwrap_unionall(m.sig)::DataType).parameters[1] === typeof(Core.implements) || is_forwarder(m)
+# **Julia's implicit constructors are Julia's code over the field types,** in whichever package the struct stands: they
+# convert each argument to its field's type and make the struct, so what a call of one rests on is those conversions, and
+# it is read at the call as Julia's code is. A constructor someone wrote is its owner's.
+julias_code(m::Method) = is_julias(m.module) || implicit_ctor(m)
+implicit_ctor(m::Method) = get!(() -> _implicit_ctor(m), IMPLICIT, m)
+const IMPLICIT = IdDict{Method,Bool}()
+# told by its body, which Julia makes from the type itself: a written one names its type through the module
+function _implicit_ctor(m::Method)
+    c = Base.unwrap_unionall((Base.unwrap_unionall(m.sig)::DataType).parameters[1])
+    (c isa DataType && c.name === Type.body.name && !isdefined(m, :generator)) || return false
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    self(x) = x === Core.SlotNumber(1) || (x isa Core.SSAValue && Meta.isexpr(code[x.id], :call) && code[x.id].args[1] == GlobalRef(Core, :apply_type) &&
+                                          code[x.id].args[2] isa Type)
+    made = false
+    for s in code
+        Meta.isexpr(s, :(=)) && (s = s.args[2])
+        s isa Union{Core.SlotNumber, Core.SSAValue, Core.GotoNode, Core.GotoIfNot, Core.ReturnNode} && continue
+        s isa Expr || return false
+        if s.head === :new
+            self(s.args[1]) || return false
+            made = true
+        elseif s.head === :call
+            f = s.args[1]
+            f == GlobalRef(Core, :fieldtype) ? (self(s.args[2]) || return false) :
+                f == GlobalRef(Core, :apply_type) || f == GlobalRef(Core, :isa) || f == GlobalRef(Base, :convert) || return false
+        elseif s.head !== :static_parameter
+            return false
+        end
+    end
+    return made
+end
 # One method a call runs, asked of its owner (`fm`: the owner of the called function; `by`: how the call reaches it)
 function owner_asks!(st::State, sv, @nospecialize(fm), @nospecialize(atype), m::Method, by = "")
-    (is_julias(m.module) || of_library(m)) && return true
+    (julias_code(m) || of_library(m)) && return true
     if within(m.module, st.root)
         read_here(st, m) && return true
         (Base.unwrap_unionall(atype)::DataType).parameters[1] isa Union &&
@@ -2068,7 +2209,10 @@ function answers_for_itself(st::State, @nospecialize(atype), m::Method, @nospeci
     P === TW._package_root(st.root) && return false
     fm = fn_module(ps[1] === typeof(Core.kwcall) && length(ps) >= 3 ? ps[3] : ps[1])
     fm isa Module && within(fm, P) && return false
-    return any(i -> names_other(ps[i], P, atype), 2:length(ps))
+    for i in 2:length(ps)
+        names_other(ps[i], P, atype) && return true
+    end
+    return false
 end
 function names_other(@nospecialize(t), P::Module, @nospecialize(atype), d::Int = 0)
     d > 8 && return false
@@ -2097,14 +2241,14 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     ok = true
     julias = false
     for m in ms
-        is_julias(m.module) && (julias = true; continue)
+        julias_code(m) && (julias = true; continue)
         open && answers_for_itself(st, atype, m, m.sig) && continue
         if !open && Base.isdispatchtuple(atype) && within(m.module, st.root) && !of_library(m) && !read_here(st, m)
             read_own!(st, sv, CC.specialize_method(mkmatch(atype, m, true))) && continue
         end
         ok &= owner_asks!(st, sv, fm, atype, m)
     end
-    rs = Reach[reach_of(ci) for ci in cis if is_julias((CC.get_ci_mi(ci).def::Method).module)]
+    rs = Reach[reach_of(ci) for ci in cis if julias_code(CC.get_ci_mi(ci).def::Method)]
     for r in rs, mi in r.insts
         m = mi.def::Method
         any(x -> x === m, ms) && continue
@@ -2120,7 +2264,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     given = Any[]
     for (i, a) in enumerate(argtypes)
         # (a method declared at this very type, `zero(::Type{Dual})`, was read at it, with whatever it calls the type at)
-        !julias && !(a isa Core.TypeofVararg) && all(m -> declared_at(m, i + 1, widenconst(a)), ms) && continue
+        !julias && !(a isa Core.TypeofVararg) && all_declared_at(ms, i + 1, widenconst(a)) && continue
         a isa Core.TypeofVararg || append!(given, given_code(st, widenconst(a)))
     end
     if kft isa DataType && is_julias(kft.name.module)
@@ -2135,7 +2279,8 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         end
         return nothing
     end
-    if open || length(rs) < count(m -> is_julias(m.module), ms) || !all(r -> r.complete, rs)
+    open || length(rs) < count(julias_code, ms) && librarys_code!(rs, st, atype)
+    if open || length(rs) < count(julias_code, ms) || !all(r -> r.complete, rs)
         fault!(st, sv, :notyet, fm, Msg("not yet: Julia's ", kft, " is given ", given[1], " and leaves a call to dispatch, so that it is not known what it runs (write its loop in the module's own code): ", atype))
         return nothing
     end
@@ -2149,6 +2294,25 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         return nothing
     end
     return nothing
+end
+# (the library's methods are compiled by facts: their code is made, and asked, under that policy)
+function librarys_code!(rs::Vector{Reach}, st::State, @nospecialize(atype))
+    ms = matches(ask_lookup(st, atype, 60))
+    ms isa Vector || return nothing
+    nat = NativeInterpreter(st.world)
+    for mm in ms
+        within((mm::Core.MethodMatch).method.module, TW) || continue
+        mi = CC.specialize_method(mm)
+        Base.invoke_in_typeinf_world(CC.infers_other_policy, nat, mi) || continue
+        ci = try Base.invoke_in_typeinf_world(CC.typeinf_ext, CC.policy_interp(nat), mi, CC.SOURCE_MODE_NOT_REQUIRED) catch; nothing end
+        ci isa Core.CodeInstance && push!(rs, reach_of(ci))
+    end
+    return nothing
+end
+# (loops here and where a type is asked about elsewhere: a closure that captures a type is compiled again for each)
+function all_declared_at(ms::Vector{Method}, i::Int, @nospecialize(t))
+    for m in ms; declared_at(m, i, t) || return false; end
+    return true
 end
 function declared_at(m::Method, i::Int, @nospecialize(t))
     ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
@@ -2286,12 +2450,104 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     st = interp.st
     prev = (st.allow_inner, st.reading)
     st.allow_inner = false; st.reading = nothing
-    call = try
-        call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...)
+    try
+        w = wrapping(st, func, arginfo.argtypes)
+        w === nothing || (mark!(st, sv, :machinery); st.sv = sv; row!(st, sv, :library, atype); return done(w, Union{}))
+        opened = open_wrappers(st, arginfo.argtypes, atype)
+        opened === nothing ||
+            return closed_over(call_rule(interp, func, CC.ArgInfo(nothing, opened), si, CC.argtypes_to_type(opened), sv, max_methods; kws...), interp, st, sv, arginfo.argtypes, opened)
+        return CC.Future{CC.CallMeta}(in_variables, call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...), interp, sv)
     finally
         st.allow_inner, st.reading = prev
     end
-    return CC.Future{CC.CallMeta}(in_variables, call, interp, sv)
+end
+# **The wrapper of a value known only by its trait** (`compiled_for(c)` at `c::Column`, a box of the check's) holds an object of
+# some type under the trait: `Compiled{T} where {T <: Column}`. A call given it runs at that one type, whichever it is: it is
+# read at `Compiled{S}`, `S` a stand-in under the trait, and what the call returns names the type no more (two such calls are
+# at two types). A wrapper of a box or a wrapper is its object's, so an open value's wrapper is told by its bound alone.
+const COMPILED = (Base.unwrap_unionall(Core.Compiled)::DataType).name
+is_wrapper(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === COMPILED)
+function wrapping(st::State, @nospecialize(f), argtypes::Vector{Any})
+    ((f === TW.compiled_for || f === Core.Compiled) && length(argtypes) == 2 && !(argtypes[2] isa Core.TypeofVararg)) || return nothing
+    t = widenconst(argtypes[2])
+    is_wrapper(t) && return t
+    X = is_box_type(t) ? t.parameters[1] : isstandin(st, t) ? st.bound[t] : (holds_standin(st, t) || known_by_set(st, t)) ? t : return nothing
+    (X isa TypeVar || X === Union{}) && return nothing
+    (isconcretetype(t) && !is_box_type(t) && !isstandin(st, t)) && return Core.Compiled{t}
+    return a_wrapper(X)
+end
+# (`Compiled{T} where {E, T <: Column{E}}`: Julia's membership of a wrapper's family is asked with the trait's parameters named)
+function a_wrapper(@nospecialize(X))
+    v = TypeVar(:T, Base.unwrap_unionall(X))
+    t = UnionAll(v, Core.Compiled{v})
+    vs = TypeVar[]
+    while X isa UnionAll; push!(vs, X.var); X = X.body; end
+    for w in reverse!(vs); t = UnionAll(w, t); end
+    return t
+end
+# the trait a wrapper's object is known by, where that is all its type says
+function wrapped_bound(@nospecialize(t))
+    (t isa UnionAll && is_wrapper(t)) || return nothing
+    v = (Base.unwrap_unionall(t)::DataType).parameters[1]
+    (v isa TypeVar && v.lb === Union{} && v.ub !== Any) || return nothing
+    X = v.ub
+    vs = TypeVar[]
+    while t isa UnionAll; t.var === v || push!(vs, t.var); t = t.body; end
+    for w in reverse!(vs); X = UnionAll(w, X); end
+    return representable(X) && !Base.has_free_typevars(X) ? X : nothing
+end
+function open_wrappers(st::State, argtypes::Vector{Any}, @nospecialize(atype))
+    out = argtypes
+    for i in 2:length(argtypes)
+        a = argtypes[i]
+        a isa Core.TypeofVararg && continue
+        X = wrapped_bound(widenconst(a))
+        X === nothing && continue
+        S = narrow_to!(st, (:wrapped, atype, i), X)
+        S === nothing && continue
+        st.bound[S] = supertype(S)
+        out === argtypes && (out = copy(argtypes))
+        out[i] = Core.Compiled{S}
+        trip_collect!(st, out[i], st.tabs.placed)
+    end
+    return out === argtypes ? nothing : out
+end
+# a call's result, the stand-ins the call was read at (those `opened` holds and `given` does not) each some type under its bound
+# the kept form (a box or a wrapper) a type is, or is the type of
+function kept_form(@nospecialize(t))
+    t isa DataType && t.name === Type.body.name && (t = t.parameters[1])
+    return t isa DataType && (t.name === COMPILED || t.name === DYNAMIC) ? t : nothing
+end
+holds_type(@nospecialize(t), @nospecialize(S)) = t === S || (t isa DataType && any(p -> holds_type(p, S), t.parameters))
+function closed_over(call::CC.Future, interp::BoundsInterp, st::State, sv, given::Vector{Any}, opened::Vector{Any})
+    mine, theirs = IdSet{Any}(), IdSet{Any}()
+    for (a, b) in zip(given, opened)
+        trip_collect!(st, a, theirs)
+        a === b && continue
+        trip_collect!(st, b, mine)
+        # (the trait's parameters there, a column's element type: the ones its stand-in was made under)
+        for S in collect(Any, mine); trip_collect!(st, supertype(S), mine); end
+    end
+    setdiff!(mine, theirs)
+    return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        call = in_variables(call, interp, sv)
+        sub = IdDict{Any,Any}()
+        vs = TypeVar[]
+        function var!(S)
+            haskey(sub, S) && return nothing
+            B = st.bound[S]
+            for Q in mine; Q !== S && holds_type(B, Q) && var!(Q); end
+            v = TypeVar(:T, substitute(B, sub))
+            push!(vs, v); sub[S] = v
+            return nothing
+        end
+        foreach(var!, mine)
+        t = widenconst(call.rt)
+        T = substitute(t, sub)
+        T === t && return call
+        for v in reverse!(vs); T = UnionAll(v, T); end
+        return CC.CallMeta(T, substitute(widenconst(call.exct), sub) === widenconst(call.exct) ? call.exct : Any, call.effects, call.info)
+    end
 end
 # An arm read at a type `X` in place of a stand-in `S` runs where `S` is `X`: a type of its result that is another arm's with
 # `X` for `S` is that type (`T[]`: Julia has a method of its own for `Any[]`, whose `Vector{Any}` is `Vector{T}` there).
@@ -2385,6 +2641,24 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :residual, atype)
         return done(argtypes[3], Union{})
     end
+    # (a field of a variable that a test narrowed: `field_read`)
+    if !open && kft === typeof(getproperty) && length(argtypes) == 3 && argtypes[2] isa CC.PartialStruct && argtypes[3] isa Const && reads_field(st, widenconst(argtypes[2]))
+        frt = CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
+        frt === Union{} || (mark!(st, sv, :obligation); row!(st, sv, :builtin, atype); return done(frt))
+    end
+    # a trait's equation asked of a kept form (`_kept_equation`, trait.jl): of a wrapper, it is asked of its object; of a box,
+    # it is the parameter's value at the box's trait instance (`eltype(c)` at `c::Column{T}` is `T`)
+    if open && length(argtypes) == 2 && (K = kept_form(widenconst(argtypes[2]))) !== nothing && kft isa DataType && isdefined(kft, :instance) &&
+       !within(fm, st.root) && TW._kept_answers(kft.instance)
+        W = K.parameters[1]
+        if K.name === COMPILED && isstandin(st, W)
+            b = widenconst(argtypes[2]) === K ? W : Type{W}
+            return CC.abstract_call_gf_by_type(interp, func, CC.ArgInfo(nothing, Any[argtypes[1], b]), si, Tuple{ft, b}, sv, max_methods)
+        elseif K.name === DYNAMIC && !Base.has_free_typevars(W)
+            v = Base.invoke_in_world(st.world, TW._equation_value, kft.instance, W)
+            v isa TW.NoEquation || (mark!(st, sv, :machinery); row!(st, sv, :library, atype); return done(Const(v), Union{}))
+        end
+    end
     # an operation's call at a value typed by its set is typed by the contract (the box forwards it, lowering §2; a
     # stand-in under the trait is a member): asked before the box's forwarder, which is never read for it, and before the
     # module's own methods, each of which is an entry (or a member's method, held to the contract) where the trait is the module's
@@ -2417,8 +2691,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             end
             newargs === argtypes && return dflt(arginfo, atype, read_si(si))
             # (the stand-ins this rule makes, kept: a result at no stand-in may hold them, and the tripwire reads past them)
+            # (and what it returns names them no more: two such calls are at two types)
             foreach(t -> trip_collect!(st, t, st.tabs.placed), newargs)
-            return dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si))
+            return closed_over(dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si)), interp, st, sv, argtypes, newargs)
         end
         # at concrete types a call no method takes raises
         if any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end])
@@ -2583,7 +2858,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             # stays read at both: at a recursion Julia follows no constant into, the branch not taken now is taken later)
             rt isa Const && julia_frame(st, sv) && ask_below(st, widenconst(rt), drt) && return asked(done(rt))
         end
-        return asked(answers_read(done(drt), interp, st, sv, kft, fm, atype, argtypes, ms, jrt, reader))
+        return asked(answers_read(done(told(st, sv, arginfo, atype, drt)), interp, st, sv, kft, fm, atype, argtypes, ms, jrt, reader))
     end
     # another owner's undeclared function (Julia's, the library's, another package's)
     if open
@@ -2594,7 +2869,11 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     mark!(st, sv, :obligation)
     ms = matches(ask_lookup(st, atype, 8))
     if ms isa Vector && isempty(ms)
-        quiet ? lack!(st, sv, atype, atype, true) : fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
+        # (a value that only the build's replacements of Base make, as the logger they use, is taken by a replacement:
+        # the caller is read with them)
+        rt = is_julias(fm) ? replaced_result(interp, st, atype) : nothing
+        rt === nothing || return done(rt)
+        quiet && !at_answer(st, sv, arginfo.fargs) ? lack!(st, sv, atype, atype, true) : fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
         return done(Union{})
     end
     if !quiet && !settled(st, atype) && !any(p -> known_by_set(st, p) || is_box(p), u.parameters[2:end])
@@ -2615,6 +2894,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         asked!(st, :passed, TW._package_root(fm))
         passed(fm) || fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
     end
+    # (a typed place's conversion of a value whose type is not wholly known, `Vector` to `Vector{Int}`: each element's is
+    # Julia's to settle at run time)
+    !quiet && kft === typeof(convert) && !Base.isdispatchtuple(atype) && length(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Type && !ask_below(st, widenconst(argtypes[3]), argtypes[2].val) &&
+        fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
     # (every argument a constant, as a module's global read as `M.x`: the result is Julia's own inference of the call,
@@ -2623,7 +2906,28 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     all(a -> a isa Const, argtypes) && return asked(raise_checked_known(interp, st, sv, dflt(), atype, fm, max_methods, known))
     rt, exct, by = julia_known(st, atype, known, max_methods)
     split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
-    return asked(answers_read(raise_checked(interp, st, sv, done(rt, exct), atype, fm, by), interp, st, sv, kft, fm, atype, argtypes, ms, rt, reader))
+    return asked(answers_read(raise_checked(interp, st, sv, done(told(st, sv, arginfo, atype, rt), exct), atype, fm, by), interp, st, sv, kft, fm, atype, argtypes, ms, rt, reader))
+end
+
+# What a function's answer says of its argument (`isnothing(x)`, `!isnothing(h.a)`), at concrete types: Julia's own
+# inference of the one method the call runs tells it (`InterConditional`), of a variable, of a field read off one, or of
+# the test an argument is.
+function told(st::State, sv, arginfo::CC.ArgInfo, @nospecialize(atype), @nospecialize(rt))
+    (; fargs, argtypes) = arginfo
+    (rt === Bool && fargs isa Vector{Any} && sv isa CC.InferenceState) || return rt
+    cis = code_of(atype)
+    length(cis) == 1 || return rt
+    c = CC.cached_return_type(only(cis))
+    (c isa CC.InterConditional && c.slot <= length(fargs) && !any(a -> a isa Core.TypeofVararg, argtypes)) || return rt
+    CC.can_propagate_conditional(c, argtypes) && return CC.propagate_conditional(c, argtypes[c.slot]::CC.Conditional)
+    a = widenconst(argtypes[c.slot])
+    t, e = ask_meet(st, a, widenconst(c.thentype)), ask_meet(st, a, widenconst(c.elsetype))
+    # (no value of the argument's type is on one side: `ismissing` of a `Bool`)
+    t === Union{} && return e === Union{} ? rt : Const(false)
+    e === Union{} && return Const(true)
+    slot = CC.ssa_def_slot(fargs[c.slot], sv)
+    slot isa Core.SlotNumber || (slot = field_read(st, sv, fargs[c.slot], a))
+    return slot === nothing || t === e ? rt : tested(slot, t, e)
 end
 
 # At concrete types what Julia's code does with the answers of the code it was given is asked as at open ones: the call is
@@ -2722,6 +3026,19 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
             frt = CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
             frt === Union{} && fault!(st, sv, :nomethod, fm, Msg("a field no type under the bound has: ", argtypes[3] isa Const ? argtypes[3].val : Symbol, " at ", widenconst(argtypes[2])))
             return done(frt)
+        end
+    end
+    if fm !== nothing && !is_julias(fm) && kft isa DataType && kft.name === Type.body.name
+        ms = matches(under_bound(st, atype)[3])
+        if ms isa Vector && !isempty(ms) && all(mm -> implicit_ctor((mm::Core.MethodMatch).method), ms)
+            row!(st, sv, :implicit, atype)
+            settles!(interp, st, sv, fm, atype)
+            q = Any[fm, atype]          # (the closure holds no type of its own: `OpenCall`)
+            return read_call(identity, interp, st, sv, kft, ms, reader, function (why)
+                st.sv = sv
+                fault!(st, sv, :openvalue, q[1], Msg("a type's implicit constructor, whose conversion of an argument to its field's type is not known to hold: ", q[2], why))
+                return done(Any)
+            end)
         end
     end
     if isfn(kft, NOT_YET_FNS)
@@ -2948,7 +3265,7 @@ end
 # at. Else the reading says nothing, and the call is what it is without it (`fallback`, given the reading's first fault).
 const READ_ARMS = 8             # the methods of one call
 const READ_DEPTH = 32           # Julia's frames in progress, one read inside another
-readable_method(st::State, m::Method) = (is_forwarder(m) || is_julias(m.module) || within(m.module, st.root)) && !isdefined(m, :generator) && !CC.is_nospecializeinfer(m)
+readable_method(st::State, m::Method) = (is_forwarder(m) || julias_code(m) || within(m.module, st.root)) && !isdefined(m, :generator) && !CC.is_nospecializeinfer(m)
 function readable(st::State, sv, ms)
     (reads_here(st, sv) && ms isa Vector && 0 < length(ms) <= READ_ARMS) || return false
     return all(mm -> readable_method(st, (mm::Core.MethodMatch).method), ms)
@@ -3203,10 +3520,46 @@ end
 # whether a raise of a call in this frame is Julia's own: in its code read, but at an argument that may be such an answer
 julias_raise(st::State, sv, @nospecialize(atype)) =
     julia_frame(st, sv) && (isempty(frame_given(st, sv)) || !any(several, @view collect(Any, (Base.unwrap_unionall(atype)::DataType).parameters)[2:end]))
+# (a test of an answer leaves it one: `v = default(); isa(v, V) || (v = convert(V, v))` calls `convert` at each type the answer
+# may be of and `V` does not hold. What a function given returns, and a variable of the frame that is given such a value)
+function at_answer(st::State, sv, fargs)
+    (fargs isa Vector{Any} && sv isa CC.InferenceState && julia_frame(st, sv) && !isempty(frame_given(st, sv))) || return false
+    code = sv.src.code
+    ps = (Base.unwrap_unionall(CC.frame_instance(sv).specTypes)::DataType).parameters
+    answer(pc, @nospecialize s) = (t = sv.ssavaluetypes[pc]; t !== CC.NOT_FOUND) && !no_answer(st, sv, s) &&
+        (several(t) || (Meta.isexpr(s, :call) && s.args[1] isa Core.SlotNumber && s.args[1].id <= length(ps) && !isempty(given_code(st, ps[s.args[1].id]))))
+    for i in 2:length(fargs)
+        x = fargs[i]
+        while x isa Core.SSAValue
+            answer(x.id, code[x.id]) && return true
+            x = code[x.id]
+        end
+        x isa Core.SlotNumber || continue
+        for (pc, s) in enumerate(code)
+            Meta.isexpr(s, :(=)) && s.args[1] === x && answer(pc, s.args[2]) && return true
+        end
+    end
+    return false
+end
+# (a value that Julia's code made with none of the code it was given, a call at known types that name none of it:
+# `iterate(inds)::NTuple{2, Any}` of an array known to hold something. Its union is Julia's own, and so is the assertion)
+function no_answer(st::State, sv, @nospecialize(x))
+    (sv isa CC.InferenceState && x isa Core.SSAValue) || return false
+    s = sv.src.code[x.id]
+    (Meta.isexpr(s, :call) && all(a -> a isa Union{Core.SSAValue, Core.SlotNumber, GlobalRef, QuoteNode, Int, Bool}, s.args)) || return false
+    for a in s.args
+        a isa Core.SlotNumber && return false       # (read here as a value of the call: what the front end makes of a variable)
+        a isa Core.SSAValue || continue
+        t = widenconst(sv.ssavaluetypes[a.id])
+        (several(t) || !isempty(given_code(st, t))) && return false
+    end
+    return true
+end
 # an assertion that some type of the value breaks, a choice by a value that may be no `Bool`
-function answer_breaks!(st::State, sv, f::Core.Builtin, argtypes::Vector{Any})
+function answer_breaks!(st::State, sv, f::Core.Builtin, argtypes::Vector{Any}, fargs)
     (f === typeassert || f === Core.ifelse) && length(argtypes) >= 2 && !(argtypes[1] isa Core.TypeofVararg) || return nothing
     isempty(frame_given(st, sv)) && return nothing
+    f === typeassert && fargs isa Vector{Any} && length(fargs) >= 2 && no_answer(st, sv, fargs[2]) && return nothing
     x = widenconst(argtypes[1])
     st.sv = sv
     if f === Core.ifelse
@@ -3282,7 +3635,8 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
             CC.add_edges!(es, c.info)
             isempty(es) || link!(st, sv, es)
             t = widenconst(c.rt)
-            ask_below(st, t, sig[2]) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", sig[1], ", ", sig[2], "}` returns ", t, " there: ", widenconst(f)))
+            # (at `Callable{A, Nothing}` the function is called for its effect, and its result is dropped)
+            sig[2] === Nothing || ask_below(st, t, sig[2]) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", sig[1], ", ", sig[2], "}` returns ", t, " there: ", widenconst(f)))
             return CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo())
         end
     end
@@ -3771,7 +4125,11 @@ function at_forwarding(st::State, @nospecialize(mi))
     is_kept_forwarding(m) && return true
     is_default(m) || return false
     s, u = Base.unwrap_unionall(mi.specTypes), Base.unwrap_unionall(m.sig)
-    return length(s.parameters) == length(u.parameters) && any(i -> has_open(u.parameters[i]) && is_box_type(s.parameters[i]), 2:length(s.parameters))
+    length(s.parameters) == length(u.parameters) || return false
+    for i in 2:length(s.parameters)
+        has_open(u.parameters[i]) && is_box_type(s.parameters[i]) && return true
+    end
+    return false
 end
 # Julia's edges of an inference of a frame, complete once it is finished (`compute_edges!`): every inference of it, at
 # constants and a limited one too. A frame of a cycle rests on every frame of it (a call inside a cycle has no code
@@ -4079,9 +4437,16 @@ lat_holds(st::State, @nospecialize(a)) = holds(st, a)
 function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo::CC.ArgInfo, sv::AbsIntState)
     st = interp.st
     (; fargs, argtypes) = arginfo
-    julia_frame(st, sv) && (store_escapes!(st, sv, f, argtypes[2:end]); answer_breaks!(st, sv, f, argtypes[2:end]))
+    julia_frame(st, sv) && (store_escapes!(st, sv, f, argtypes[2:end]); answer_breaks!(st, sv, f, argtypes[2:end], fargs))
     f === isa && length(argtypes) == 3 && forwards_box(st, sv, argtypes[2]) && (st.table_hits += 1; return Const(false))
-    any(a -> lat_holds(st, a), argtypes) || return @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
+    if !any(a -> lat_holds(st, a), argtypes)
+        rt = @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
+        # (a test of a field's value narrows the field: `field_read`)
+        (rt === Bool && (f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any}) || return rt
+        c = f === isa ? isa_branch(st, sv, fargs[2], argtypes[2], argtypes[3], true) :
+            something(egal_branch(st, sv, fargs[2], argtypes[2], argtypes[3], true), egal_branch(st, sv, fargs[3], argtypes[3], argtypes[2], true), Some(nothing))
+        return c === nothing ? rt : c
+    end
     if f === Core.ifelse && length(argtypes) == 4
         st.table_hits += 1
         return CC.tmerge(CC.typeinf_lattice(interp), argtypes[3], argtypes[4])
@@ -4107,10 +4472,11 @@ function forwards_box(st::State, sv, @nospecialize(x))
     return sv.currpc < something(findfirst(TW._names_fwd, sv.src.code), 0)
 end
 # each member of the value's type apart: in the test's branch what of it `T` holds, in the other what `T` does not hold
-function test_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(T))
-    slot = CC.ssa_def_slot(farg, sv)
-    slot isa Core.SlotNumber || return nothing
+function test_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(T), field_only::Bool = false)
+    slot = field_only ? nothing : CC.ssa_def_slot(farg, sv)
     xt = widenconst(x)
+    slot isa Core.SlotNumber || (slot = field_read(st, sv, farg, xt))
+    slot === nothing && return nothing
     then = other = Union{}
     for u in Base.uniontypes(xt)
         g = first(generalize(st, u))
@@ -4127,12 +4493,59 @@ function test_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nosp
         then = Union{then, n}
     end
     then === Union{} && return nothing
-    return CC.Conditional(slot, then, other === Union{} ? xt : other)
+    return tested(slot, then, other === Union{} ? xt : other)
 end
-isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c)) =
-    c isa Const && c.val isa Type && !holds_standin(st, c.val) ? test_branch(st, sv, farg, x, c.val) : nothing
-egal_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c)) =
-    singleton_const(c) && !holds_standin(st, typeof(c.val)) ? test_branch(st, sv, farg, x, typeof(c.val)) : nothing
+tested(slot, @nospecialize(then), @nospecialize(other)) =
+    slot isa CC.MustAlias ? CC.form_mustalias_conditional(slot, then, other) : CC.Conditional(slot, then, other)
+isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c), field_only::Bool = false) =
+    c isa Const && c.val isa Type && !holds_standin(st, c.val) ? test_branch(st, sv, farg, x, c.val, field_only) : nothing
+egal_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c), field_only::Bool = false) =
+    singleton_const(c) && !holds_standin(st, typeof(c.val)) ? test_branch(st, sv, farg, x, typeof(c.val), field_only) : nothing
+
+# **Two reads of a field that no code can write give one value:** a test of the first (`h.a === nothing`) says what the
+# second is. So a test of a field read off a variable narrows that field of the variable, as a test of the variable
+# narrows the variable: for a constant field (an immutable struct's, or one declared `const`), read by Base's own
+# `getproperty` or by `getfield`, where the variable is not assigned between the read and the test. The variable's
+# field, as Julia's `MustAlias` holds it (`ft`: the type read), or `nothing`.
+function field_read(st::State, sv, @nospecialize(x), @nospecialize(ft))
+    (sv isa CC.InferenceState && x isa Core.SSAValue) || return nothing
+    code = sv.src.code
+    s = code[x.id]
+    while s isa Core.SSAValue
+        x = s; s = code[x.id]
+    end
+    (Meta.isexpr(s, :call) && length(s.args) == 3) || return nothing
+    known(@nospecialize a) = a isa Core.SSAValue ? (t = sv.ssavaluetypes[a.id]; t isa Const ? t.val : nothing) :
+        a isa QuoteNode ? a.value : a isa GlobalRef ? (isdefinedglobal(a.mod, a.name) && isconst(a.mod, a.name) ? getglobal(a.mod, a.name) : nothing) : nothing
+    f, o, name = known(s.args[1]), s.args[2], known(s.args[3])
+    ((f === getproperty || f === getfield) && name isa Symbol) || return nothing
+    while o isa Core.SSAValue; o = code[o.id]; end
+    o isa Core.SlotNumber || return nothing
+    B = sv.cfg.blocks[sv.currbb]
+    first(B.stmts) <= x.id || return nothing
+    # (its type at the read: of its last assignment in the block, or at the block's start)
+    j = findlast(i -> Meta.isexpr(code[i], :(=)) && code[i].args[1] === o, first(B.stmts):sv.currpc-1)
+    if j === nothing
+        vt = sv.bb_vartables[sv.currbb]
+        vt === nothing && return nothing
+        v = vt[o.id].typ
+    else
+        j += first(B.stmts) - 1
+        j > x.id && return nothing
+        v = sv.ssavaluetypes[j]
+    end
+    v = CC.widenslotwrapper(v)
+    T = widenconst(v)
+    (T isa DataType && isconcretetype(T)) || return nothing
+    i = CC.maybe_const_fldidx(v, name)
+    (i === nothing || (f === getproperty && !reads_field(st, T))) && return nothing
+    return CC.MustAlias(o, v, i, ft)
+end
+# (whether `x.f` is the field: no method of `getproperty` for the type but Base's own)
+function reads_field(st::State, @nospecialize(T))
+    ms = matches(under_bound(st, Tuple{typeof(getproperty), T, Symbol})[3])
+    return ms isa Vector && length(ms) == 1 && (ms[1]::Core.MethodMatch).method === default_getproperty()
+end
 
 # A callee's answer about its arguments (`InterConditional`) is not carried to a caller whose argument types hold a
 # stand-in: Julia meets it with the caller's type there, `Union{}` at a stand-in
@@ -4148,15 +4561,32 @@ function CC.from_interprocedural!(interp::BoundsInterp, @nospecialize(rt), sv::A
             if G isa Vector && length(G) == 1 && covers_bound(G)
                 for i in eachindex(fargs)
                     slot = CC.ssa_def_slot(fargs[i], sv)
+                    slot isa Core.SlotNumber || (slot = field_read(st, sv, fargs[i], widenconst(argtypes[i])))
                     t, e, a = widenconst(maybecondinfo[1][i]), widenconst(maybecondinfo[2][i]), widenconst(argtypes[i])
-                    slot isa Core.SlotNumber && t !== e && t !== Union{} && e !== Union{} && ask_below(st, t, a) && ask_below(st, e, a) &&
-                        return CC.Conditional(slot, t, e)
+                    slot !== nothing && t !== e && t !== Union{} && e !== Union{} && ask_below(st, t, a) && ask_below(st, e, a) &&
+                        return tested(slot, t, e)
                 end
             end
         end
         return @invoke CC.from_interprocedural!(interp::AbstractInterpreter, rt, sv, arginfo, nothing)
     end
-    return @invoke CC.from_interprocedural!(interp::AbstractInterpreter, rt, sv, arginfo, maybecondinfo)
+    r = @invoke CC.from_interprocedural!(interp::AbstractInterpreter, rt, sv, arginfo, maybecondinfo)
+    (; fargs, argtypes) = arginfo
+    if r === Bool && fargs !== nothing && (rt isa CC.InterConditional || maybecondinfo !== nothing)
+        for i in eachindex(fargs)
+            if maybecondinfo isa Tuple{Vector{Any},Vector{Any}}
+                t, e = widenconst(maybecondinfo[1][i]), widenconst(maybecondinfo[2][i])
+            elseif rt isa CC.InterConditional && rt.slot == i
+                t, e = widenconst(rt.thentype), widenconst(rt.elsetype)
+            else
+                continue
+            end
+            a = field_read(st, sv, fargs[i], widenconst(argtypes[i]))
+            a === nothing && continue
+            t !== e && t !== Union{} && e !== Union{} && ask_below(st, t, a.fldtyp) && ask_below(st, e, a.fldtyp) && return tested(a, t, e)
+        end
+    end
+    return r
 end
 
 # an assignment to a global of the module: Julia meets the value's type with the binding's (`Union{}` at a stand-in)
@@ -4591,15 +5021,18 @@ end
 # and with the method in place the function keeps what else the contract asks of it: one method serves each call it states, its equations and
 # what stands beside it hold (`TW.function_problems`). At a type of another package's (or Julia's) family a caller
 # also knows the result of the method that serves the family, where the contract says less (the state of an iteration): it holds for this one too.
+in_identity(xs::Vector{Any}, @nospecialize(x)) = (for y in xs; y === x && return true; end; false)
 function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospecialize(rt))
     ps = (Base.unwrap_unionall(sig)::DataType).parameters
     kft = ps[1]
     seen = Any[]
     for a in ps[2:end], p in Base.uniontypes(a)
         p isa DataType && p.name === Type.body.name && (p = p.parameters[1])
-        (p isa DataType && isconcretetype(p) && !isstandin(st, p) && !any(q -> q === p, seen)) || continue
+        (p isa DataType && isconcretetype(p) && !isstandin(st, p) && !in_identity(seen, p)) || continue
         push!(seen, p)
-        s = Tuple{(x === a ? (a isa DataType && a.name === Type.body.name ? a : p) : x for x in ps)...}
+        qs = Any[]
+        for x in ps; push!(qs, x === a ? (a isa DataType && a.name === Type.body.name ? a : p) : x); end
+        s = Tuple{qs...}
         for (X, d) in memberships(st, p)
             es = Any[]
             CC.operation_entries!(es, kft, X, 0)
@@ -4834,8 +5267,10 @@ function positional_method(km::Method)
     S = Base.rewrap_unionall(Tuple{ps[3:end]...}, km.sig)
     ms = matches(lookup(S, 60, Base.get_world_counter()))
     ms isa Vector || return nothing
-    i = findfirst(mm -> (mm::Core.MethodMatch).method.sig == S, ms)
-    return i === nothing ? nothing : (ms[i]::Core.MethodMatch).method
+    for mm in ms
+        (mm::Core.MethodMatch).method.sig == S && return mm.method
+    end
+    return nothing
 end
 keywords(km::Method) = get!(() -> (try _keywords(km) catch; nothing end), KEYWORDS, km)
 function _keywords(km::Method)
@@ -4960,7 +5395,8 @@ function bounds_entries(M::Module; own::Bool = false)
             push!(es, m)
         end
     end
-    return es
+    # (a trait's equations, `Base._equation_value`, are the library's code, which `@trait` writes in the module)
+    return filter!(m -> is_kwcall(m) || !TW._is_machinery(m), es)
 end
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0x00
 
@@ -5002,6 +5438,7 @@ end
 member_answer(@nospecialize(ms)) = !(ms isa Vector) ? :some : covers_bound(ms) ? :all : isempty(matches(ms)) ? :none : :some
 # (an edge whose lookup finds more methods than the limit asks nothing: its answer would never change)
 function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::Bool; edge::Bool = true)
+    sig === Union{} && return nothing       # (a call of no value, in code of Julia's that no run reaches)
     if holds_standin(st, sig)
         at_standin_set(st, sig) && return nothing
         sig, _, could = generalized(st, sig)
