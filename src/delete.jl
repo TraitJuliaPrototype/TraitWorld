@@ -99,6 +99,7 @@ function _forget_membership!(@nospecialize(X), @nospecialize(member), @nospecial
     for recs in _FIXED_LISTS
         _forget_under!(recs, member, Xb)
     end
+    _forget_written!(member)
     for recs in _CHECKED_LISTS
         _forget_under!(recs, member, Xb)
     end

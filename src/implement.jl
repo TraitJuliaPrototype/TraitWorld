@@ -209,9 +209,16 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
     for X in traits                                     # a redeclaration fixes them anew (traits §5.10, §5.11)
         _forget_records!(X, member)
     end
+    was_written = _forget_written!(member)              # (its block may define what an earlier membership wrote)
     defined = block === nothing ? Method[] : _define_block!(mod, traits, member, block)
     added = Method[]
     try
+        # what Base's sets state and neither the member nor Base's own methods give it, written at the member (derive.jl)
+        if how.by === nothing
+            for X in traits
+                Base.invokelatest(_derive!, added, mod, X, member)
+            end
+        end
         for X in traits
             append!(added, Base.invokelatest(_implement_one!, mod, X, member, how, X in pirates))
         end
@@ -229,8 +236,11 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
             for m in defined; Base.delete_method(m); end
             for m in added; Base.delete_method(m); end
         end
+        _record_written!(was_written)
         rethrow()
     end
+    _record_written!(was_written)                       # a later method at a written operation is refused (traits §5.11)
+    _record_written!(added)
     return nothing
 end
 
@@ -346,6 +356,8 @@ end
 # that holds a function is typed by that function, so a generic call at it (a `Set`'s `in` and `push!`) is compiled
 # again for each operation's function, at each load that makes a membership's records (E-564). The loop compares the
 # parts and is compiled once.
+# (with the receiver's position, and whether it is the member's type: `a / n::Int` and `n::Int / a` are two)
+_op_shape(op::OperationDecl) = length(op.args) + 100 * op.receiver + (_at_type(op) ? 10_000 : 0)
 function _first_op_key!(done::Vector{Any}, @nospecialize(f), n::Int, v::Bool)
     for i in 1:3:length(done)
         done[i] === f && done[i + 1]::Int == n && done[i + 2]::Bool == v && return false
@@ -360,9 +372,9 @@ function _kept_form_sigs(@nospecialize(member), @nospecialize(Xb))
     c === nothing && return out
     done = Any[]
     for op in c.operations
-        op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
-        ps = Any[i == op.receiver ? Compiled{member} : Any for i in 1:length(op.args)]
+        (op.hasdefault || _at_type(op)) && continue
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
+        ps = Any[i == op.receiver ? Compiled{member} : _other_argument(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Tuple{Core.Typeof(op.f), ps...}))
     end
@@ -378,6 +390,15 @@ function _record_forwarders!(@nospecialize(X), @nospecialize(member), by::Symbol
     return nothing
 end
 
+# The type a method made for an operation gives its argument `i`, not the receiver: `Any`, but a declared concrete type before a
+# receiver that is not first (`n::Int / a`), where two operations of one function with the receiver on either side would meet, and
+# at `==`, which other packages define at their own types beside any value
+function _other_argument(c::Contract, op::OperationDecl, i::Int)
+    ((i < op.receiver || op.f === (==)) && op.args[i][2] !== nothing) || return Any
+    t = try _eval_in(c, op.args[i][2], Dict{Symbol,Any}(), Any) catch; Any end
+    return t isa Type && isconcretetype(t) ? t : Any
+end
+
 # The signatures of the forwarding's methods `_define_fwd!` defines at `member` for `Xb`: for each
 # required operation and arity, the receiver typed by the member, the further arguments untyped.
 function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
@@ -388,8 +409,8 @@ function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
     done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
-        ps = Any[i == op.receiver ? core : Any for i in 1:length(op.args)]
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
+        ps = Any[i == op.receiver ? (_at_type(op) ? Type{core} : core) : _other_argument(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Base.rewrap_unionall(Tuple{Core.Typeof(op.f), ps...}, member)))
     end
@@ -545,8 +566,10 @@ function _check_membership_calls(m::Method)
     (fT isa DataType && isdefined(fT, :instance)) || return nothing
     fixed = get(_FIXED_CALLS, fT.instance, nothing)
     checked = get(_CHECKED_RESULTS, fT.instance, nothing)
-    fixed === nothing && checked === nothing && return nothing
+    written = get(_WRITTEN, fT.instance, nothing)
+    fixed === nothing && checked === nothing && written === nothing && return nothing
     world = Base.get_world_counter()
+    written === nothing || _check_written(m, written, world)
     if fixed !== nothing
         for r in fixed
             r = r::_FixedCall
@@ -692,6 +715,7 @@ function _image_methods_hook(ms::Vector{Any}, pkg::String)
             push!(drop, m)
         end
     end
+    _record_written!(ms)                 # what the image's memberships wrote: its own methods were checked at its build
     for m in _strict_image_refusals(ms)
         m in drop || push!(drop, m)
     end
@@ -790,12 +814,14 @@ function _define_fwd!(mod::Module, @nospecialize(member), @nospecialize(Xb), by:
     done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
         fref = GlobalRef(parentmodule(op.f), nameof(op.f))
         names = Symbol[nm for (nm, _) in op.args]
         rname = names[op.receiver]
-        sigargs = Any[i == op.receiver ? Expr(:(::), nm, member) : nm for (i, nm) in enumerate(names)]
-        callargs = Any[i == op.receiver ? :(getfield($rname, $(QuoteNode(by)))) : nm for (i, nm) in enumerate(names)]
+        at = _at_type(op)               # at the type: called at the field's type
+        sigargs = Any[i == op.receiver ? Expr(:(::), nm, at ? :(Type{<:$member}) : member) :
+                      _other_argument(c, op, i) === Any ? nm : Expr(:(::), nm, _other_argument(c, op, i)) for (i, nm) in enumerate(names)]
+        callargs = Any[i == op.receiver ? (at ? :($fieldtype($rname, $(QuoteNode(by)))) : :(getfield($rname, $(QuoteNode(by))))) : nm for (i, nm) in enumerate(names)]
         if op.vararg
             sigargs[end] = Expr(:..., sigargs[end])
             callargs[end] = Expr(:..., callargs[end])
@@ -821,11 +847,15 @@ function _define_block!(mod::Module, traits::Vector{Any}, @nospecialize(member),
             call, body = item.args[1], item.args[2]
             fname = call.args[1]
             cargs = call.args[2:end]
-            op, c, X = _find_op(traits, fname, length(cargs))
+            op, c, X = _find_op(traits, fname, cargs)
             env = _stated_env(c, X)
             newargs = Any[]
             for (i, a) in enumerate(cargs)
-                if i == op.receiver
+                if i == op.receiver && _at_type(op)
+                    # an operation at the type: `Base.one(::Type{S}) = …`, or a name, typed by the member's type
+                    nm = a isa Symbol ? a : Meta.isexpr(a, :(::), 2) ? a.args[1] : gensym(:T)
+                    push!(newargs, Expr(:(::), nm, Type{member}))
+                elseif i == op.receiver
                     nm = a isa Symbol ? a : Meta.isexpr(a, :(::)) ? a.args[1] : error("@implement: the receiver is a name: $a")
                     push!(newargs, Expr(:(::), nm, member))
                 elseif a isa Symbol
@@ -846,10 +876,11 @@ function _define_block!(mod::Module, traits::Vector{Any}, @nospecialize(member),
                 k = nothing
                 for i in 1:length(newargs)  # a loop: Base's `findfirst` over `Vector{Any}` is outside the deep class (W-167)
                     a = newargs[i]
-                    Meta.isexpr(a, :(::)) && a.args[2] === member && (k = i; break)
+                    Meta.isexpr(a, :(::), 2) && (a.args[2] === member || a.args[2] === Type{member}) && (k = i; break)
                 end
                 if k !== nothing
-                    newargs[k] = Expr(:(::), newargs[k].args[1], _type_expr(Base.unwrap_unionall(member)))
+                    mex = _type_expr(Base.unwrap_unionall(member))
+                    newargs[k] = Expr(:(::), newargs[k].args[1], newargs[k].args[2] === member ? mex : :(Type{$mex}))
                     sig = Expr(:where, Expr(:call, fref, newargs...), wh...)
                 end
             end
@@ -896,14 +927,37 @@ function _type_expr(@nospecialize(t))
     return Expr(:curly, ref, Any[_type_expr(p) for p in t.parameters]...)
 end
 
-function _find_op(traits::Vector{Any}, fname, n::Int)
+# (a trait may state a function twice at one count of arguments, `a / b::Self`, `a / n::Int`, `one(a)`, `one(::Type{Self})`:
+# the arguments as written say which, and one written without a type is a value of the member where a statement has it so)
+function _find_op(traits::Vector{Any}, fname, cargs)
     name = fname isa Symbol ? fname : Meta.isexpr(fname, :.) ? fname.args[end].value : fname
+    n = length(cargs)
+    best, found = typemax(Int), nothing
     for X in traits, (c, _) in _contracts_of(X isa DataType ? X : bare(X))
         for op in c.operations
-            op.name === name && length(op.args) == n && return op, c, X
+            op.name === name && length(op.args) == n || continue
+            p = _misfit(op, cargs)
+            p < best && ((best, found) = (p, (op, c, X)))
         end
     end
-    error("@implement: $name with $n arguments is not an operation of $(_runtime_site(join, traits, ", "))")
+    found === nothing && error("@implement: $name with $n arguments is not an operation of $(_runtime_site(join, traits, ", "))")
+    return found
+end
+function _misfit(op::OperationDecl, cargs::Vector{Any})
+    p = 0
+    for i in 1:length(cargs)
+        a, ty = cargs[i], op.args[i][2]
+        t = a isa Expr && a.head === :(::) ? a.args[end] : nothing
+        value = ty === nothing || ty === :Self          # a value of the member, or of any type
+        if i == op.receiver
+            p += (t isa Expr && t.head === :curly && t.args[1] === :Type) == _at_type(op) ? 0 : 100
+        elseif t !== nothing
+            p += value || _runtime_site(==, t, ty)::Bool ? 0 : 100
+        else
+            p += value ? 0 : 1
+        end
+    end
+    return p
 end
 
 function _stated_env(c::Contract, @nospecialize(X))
