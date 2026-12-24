@@ -58,11 +58,12 @@ function _bundle_processor()
 end
 
 # `julia-config`'s flags hold this Julia's library directories as run paths; a bundle's are relative. `DT_RPATH`, not
-# `DT_RUNPATH`: the program's own libraries come before those of an `LD_LIBRARY_PATH`.
+# `DT_RUNPATH`: the program's own libraries come before those of an `LD_LIBRARY_PATH`. A library says its name, so that
+# a program linked against it asks for it by that name and not by the path it had here.
 function _bundle_link(cc, obj::String, out::String, kind::Symbol, lib::String, flags)
     own = filter(!startswith("-Wl,-rpath"), flags)
     paths = kind === :exe ? "\$ORIGIN/../lib:\$ORIGIN/../lib/julia" : "\$ORIGIN:\$ORIGIN/julia"
-    return `$cc $(kind === :exe ? String[] : ["-shared"]) -o $out -Wl,--whole-archive $obj -Wl,--no-whole-archive -lm
+    return `$cc $(kind === :exe ? String[] : ["-shared", "-Wl,-soname,$(basename(out))"]) -o $out -Wl,--whole-archive $obj -Wl,--no-whole-archive -lm
             -L$lib -L$(joinpath(lib, "julia")) -Wl,--disable-new-dtags -Wl,-rpath,$paths $own -ljulia-internal`
 end
 
