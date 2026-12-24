@@ -180,13 +180,25 @@ function _drop_kept_checks!()
     empty!(_CHECKS_KEPT); _PROGRAM_ENTRY[] = nothing
     return nothing
 end
+# The check kept at `key`, or `nothing`: one that limited a recursion whose types grow is ended instead, for what it limited
+# depends on the call its inference started from
+function _kept_check(@nospecialize(key), world::UInt)
+    keep = get(_CHECKS_KEPT, key, nothing)
+    keep isa CC.ClosedCheck && keep.limited && (_end_kept_check!(key, world); return nothing)
+    return keep
+end
+function _end_kept_check!(@nospecialize(key), world::UInt)
+    keep = pop!(_CHECKS_KEPT, key, nothing)
+    keep === nothing || _in_compiler(CC.closed_drop!, world, keep, world)
+    return nothing
+end
 # The check of the programs asked about in this session: one, for its code that read no member is the same in every
 # program. What read the members is this entry's own, by the types its code uses (compiler §7.6): it ends, with its
 # callers, where another entry is asked about, as between two rounds of one check. Taken out while it is used: a report
 # asked for meanwhile has a check of its own, and a check that raised is dropped (`_keep_program_check!`)
 const _PROGRAM_ENTRY = Ref{Any}(nothing)
 function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
-    keep = get(_CHECKS_KEPT, base, nothing)
+    keep = _kept_check(base, world)
     if keep === nothing
         keep = CC.ClosedCheck(base; package = false, modular = false)
         CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
@@ -244,6 +256,77 @@ function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UI
     end
     return out
 end
+# Whether `codes` hold a recursion whose types grow: a method that calls itself, itself or through others, at types that hold
+# every definition of its own (so a recursion, compiler `lacks_definition`) and are more complex than inference allows.
+# Inference limits such a call where it meets both instances on one path. Where the code between them is kept from another
+# question it does not meet the second, so the answer would be another than an empty check's, the build's own.
+function _recursion_grows(codes::Vector{Any})
+    calls = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()
+    methods_ = IdDict{Any,IdSet{Any}}()                  # a method, with the methods it calls
+    chosen = IdSet{Any}()                                # the instances called as one of several matches: limited by the method's signature
+    for ci in codes
+        mi = CC.get_ci_mi(ci::Core.CodeInstance)
+        isdefined(ci, :edges) || continue
+        of, to = get!(() -> Core.MethodInstance[], calls, mi), get!(() -> IdSet{Any}(), methods_, mi.def)
+        several = 0
+        for e in (ci::Core.CodeInstance).edges
+            e isa Int && (several = abs(e) > 1 ? abs(e) : 0)
+            e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+            (e isa Core.MethodInstance && e.def isa Method) || continue
+            push!(of, e); push!(to, e.def)
+            several > 0 && (several -= 1; push!(chosen, e))
+        end
+    end
+    cycle = _method_cycles(methods_)
+    for first in keys(calls)
+        c = get(cycle, first.def, 0)
+        c == 0 && continue
+        again, seen, work = Core.MethodInstance[], IdSet{Any}(), Core.MethodInstance[first]      # its method's other instances that it reaches
+        while !isempty(work)
+            for e in get(calls, pop!(work), ())
+                (get(cycle, e.def, 0) == c && !(e in seen)) || continue
+                push!(seen, e); push!(work, e)
+                e.def === first.def && e !== first && push!(again, e)
+            end
+        end
+        any(e -> _grown(e, first, e in chosen, length(again)), again) && return true
+    end
+    return false
+end
+function _grown(mi::Core.MethodInstance, first::Core.MethodInstance, chosen::Bool, n::Int)
+    T, F, S = mi.specTypes, first.specTypes, (mi.def::Method).sig
+    n <= CC.MAX_FRAMES_PASSED_OVER && CC.lacks_definition(T, F) && return false
+    len(@nospecialize(t)) = length((Base.unwrap_unionall(t)::DataType).parameters)
+    limited(@nospecialize(by)) = CC.limit_type_size(T, by, by, CC.InferenceParams().tuple_complexity_limit_depth, max(len(S) + 1, len(by))) !== T
+    return limited(F) || chosen && limited(S)
+end
+# The methods that call themselves, themselves or through others, each with its cycle's number (Tarjan's components)
+function _method_cycles(graph::IdDict{Any,IdSet{Any}})
+    order, low, open, stack, cycle = IdDict{Any,Int}(), IdDict{Any,Int}(), IdSet{Any}(), Any[], IdDict{Any,Int}()
+    function visit(@nospecialize(m))
+        order[m] = low[m] = length(order) + 1
+        push!(stack, m); push!(open, m)
+        for e in get(graph, m, ())
+            if !haskey(order, e)
+                visit(e)
+                low[m] = min(low[m], low[e])
+            elseif e in open
+                low[m] = min(low[m], order[e])
+            end
+        end
+        low[m] == order[m] || return nothing
+        alone = stack[end] === m && !(m in get(graph, m, ()))
+        while true
+            e = pop!(stack); delete!(open, e)
+            alone || (cycle[e] = order[m])
+            e === m && return nothing
+        end
+    end
+    for m in keys(graph)
+        haskey(order, m) || visit(m)
+    end
+    return cycle
+end
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
     "unresolved argument to call" => :splat,
@@ -263,7 +346,7 @@ Returns the sites, the indices of the session's sites they name, the refusals' t
 lists, the asserted results, the calls that select a pirate's method (`_pirate_sites`) and the check's code the entry reaches;
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
-function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[])
+function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[], empty::Bool = false)
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
@@ -277,8 +360,12 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     # and keeps the rest
     # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
     modular = package && _MODULAR[]
-    keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular)) :
+    key = package ? (sig, base, package, modular) : base
+    empty && _end_kept_check!(key, world)
+    keep = package ? something(_kept_check(key, world), CC.ClosedCheck(base; package, modular))::CC.ClosedCheck :
         _take_program_check!(sig, world, base)
+    package && (_CHECKS_KEPT[key] = keep)
+    held = !isempty(keep.codes)
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
@@ -291,6 +378,8 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     finally
         package || _keep_program_check!(keep, sig, world, base, whole)
     end
+    # an answer that rests on kept code is the one an empty check gives, but where a recursion's types grow
+    held && (keep.limited || _recursion_grows(codes)) && return _build_sites(sig, world, q; package, beside, empty = true)
     sites, used, refusals, nomethods, asserted, by_name, causes = read
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes
 end
