@@ -105,14 +105,13 @@ end
         E = eltype(X)
         same = known isa Type && known == E
         if X isa AbstractDict
-            name = typeof(X).name.wrapper
-            same && return sprint(print, name; context = io), false
-            !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X)) && return sprint(print, name; context = io), true
-            return sprint(print, typeof(X); context = io), false
+            same && return _built_type_name(X), false
+            !isempty(X) && _typeinfo_implicit(keytype(X)) && _typeinfo_implicit(valtype(X)) && return _built_type_name(X), true
+            return _built_type_string(io, typeof(X)), false
         end
         same && return "", false
         !isempty(X) && _typeinfo_implicit(E) && return "", true
-        return sprint(print, E; context = io), false
+        return _built_type_string(io, E), false
     end
     # the type of field `k` that the context's type says of `t`, a tuple, named tuple or pair within it
     function _built_fieldtype(@nospecialize(info::Type), k::Int)
@@ -126,24 +125,54 @@ end
     end
 
     # ---- a type's name ----
-    # The text of a type known when the program is built is made then, by the session's own printer; that of another is made
-    # as the program runs (`_built_type`). Inlined, for a type passed to a function that is not is known there as a `DataType`
+    # The text of a type known when the program is built is made then, by the session's own printer: Base's methods in the
+    # world before the build replaced any. The text of another is made as the program runs (`_built_type`)
+    _built_known(@nospecialize(x)) = x isa DataType && x.name === Type.body.name && !(x.parameters[1] isa TypeVar) ? x.parameters[1] : nothing
+    function _built_session(f, @nospecialize(args...); context...)
+        w = ccall(:jl_generating_output, Cint, ()) != 0 ? Compiler.closed_build_state().mode.verify_world : get_world_counter()
+        # (`_call_in_world` keeps a generator in its own world)
+        return Core._call_in_world_total(w, Core.kwcall, (; context = (context...,)), sprint, f, args...)::String
+    end
+    # an expression for the text of `f(io, args...)`, where `compact` says what the stream's `:compact` is: 0 unset, 1 `false`, 2 `true`
+    function _built_texts(f, @nospecialize(args...); context...)
+        a, b, c = _built_session(f, args...; context...), _built_session(f, args...; compact = false, context...), _built_session(f, args...; compact = true, context...)
+        return a == b == c ? a : :(compact == 0 ? $a : compact == 1 ? $b : $c)
+    end
+    _built_compact(io::IO) = haskey(io, :compact) ? (get(io, :compact, false) ? 2 : 1) : 0
+    # (inlined, for a type passed to a function that is not is known there as a `DataType`)
     @inline print(io::IO, x::Type) = show(io, x)
-    @inline show(io::IO, x::Type) = _built_type_text(io, haskey(io, :compact) ? (get(io, :compact, false) ? 2 : 1) : 0, x)
+    @inline show(io::IO, x::Type) = (_built_type_text(io, _built_compact(io), x); nothing)
+    @inline show(io::IO, ::MIME"text/plain", x::Type) = (_built_type_plain(io, _built_compact(io), x); nothing)
+    @inline _built_type_string(io::IO, x::Type) = _built_type_string(_built_compact(io), x)
     function _built_type_text(io::IO, compact::Int, x::Type)
         if @generated
-            x isa DataType && x.name === Type.body.name && !(x.parameters[1] isa TypeVar) || return :(_built_type(io, x))
-            a, b, c = _built_texts(x.parameters[1])
-            return a == b == c ? :(print(io, $a); nothing) : :(print(io, compact == 0 ? $a : compact == 1 ? $b : $c); nothing)
+            T = _built_known(x)
+            return T === nothing ? :(_built_type(io, x)) : :(print(io, $(_built_texts(show, T))))
         else
             _built_type(io, x)
         end
     end
-    function _built_texts(@nospecialize(T))
-        w = ccall(:jl_generating_output, Cint, ()) != 0 ? Compiler.closed_build_state().mode.verify_world : get_world_counter()
-        s(c...) = Core._call_in_world(w, Core.kwcall, (; context = c), sprint, print, T)::String
-        return (s(), s(:compact => false), s(:compact => true))
+    function _built_type_string(compact::Int, x::Type)
+        if @generated
+            T = _built_known(x)
+            return T === nothing ? :(sprint(_built_type, x)) : _built_texts(show, T)
+        else
+            sprint(_built_type, x)
+        end
     end
+    # as a prompt shows a type: what its short name stands for, a function's name, an enum's values
+    function _built_type_plain(io::IO, compact::Int, x::Type)
+        if @generated
+            T = _built_known(x)
+            T === nothing && return :(_built_type(io, x))
+            a, b = _built_texts(show, MIME"text/plain"(), T), _built_texts(show, MIME"text/plain"(), T; color = true)
+            return a == b ? :(print(io, $a)) : :(print(io, get(io, :color, false) ? $b : $a))
+        else
+            _built_type(io, x)
+        end
+    end
+    # the name of a value's type, without its parameters
+    @generated _built_type_name(x) = _built_session(show_type_name, x.name)
 
     # ---- the parts of a tuple, a named tuple and a struct, each at its own type ----
     # An element or a field of unknown type prints by the errors' printer (`_built_show`): Base's plain types as in a
@@ -254,7 +283,7 @@ end
     isassigned(a::_BuiltOpenArray, i::Int...) = isassigned(a.a, i...)
     getindex(a::_BuiltOpenArray, i::Int...) = _BuiltOpen(a.a[i...])
     show(io::IO, o::_BuiltOpen) = _built_show(io, o.x)
-    show(io::IO, ::MIME"text/plain", o::_BuiltOpen) = _built_show(io, o.x)
+    show(io::IO, ::MIME"text/plain", o::_BuiltOpen) = (x = o.x; x isa Char ? show(io, MIME"text/plain"(), x) : _built_show(io, x))
     function alignment(io::IO, o::_BuiltOpen)
         s = sprint(_built_show, o.x; context = io)
         w = textwidth(s)
@@ -335,6 +364,20 @@ end
         end
         return nothing
     end
+    # a tuple's elements, each at its own type
+    @generated function join(io::IO, t::Tuple, delim, last)
+        n = fieldcount(t)
+        ex = Expr(:block)
+        for k in 1:n
+            k > 1 && push!(ex.args, :(print(io, $(k < n ? :delim : :last))))
+            push!(ex.args, :(_built_print_part(io, $(fieldtype(t, k)), getfield(t, $k))))
+        end
+        push!(ex.args, nothing)
+        return ex
+    end
+    join(io::IO, t::Tuple, delim = "") = join(io, t, delim, delim)
+    join(io::IO, t::NamedTuple, delim, last) = join(io, values(t), delim, last)
+    join(io::IO, t::NamedTuple, delim = "") = join(io, values(t), delim, delim)
     _built_print_part(io::IO, ::Type{E}, x) where {E} = _built_open(E) ? _built_print(io, x) : print(io, x)
 
     # ---- the lines of a file ----
@@ -355,4 +398,9 @@ end
         $(Expr(:new, :(EachLine{typeof(stream)}), :stream, :ondone, :keep))
     _built_lines(stream::IO, ondone::Function, keep::Bool) = (compilerbarrier(:type, ondone)(); _built_lines(stream, _built_keep, keep))
     eachline(filename::AbstractString; keep::Bool = false) = EachLine(open(filename); ondone = _built_close, keep)
+end
+
+@eval Base.Enums begin
+    # (its method would be asked for every type a program shows)
+    @inline Base.show(io::IO, ::MIME"text/plain", t::Type{<:Enum}) = Base._built_type_plain(io, t)
 end

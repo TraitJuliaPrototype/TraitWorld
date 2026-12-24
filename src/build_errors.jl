@@ -83,36 +83,44 @@
         elseif x isa UInt16; show(io, x)
         elseif x isa UInt32; show(io, x)
         elseif x isa UInt64; show(io, x)
-        elseif x isa Float32; _built_float(io, Float64(x), 9, 'f')
+        elseif x isa Float32; _built_float(io, x)
         elseif x isa Int128; show(io, x)
         elseif x isa UInt128; show(io, x)
-        elseif x isa Float16; print(io, "Float16("); _built_float(io, Float64(x), 5, 'e'); print(io, ')')
+        elseif x isa Float16; _built_float(io, x)
         else; return false
         end
         return true
     end
 
-    # a `Float32` or `Float16`: the shortest decimal that reads back as it, found with the `Float64` printer every program has
-    function _built_float(io::IO, x::Float64, digits::Int, e::Char)
-        y = x
+    # a `Float32` or `Float16`: the shortest decimal that reads back as it, found with the `Float64` printer every program
+    # has. `typed`: as `show` writes it, with its type; not in a compact text, nor printed
+    function _built_float(io::IO, v::Union{Float32,Float16}, printed::Bool = false)
+        compact = get(io, :compact, false)::Bool
+        typed = !printed && !compact
+        x = y = Float64(v)
         if isfinite(x) && x != 0.0
             m = 1.0                                 # a power of ten: `m * |x|` in 1 to 10
             while abs(x) * m < 1.0; m *= 10.0; end
             while abs(x) * m >= 10.0; m /= 10.0; end
-            for _ in 1:digits
+            for _ in 1:(compact ? 6 : v isa Float32 ? 9 : 5)
                 y = round(x * m) / m
-                (digits == 9 ? Float64(Float32(y)) : Float64(Float16(y))) == x && break
+                (v isa Float32 ? Float64(Float32(y)) : Float64(Float16(y))) == x && break
                 m *= 10.0
             end
         end
         s = string(y)
-        if e === 'f'
-            isfinite(x) || return (print(io, s); print(io, "32"); nothing)
+        if v isa Float16
+            typed ? (print(io, "Float16("); print(io, s); print(io, ')')) : print(io, s)
+        elseif !isfinite(x)
+            print(io, s); typed && print(io, "32")
+        else
             k = 0
             for i in 1:ncodeunits(s); codeunit(s, i) === UInt8('e') && (k = i); end
-            k == 0 ? (print(io, s); print(io, "f0")) : (print(io, unsafe_string(pointer(s), k - 1)); print(io, 'f'); print(io, unsafe_string(pointer(s) + k, ncodeunits(s) - k)))
-        else
-            print(io, s)
+            if k == 0 || printed
+                print(io, s); k == 0 && typed && print(io, "f0")
+            else
+                print(io, unsafe_string(pointer(s), k - 1)); print(io, 'f'); print(io, unsafe_string(pointer(s) + k, ncodeunits(s) - k))
+            end
         end
         return nothing
     end
@@ -137,9 +145,11 @@
                 _built_show(io, getfield(x, i))
             end
             print(io, n == 1 ? ",)" : ")")
-        elseif x isa Vector{Int}; _built_vector(io, "[", x)
-        elseif x isa Vector{Float64}; _built_vector(io, "[", x)
-        elseif x isa Vector{String}; _built_vector(io, "[", x)
+        elseif x isa Vector{Int}; _built_vector(io, isempty(x) ? "Int64[" : "[", x)
+        elseif x isa Vector{Float64}; _built_vector(io, isempty(x) ? "Float64[" : "[", x)
+        elseif x isa Vector{String}; _built_vector(io, isempty(x) ? "String[" : "[", x)
+        elseif x isa Vector{Any}
+            show_circular(io, x) || _built_vector(IOContext(io, :SHOWN_SET => x), "Any[", x)
         elseif x isa UnitRange{Int}; show(io, first(x)); print(io, ':'); show(io, last(x))
         elseif x isa OneTo{Int}; print(io, "Base.OneTo("); show(io, last(x)); print(io, ')')
         else
@@ -149,13 +159,14 @@
     end
     function _built_vector(io::IO, open::String, x::Vector{T}) where {T}
         n = length(x)
+        some = n > 20 && get(io, :limit, !haskey(io, :SHOWN_SET))::Bool     # an error's text is short; a value's where asked
         print(io, open)
         for i in 1:n
-            if n > 20 && i == 11
+            if some && i == 11
                 print(io, "  …  ")
-            elseif n <= 20 || i < 11 || i > n - 10
-                i > 1 && !(n > 20 && i == n - 9) && print(io, ", ")
-                show(io, x[i])
+            elseif !some || i < 11 || i > n - 10
+                i > 1 && !(some && i == n - 9) && print(io, ", ")
+                T === Any ? (isassigned(x, i) ? _built_show(io, x[i]) : print(io, "#undef")) : show(io, x[i])
             end
         end
         print(io, ']')
@@ -167,6 +178,7 @@
         elseif x isa Symbol; print(io, x)
         elseif x isa Char; print(io, x)
         elseif x isa Union{UInt8,UInt16,UInt32,UInt64}; print(io, string(UInt64(x)))
+        elseif x isa Union{Float32,Float16}; _built_float(io, x, true)
         elseif x isa AbstractString; print(io, String(x)::String)
         elseif x isa Exception; showerror(io, x)
         else; _built_show(io, x)
