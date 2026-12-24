@@ -291,6 +291,7 @@ function _recursion_grows(codes::Vector{Any})
     calls = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()
     methods_ = IdDict{Any,IdSet{Any}}()                  # a method, with the methods it calls
     chosen = IdSet{Any}()                                # the instances called as one of several matches: limited by the method's signature
+    itself = IdSet{Any}()                                # the instances that their own method calls: a recursion at any definitions
     for ci in codes
         mi = CC.get_ci_mi(ci::Core.CodeInstance)
         isdefined(ci, :edges) || continue
@@ -301,6 +302,7 @@ function _recursion_grows(codes::Vector{Any})
             e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
             (e isa Core.MethodInstance && e.def isa Method) || continue
             push!(of, e); push!(to, e.def)
+            e.def === mi.def && push!(itself, e)
             several > 0 && (several -= 1; push!(chosen, e))
         end
     end
@@ -316,13 +318,13 @@ function _recursion_grows(codes::Vector{Any})
                 e.def === first.def && e !== first && push!(again, e)
             end
         end
-        any(e -> _grown(e, first, e in chosen, length(again)), again) && return true
+        any(e -> _grown(e, first, e in chosen, !(e in itself) && length(again) <= CC.MAX_FRAMES_PASSED_OVER), again) && return true
     end
     return false
 end
-function _grown(mi::Core.MethodInstance, first::Core.MethodInstance, chosen::Bool, n::Int)
+function _grown(mi::Core.MethodInstance, first::Core.MethodInstance, chosen::Bool, passes::Bool)
     T, F, S = mi.specTypes, first.specTypes, (mi.def::Method).sig
-    n <= CC.MAX_FRAMES_PASSED_OVER && CC.lacks_definition(T, F) && return false
+    passes && CC.lacks_definition(T, F) && return false
     len(@nospecialize(t)) = length((Base.unwrap_unionall(t)::DataType).parameters)
     limited(@nospecialize(by)) = CC.limit_type_size(T, by, by, CC.InferenceParams().tuple_complexity_limit_depth, max(len(S) + 1, len(by))) !== T
     return limited(F) || chosen && limited(S)
@@ -753,9 +755,9 @@ end
 
 # whether the instance is one more step of a recursion whose types grow, on the way of records that led to `r`
 function _chain_grows(mi::Core.MethodInstance, @nospecialize(r), from::IdDict{Any,Any})
-    n = 0
+    n, itself = 0, r.mi.def === mi.def
     while r !== nothing
-        r.mi.def === mi.def && r.mi !== mi && _grown(mi, r.mi, false, n += 1) && return true
+        r.mi.def === mi.def && r.mi !== mi && _grown(mi, r.mi, false, !itself && (n += 1) <= CC.MAX_FRAMES_PASSED_OVER) && return true
         r = get(from, r, nothing)
     end
     return false
