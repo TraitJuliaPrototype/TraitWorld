@@ -5426,6 +5426,7 @@ end
 member_answer(@nospecialize(ms)) = !(ms isa Vector) ? :some : covers_bound(ms) ? :all : isempty(matches(ms)) ? :none : :some
 # (an edge whose lookup finds more methods than the limit asks nothing: its answer would never change)
 function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::Bool; edge::Bool = true)
+    sig === Union{} && return nothing       # (a call of no value, in code of Julia's that no run reaches)
     if holds_standin(st, sig)
         at_standin_set(st, sig) && return nothing
         sig, _, could = generalized(st, sig)

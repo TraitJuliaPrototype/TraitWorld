@@ -666,7 +666,14 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
 end
 
 # whether a result names a type under `Self` (`Type{<:Self}`), not the member's
-_mentions_below(@nospecialize(ex)) = ex isa Expr && ((ex.head in (:<:, :>:) && _mentions(ex, :Self)) || any(_mentions_below, ex.args))
+function _mentions_below(@nospecialize(ex))
+    ex isa Expr || return false
+    (ex.head === :<: || ex.head === :>:) && _mentions(ex, :Self) && return true
+    for a in ex.args                    # (a loop here, as in `_mentions`)
+        _mentions_below(a) && return true
+    end
+    return false
+end
 
 function _mentions_any(@nospecialize(ex), names::Vector{Symbol})
     for n in names
