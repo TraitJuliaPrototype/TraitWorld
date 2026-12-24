@@ -14,10 +14,25 @@
         if T isa DataType
             ps = T.parameters
             n = length(ps)
-            if T.name === Array.body.body.name && n == 2 && (ps[2] === 1 || ps[2] === 2)
+            name = T.name
+            if n == 2 && (ps[2] === 1 || ps[2] === 2) && (name === Array.body.body.name || name === AbstractArray.body.body.name)
+                name === Array.body.body.name || print(io, "Abstract")
                 print(io, ps[2] === 1 ? "Vector" : "Matrix")
                 ps[1] isa TypeVar && return nothing
                 print(io, '{'); _built_type(io, ps[1]); print(io, '}')
+            elseif T === BitVector || T === BitMatrix
+                print(io, T === BitVector ? "BitVector" : "BitMatrix")
+            elseif T === ComplexF64 || T === ComplexF32
+                print(io, T === ComplexF64 ? "ComplexF64" : "ComplexF32")
+            elseif name === NamedTuple.body.body.name && n == 2 && ps[1] isa Tuple && ps[2] isa DataType
+                print(io, "@NamedTuple{")
+                fs = (ps[2]::DataType).parameters
+                for i in 1:length(fs)
+                    i > 1 && print(io, ", ")
+                    print(io, getfield(ps[1]::Tuple, i)::Symbol)
+                    fs[i] === Any || (print(io, "::"); _built_type(io, fs[i]))
+                end
+                print(io, '}')
             elseif T <: Function && isdefined(T.name, :singletonname) && T.name.singletonname !== T.name.name && n == 0
                 print(io, "typeof("); print(io, T.name.singletonname::Symbol); print(io, ')')
             else
@@ -560,3 +575,6 @@ end
         return nothing
     end
 end
+
+# what a program prints of its values, and the lines it reads
+include(joinpath(@__DIR__, "build_io.jl"))

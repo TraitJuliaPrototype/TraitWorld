@@ -14,7 +14,7 @@ mutable struct BuildBase
     files::Vector{String}
     replaced::Vector{Any}     # (module, definition)
     left_out::Vector{Any}     # (module, statement): what an overlay cannot hold
-    settings::Vector{Any}     # (TypeName, field, value): a function's setting the build makes (`max_args`), applied
+    settings::Vector{Any}     # (function's TypeName or Method, field, value): a setting the build makes, applied
                               # for the check's duration (`_with_build_settings`)
 end
 const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], Any[])
@@ -23,10 +23,12 @@ const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], Any[])
 function _build_base_files()
     script = try _juliac_buildscript() catch; return String[] end
     return String[f for f in (joinpath(dirname(script), "juliac-trim-base.jl"),
-                              joinpath(dirname(script), "juliac-trim-stdlib.jl"), _BUILD_ERRORS) if isfile(f)]
+                              joinpath(dirname(script), "juliac-trim-stdlib.jl"), _BUILD_ERRORS, _BUILD_IO) if isfile(f)]
 end
 # the errors and the logging of a program built by this library: read by the check, and by the build after its own files
 const _BUILD_ERRORS = joinpath(@__DIR__, "build_errors.jl")
+# what a program prints of its values, and the lines it reads: the check reads it after the errors' file, which includes it in the build
+const _BUILD_IO = joinpath(@__DIR__, "build_io.jl")
 
 # The errors whose `showerror` the build cannot compile (traits §16): a program prints each by its type and its message,
 # as a method of the build's Base says. Decided by the program's check, in the world it read; definitions made after it
@@ -84,6 +86,10 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
         catch
             push!(st.left_out, (mod, ex))
         end
+    elseif Meta.isexpr(ex, :struct)
+        # a type the files add
+        Core.eval(mod, ex)
+        push!(st.replaced, (mod, ex))
     elseif _setting(mod, ex) !== nothing
         push!(st.settings, _setting(mod, ex))
         push!(st.replaced, (mod, ex))
@@ -105,16 +111,19 @@ function _overlay_eval(mod::Module, @nospecialize(ex))
     return nothing
 end
 
-# `setfield!(typeof(f).name, :max_args, Int32(n), :monotonic)`: `(f's TypeName, :max_args, n)`, else `nothing`. The only
-# setting of a type the build script makes; it decides how many arguments of a varargs call are specialized
+# `setfield!(typeof(f).name, :max_args, Int32(n), :monotonic)`: `(f's TypeName, :max_args, n)`, else `nothing`: how many
+# arguments of a varargs call are specialized. `setfield!(m, :nospecialize, Int32(0))`, `m` a method: `(m, :nospecialize, 0)`,
+# its arguments are specialized though it says `@nospecialize`. And `:declared`, a function's declared signatures (traits §10.4),
+# where Base's own say less than a build relies on. The only settings the build's files make
 function _setting(mod::Module, @nospecialize(ex))
     (Meta.isexpr(ex, :call) && length(ex.args) >= 4 && ex.args[1] === :setfield!) || return nothing
-    ex.args[3] == QuoteNode(:max_args) || return nothing
-    tn = try Core.eval(mod, ex.args[2]) catch; return nothing end
-    tn isa Core.TypeName || return nothing
+    fld = ex.args[3]
+    fld isa QuoteNode && fld.value in (:max_args, :nospecialize, :declared) || return nothing
+    x = try Core.eval(mod, ex.args[2]) catch; return nothing end
+    x isa (fld.value === :nospecialize ? Method : Core.TypeName) || return nothing
     v = try Core.eval(mod, ex.args[4]) catch; return nothing end
-    v isa Int32 || return nothing
-    return (tn, :max_args, v)
+    v isa (fld.value === :declared ? Core.SimpleVector : Int32) || return nothing
+    return (x, fld.value, v)
 end
 
 """
@@ -123,15 +132,18 @@ whole process; each is restored after. The check's own inference reads them (tra
 """
 function _with_build_settings(f)
     st = _BUILD_BASE_STATE
-    old = Any[(tn, fld, getfield(tn, fld, :monotonic)) for (tn, fld, _) in st.settings]
+    order(fld) = fld === :nospecialize ? :not_atomic : :monotonic
+    # (a function with no declared signature has an empty list after)
+    old = Any[(x, fld, isdefined(x, fld) ? getfield(x, fld, order(fld)) : Core.svec()) for (x, fld, _) in st.settings]
     try
-        for (tn, fld, v) in st.settings
-            setfield!(tn, fld, v, :monotonic)
+        for ((x, fld, v), (_, _, was)) in zip(st.settings, old)
+            fld === :declared && (v = Core.svec(was..., (e for e in v if !any(o -> o === e, was))...))
+            setfield!(x, fld, v, order(fld))
         end
         return f()
     finally
-        for (tn, fld, v) in old
-            setfield!(tn, fld, v, :monotonic)
+        for (x, fld, v) in old
+            setfield!(x, fld, v, order(fld))
         end
     end
 end
@@ -150,10 +162,10 @@ function _rebinding(mod::Module, @nospecialize(ex))
     return (name, other)
 end
 
-# the library's own file holds only `@eval Mod begin … end`: each definition is laid over as it is read, with no `include`
+# the library's own files hold only `@eval Mod begin … end`: each definition is laid over as it is read, with no `include`
 function _read_build_errors(file::String)
     for ex in Meta.parseall(read(file, String); filename = file).args
-        Meta.isexpr(ex, :macrocall) && _overlay_eval(Core.eval(Main, ex.args[3])::Module, ex.args[4])
+        Meta.isexpr(ex, :macrocall) && _overlay_eval(Core.eval(Main, ex.args[3])::Module, Core.eval(Main, Expr(:quote, ex.args[4])))
     end
     return nothing
 end
@@ -170,7 +182,7 @@ function _build_base()
         st.read = true
         st.files = _build_base_files()
         for file in st.files
-            file == _BUILD_ERRORS && (_read_build_errors(file); continue)
+            file in (_BUILD_ERRORS, _BUILD_IO) && (_read_build_errors(file); continue)
             # the file's `@eval Mod begin … end` is this module's: it lays the definitions over
             M = Module(:BuildBase)
             ev = GlobalRef(@__MODULE__, :_overlay_eval)
