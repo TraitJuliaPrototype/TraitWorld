@@ -41,9 +41,36 @@ end
            "main(args::Vector{String}) = (println(Core.stdout, area(A())); 0)"]
     need, left = TraitWorld._needed_definitions(ins, :main)
     @test need == [ins[1], ins[2], ins[4], ins[6]] && left == 2
+    # a method for someone else's function is kept with the type it is for, and a method defined again once, the last
+    ins = ["struct A2; end", "struct B2; end", "Base.show(io::IO, a::A2) = print(io, \"a\")", "Base.show(io::IO, b::B2) = print(io, \"b\")",
+           "length(x::B2)::Int = 1", "main(args::Vector{String}) = (print(B2()); 1)", "main(args::Vector{String}) = (print(A2()); 0)"]
+    foreach(t -> include_string(Main, t, "REPL[1]"), ins[[1, 2, 6]])
+    need, left = TraitWorld._needed_definitions(ins, :main)
+    @test need == ins[[1, 3, 7]] && left == 4
     # with no prompt and no file, the build has nothing to load
     Core.eval(Main, Meta.parse("__tw_noprompt_main(args::Vector{String}) = 0"))
     @test_throws ArgumentError make_executable(Main.__tw_noprompt_main, "x")
+end
+
+@testset "a struct whose text the session does not have, and what it does not write out" begin
+    # each struct from its type, evaluated again, is the same
+    for (i, t) in enumerate(["struct T1; a::Int; b::Vector{Union{Missing, Float64}}; end", "mutable struct T2{A<:Real, B} <: AbstractVector{B}; const a::A; @atomic b::Int; c; end",
+                             "struct T3{N, T<:Tuple{Vararg{Int, N}}}; var\"a b\"::T; f::Val{:x}; end", "struct T4 end"])
+        include_string(Main, t, "REPL[$i]")
+        name = Symbol("T", i)
+        T = @invokelatest getglobal(Main, name)
+        m = Module(:Again)
+        S = Core.eval(m, Expr(:toplevel, Meta.parse(TraitWorld._struct_text(name, T)), name))
+        @test fieldnames(S) == fieldnames(T) && ismutabletype(S) == ismutabletype(T) && string(supertype(S)) == string(supertype(T))
+        @test repr(S; context = :module => m) == repr(T; context = :module => Main)
+        @test all(i -> isconst(S, i) == isconst(T, i) && Base.isfieldatomic(S, i) == Base.isfieldatomic(T, i), 1:fieldcount(Base.unwrap_unionall(T)))
+        @test TraitWorld._same_struct(TraitWorld._inner_definition(Meta.parse(t)), T)
+    end
+    @test !TraitWorld._same_struct(Meta.parse("struct T1; a::Int; b::Vector{Float64}; end"), @invokelatest getglobal(Main, :T1))
+    needed(ins...) = (foreach(t -> include_string(Main, t, "REPL[1]"), ins); @invokelatest TraitWorld._needed_definitions(collect(String, ins), :main))
+    @test needed("eval(:(struct Made; a::Int; end))", "main(args::Vector{String}) = Made(1).a")[1][1] == "struct Made\n    a::getglobal(Core, :Int64)\nend"
+    @test_throws "`level`, a variable of this session (`level = 3`)" needed("level = 3", "main(args::Vector{String}) = level")
+    @test needed("main(args::Vector{String}) = (level = 4; level)")[1] == ["main(args::Vector{String}) = (level = 4; level)"]
 end
 
 # `bundle = true`: what goes into a bundle and what is refused. The programs here are C's, linked by `cc`, that hold what
