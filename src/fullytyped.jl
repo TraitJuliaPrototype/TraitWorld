@@ -142,17 +142,84 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
                             nm[1], package, nm[2], nm[3], asserted)
 end
 
+# The closed check, run in the world where Julia's image ends: the compiler's code is in that image, and no package ends it
+# there. In the latest world a package's method of a function the compiler uses ends that code, and the first report would
+# compile the compiler again (finding 665). (The compiler's own world, where every other call of it here runs, is before its
+# verifier. The check asks the memberships of `world`, which it is given.)
+_closed_check(keep::CC.ClosedCheck, mis::Vector{Any}, world::UInt) =
+    Core._call_in_world(Base.get_require_world(), Core.kwcall, (; keep), CC.closed_check, mis, world)
+
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
-const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package) => the closed check kept for it
+const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package, modular) => a package's closed check kept for the entry; build Base => the programs' one
 # The kept checks ended, their code taken out of the caches: a session keeps them for the next call; a process that writes
 # an image has none, and the image would hold their code (traits §14.1, the check leaves nothing in the world)
 function _drop_kept_checks!()
     world = Base.get_world_counter()
     for c in values(_CHECKS_KEPT)
-        CC.closed_drop!(c, world)
+        Base.invoke_in_typeinf_world(CC.closed_drop!, c, world)
     end
-    empty!(_CHECKS_KEPT)
+    empty!(_CHECKS_KEPT); _PROGRAM_ENTRY[] = nothing
     return nothing
+end
+# The check of the programs asked about in this session: one, for its code that read no member is the same in every
+# program. What read the members is this entry's own, by the types its code uses (compiler §7.6): it ends, with its
+# callers, where another entry is asked about, as between two rounds of one check. Taken out while it is used: a report
+# asked for meanwhile has a check of its own, and a check that raised is dropped (`_keep_program_check!`)
+const _PROGRAM_ENTRY = Ref{Any}(nothing)
+function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
+    keep = get(_CHECKS_KEPT, base, nothing)
+    keep === nothing && return CC.ClosedCheck(base; package = false, modular = false)
+    keep = keep::CC.ClosedCheck
+    delete!(_CHECKS_KEPT, base)
+    _PROGRAM_ENTRY[] === sig && return keep
+    active = CC.closed_active!(keep)
+    try
+        union!(keep.tables.operation_instances, keep.opinsts)
+        stale = IdSet{Any}()
+        Base.invoke_in_typeinf_world(CC.closed_build_reinfer!, world, stale, keep)
+        Base.invoke_in_typeinf_world(CC.closed_invalidate_callers!, keep.codes, stale, world, keep)
+        held = Any[]
+        for ci in keep.codes
+            ci in stale ? CC.closed_unlink_code!(ci::Core.CodeInstance) : push!(held, ci)
+        end
+        keep.codes = held
+    finally
+        CC.closed_active!(active)
+    end
+    empty!(keep.opinsts); empty!(keep.results); empty!(keep.counts)
+    return keep
+end
+function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(base), whole::Bool)
+    drop = whole ? get(_CHECKS_KEPT, base, nothing) : keep
+    drop === nothing || Base.invoke_in_typeinf_world(CC.closed_drop!, drop, world)
+    whole && (_CHECKS_KEPT[base] = keep; _PROGRAM_ENTRY[] = sig)
+    return nothing
+end
+# The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
+# callees it calls and those it inlined
+function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
+    held = IdDict{Core.MethodInstance,Vector{Any}}()
+    for ci in keep.codes
+        ci = ci::Core.CodeInstance
+        ci.min_world <= world <= ci.max_world && push!(get!(() -> Any[], held, CC.get_ci_mi(ci)), ci)
+    end
+    out, seen, work = Any[], IdSet{Any}(), Any[(mi, false)]
+    while !isempty(work)
+        (m, done) = pop!(work)::Tuple{Core.MethodInstance,Bool}
+        cis = get(held, m, nothing)
+        cis === nothing && continue
+        done && (append!(out, cis); continue)
+        m in seen && continue
+        push!(seen, m); push!(work, (m, true))
+        for ci in Iterators.reverse(cis)
+            isdefined(ci, :edges) || continue
+            for e in Iterators.reverse((ci::Core.CodeInstance).edges)
+                e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+                e isa Core.MethodInstance && !(e in seen) && push!(work, (e, false))
+            end
+        end
+    end
+    return out
 end
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
@@ -170,7 +237,7 @@ call's place in the code as written: its instance and statement), the site and i
 A call that no method takes at the types it knows (the verifier's "no method", traits §14) is listed apart, with the
 calls that reach it, by who answers for it (rule 15): refused, reported, elsewhere.
 Returns the sites, the indices of the session's sites they name, the refusals' texts, the "no method" sites' three
-lists, the asserted results and the calls that select a pirate's method (the check's code, `_pirate_sites`);
+lists, the asserted results, the calls that select a pirate's method (`_pirate_sites`) and the check's code the entry reaches;
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
 function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
@@ -188,8 +255,17 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
     # and keeps the rest
     # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
     modular = package && _MODULAR[]
-    keep = get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular))
-    errors, parents = _with_build_settings(() -> CC.closed_check(Any[mi], world, base; keep))
+    keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular)) :
+        _take_program_check!(sig, world, base)
+    whole = false
+    errors, parents, codes = try
+        found = _with_build_settings(() -> _closed_check(keep, Any[mi], world))
+        reached = _reached_codes(keep, mi, world)
+        whole = true
+        (found[1], found[2], reached)
+    finally
+        package || _keep_program_check!(keep, sig, world, base, whole)
+    end
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
     used = Set{Int}()
@@ -280,7 +356,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false)
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause))
     end
-    return sites, used, refusals, nomethods, asserted, _pirate_sites(keep, world)
+    return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes
 end
 
 # the places in the code as written of a fault's statement and of the calls that reach it (the build's callers): each
@@ -302,15 +378,14 @@ end
 
 """
 The calls of the build's check's code that select a pirate's method (facts §11.3's lint; traits §14): each dispatch edge
-of each code instance the check made, valid in `world`, whose method is neither owned nor Julia's, nor a membership's
+of each code instance the entry reaches (`_reached_codes`), whose method is neither owned nor Julia's, nor a membership's
 method, and whose definer holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
 line where the caller's record reaches the edge, else at the caller's method; one per method and line.
 """
-function _pirate_sites(keep, world::UInt)
+function _pirate_sites(codes::Vector{Any}, world::UInt)
     pirates = RuntimeSite[]
-    for ci in keep.codes
-        ci isa Core.CodeInstance || continue
-        (ci.min_world <= world <= ci.max_world) || continue
+    for ci in codes
+        ci = ci::Core.CodeInstance
         isdefined(ci, :edges) || continue
         caller = CC.get_ci_mi(ci)
         for (sigx, e) in CC.ForwardToBackedgeIterator(ci.edges)
@@ -432,7 +507,7 @@ function (q::_SessionRecords)(@nospecialize(t))
             r = CC.call_record(ci)
             (r !== nothing && (r::CC.CallRecord).facts) && return r
         end
-        rec, how = CC.call_record_on_demand(mi, q.world, true)
+        rec, how = Base.invoke_in_typeinf_world(CC.call_record_on_demand, mi, q.world, true)
         q.ondemand[how] = get(q.ondemand, how, 0) + 1
         how === :differs ? nothing : rec
     end
@@ -456,7 +531,7 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return (; sites, at, result, result_cause, complete, unread, read = nread)
     mi0 = CC.specialize_method(ms[1]::Core.MethodMatch)
-    result = try CC.typeinf_type(CC.NativeInterpreter(world; facts = true), mi0) catch; nothing end
+    result = try Base.invoke_in_typeinf_world(CC.typeinf_type, CC.NativeInterpreter(world; facts = true), mi0) catch; nothing end
     result === nothing && (result = Any)
     r0 = q(mi0)
     r0 === nothing && return (; sites, at, result, result_cause, complete, unread, read = nread)
@@ -1160,9 +1235,10 @@ function _fully_typed_hook(site::Core.SimpleVector)
         _runtime_site(_warned_instead, mi, err)::Bool || throw(err)
         return nothing
     end
-    _runtime_site(() -> @warn "@warn_not_fully_typed: " * sprint(showerror, err))
+    _runtime_site(_warn_report, err)
     return nothing
 end
+_warn_report(err::NotFullyTypedError) = (@warn "@warn_not_fully_typed: " * sprint(showerror, err); nothing)
 
 """
     @enforce_fully_typed f(…) = …

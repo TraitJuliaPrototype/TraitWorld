@@ -222,11 +222,11 @@ entries at other types.
 function program_report(@nospecialize(main), @nospecialize(argtypes::Tuple); modules::Vector{Module} = Module[])
     sig = Base.signature_type(main, argtypes)
     check = TW.fully_typed_by_type(sig)
-    keep = get(TW._CHECKS_KEPT, (sig, TW._build_base(), false, false), nothing)
-    keep isa CC.ClosedCheck || throw(ArgumentError(string(TW._callform(sig), " selects no one method")))
+    world = Base.get_world_counter()
+    ms = Base._methods_by_ftype(sig, 1, world)
+    (ms isa Vector && length(ms) == 1) || throw(ArgumentError(string(TW._callform(sig), " selects no one method")))
     reached = IdSet{Method}()
-    for ci in keep.codes
-        (@atomic :acquire (ci::Core.CodeInstance).max_world) == typemax(UInt) || continue
+    for ci in TW._reached_codes(TW._CHECKS_KEPT[TW._build_base()]::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
         m = CC.get_ci_mi(ci).def
         m isa Method && push!(reached, m)
     end

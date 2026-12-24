@@ -224,5 +224,6 @@ ccall(:jl_set_library_module, Cvoid, (Any,), @__MODULE__)
 @static if _BOUNDS_COMPILED
     include("bounds_workload.jl")
 end
+include("report_workload.jl")
 
 end # module
