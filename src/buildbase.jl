@@ -398,6 +398,7 @@ is precompiled, and where this Julia has no such files.
 function _build_base()
     ccall(:jl_generating_output, Cint, ()) != 0 && return nothing
     _runtime_site(_read_loaded!)
+    _runtime_site(_load_left!)                      # (what earlier sessions' checks left, once the replacements are laid)
     return _laid_base()
 end
 _laid_base() = isempty(_BUILD_BASE_STATE.replaced) ? nothing : _BUILD_BASE

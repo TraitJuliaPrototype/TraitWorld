@@ -72,6 +72,7 @@ function ask_build(@nospecialize(sig), world::UInt, base)
         return Answer(:fails, string("the closed check raised ", first(sprint(showerror, e), 200)))
     finally
         CC.closed_drop!(keep, world)
+        TW._note_left!(keep)
     end
     filter!(p -> !(p.first in (Exception, AbstractString, CC.ClosedRaised)), members)      # no trait's: any program's errors print
     V = CC.TrimVerifier

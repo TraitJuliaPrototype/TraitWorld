@@ -225,7 +225,7 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     if keep.kept !== nothing
         # what holds for every program is kept under an owner of its own: the rest was the other entry's
         _in_compiler(CC.closed_drop!, world, keep, world)
-        empty!(keep.opinsts); empty!(keep.results); empty!(keep.counts)
+        empty!(keep.opinsts); empty!(keep.results); empty!(keep.tables.members_read)
         return keep
     end
     active = CC.closed_active!(keep)
@@ -242,10 +242,11 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     finally
         CC.closed_active!(active)
     end
-    empty!(keep.opinsts); empty!(keep.results); empty!(keep.counts)
+    empty!(keep.opinsts); empty!(keep.results); empty!(keep.tables.members_read)
     return keep
 end
 function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(base), whole::Bool)
+    _note_left!(keep)
     drop = whole ? get(_CHECKS_KEPT, base, nothing) : keep
     drop === nothing || _in_compiler(CC.closed_drop!, world, drop, world)
     whole && (_CHECKS_KEPT[base] = keep; _PROGRAM_ENTRY[] = sig)
