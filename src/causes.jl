@@ -159,7 +159,7 @@ function _walk_call(tr::_Tracer, here, sv, st::Expr, id::Int, @nospecialize(T))
     elseif f === Core.typeassert
         return _Root(:assertion, here, x, T)
     end
-    if length(st.args) >= 2 && f in (iterate, getindex, getfield, Base.indexed_iterate, first, last, only)
+    if length(st.args) >= 2 && _takes_a_part(f)
         # an element of a container that may hold any: where the container is made
         a = st.args[2]
         C = CC.widenconst(_operand_type(sv, a))
@@ -206,6 +206,9 @@ function _walk_set(tr::_Tracer, stack, @nospecialize(x), at::Int)
     x isa Core.SSAValue || return nothing
     T = CC.widenconst(_operand_type(sv, x))
     (T <: IO || T <: Function) && return nothing
+    # (a box's value, taken out by the method the library makes for the box: no text of the user's)
+    st = _statement(sv, x.id)
+    Meta.isexpr(st, :call) && any(a -> CC.widenconst(_operand_type(sv, a)) <: Dynamic, st.args[2:end]) && return nothing
     return _Root(:set, [(mi, x.id); stack[2:end]], x, T)
 end
 
@@ -420,6 +423,8 @@ function _value_text(sv, @nospecialize(x), at::Int, depth::Int = 0)
     end
     return _literal_text(x)
 end
+# (written out: a test in a tuple of functions is compiled in the session)
+_takes_a_part(@nospecialize(f)) = f === iterate || f === getindex || f === getfield || f === Base.indexed_iterate || f === first || f === last || f === only
 _literal_text(@nospecialize(v)) = v isa Union{Number,AbstractString,Char,Nothing,Missing} ? (s = repr(v); length(s) > 40 ? "…" : s) :
     v isa Union{Type,Function,Module} ? sprint(show, v; context = :module => Main) : "…"
 function _call_text(sv, st::Expr, at::Int, depth::Int)
@@ -438,6 +443,8 @@ function _call_text(sv, st::Expr, at::Int, depth::Int)
     if f === getindex && length(as) >= 1
         return string(arg(as[1]), "[", join(map(arg, as[2:end]), ", "), "]")
     elseif (f === Base.getproperty || f === getfield) && length(as) >= 2 && _operand_value(sv, as[2]) isa Symbol
+        # (a box's value is the box, as the user wrote it)
+        _operand_value(sv, as[2]) === :object && CC.widenconst(_operand_type(sv, as[1])) <: Dynamic && return arg(as[1])
         return string(arg(as[1]), ".", _operand_value(sv, as[2]))
     elseif f === Core.typeassert && length(as) == 2
         return string(arg(as[1]), "::", arg(as[2]))

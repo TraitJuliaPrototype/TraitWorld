@@ -150,6 +150,14 @@ function _rebinding(mod::Module, @nospecialize(ex))
     return (name, other)
 end
 
+# the library's own file holds only `@eval Mod begin … end`: each definition is laid over as it is read, with no `include`
+function _read_build_errors(file::String)
+    for ex in Meta.parseall(read(file, String); filename = file).args
+        Meta.isexpr(ex, :macrocall) && _overlay_eval(Core.eval(Main, ex.args[3])::Module, ex.args[4])
+    end
+    return nothing
+end
+
 """
 The overlay method table with the build's replacements of Base's methods, read from the build
 script's files at the first call in a session; `nothing` in a build's own process, while a package
@@ -162,6 +170,7 @@ function _build_base()
         st.read = true
         st.files = _build_base_files()
         for file in st.files
+            file == _BUILD_ERRORS && (_read_build_errors(file); continue)
             # the file's `@eval Mod begin … end` is this module's: it lays the definitions over
             M = Module(:BuildBase)
             ev = GlobalRef(@__MODULE__, :_overlay_eval)
