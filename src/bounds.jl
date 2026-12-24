@@ -4475,7 +4475,7 @@ function drop_code!()
             (mi isa Core.MethodInstance && isdefined(mi, :cache)) || continue
             ci = mi.cache
             drop = nothing
-            standin = CC.has_standin(mi.specTypes)
+            standin = CC.has_standin(mi.specTypes) && TW._at_standin(mi.specTypes)
             while ci isa Core.CodeInstance
                 if ci.owner in owners || (standin && !(ci.owner isa CC.ClosedCheck))
                     drop === nothing && (drop = Core.CodeInstance[])
