@@ -26,12 +26,8 @@ end
     _built_property(key, @nospecialize(v), ::Nothing) = v
     _built_property(key, @nospecialize(v), ::Type) = v isa Type ? v : _built_no_property(key, v, Type)
     _built_property(key, @nospecialize(v), ::T) where {T} = v isa T ? v : _built_no_property(key, v, T)
-    @noinline function _built_no_property(key, @nospecialize(v), @nospecialize(T))
-        io = IOBuffer()
-        print(io, "the property "); _built_show(io, key); print(io, " of an IOContext is read as a "); _built_type(io, T)
-        print(io, " in this program, and holds a "); _built_type(io, typeof(v))
-        throw(ArgumentError(String(_unsafe_take!(io))))
-    end
+    @noinline _built_no_property(key, @nospecialize(v), @nospecialize(T)) =
+        throw(TypeError(:get, key isa Symbol ? string("property :", key) : "a property", T, v))
     # The same where only `IO` is known of the stream: Base's two operations there, by declared signatures (traits §10.4)
     _built_declared(f) = isdefined(typeof(f).name, :declared) ? getfield(typeof(f).name, :declared, :monotonic) : Core.svec()
     setfield!(typeof(haskey).name, :declared, Core.svec(_built_declared(haskey)..., Core.svec(Tuple{typeof(haskey),IO,Any}, Bool, nothing, Base, :build_io, 0)), :release)

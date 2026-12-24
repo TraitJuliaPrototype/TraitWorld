@@ -479,6 +479,7 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     # `each`: per method, `(overrides, branch, where)`: the narrowed branches of one level, checked in one closed check
     # (GT-39; the review of FT-S1, §4, batching 1)
     br(i) = each === nothing ? branch : each[i][2]::String
+    base = _build_base()                            # (read before the world is taken, as `fully_typed` does)
     world = Base.get_world_counter()
     out = Vector{Any}(undef, length(ms))
     sigs = Any[]; idx = Int[]; allvars = Vector{Vector{StandInVar}}(); places = Vector{Set{Int}}()
@@ -506,7 +507,6 @@ function _check_methods(ms::Vector{Method}; root::Union{Nothing,Module} = nothin
     isempty(sigs) && return MethodCheck[out...]
     rootmod = root === nothing ? _package_root(ms[1].module) : root
     st = _BoundaryState(rootmod, strict_base, BoundaryUse[], Set{Any}())
-    base = _build_base()
     # (its frames' typed code as written is kept for the walk: one inference answers both, GT-39 (a))
     keep = CC.ClosedCheck(base; package = true, hook = _BoundaryHook(st), assumed, unopt = walk, modular = _MODULAR[] && _MODULAR_CC[], root = rootmod)
     mis = Any[]
