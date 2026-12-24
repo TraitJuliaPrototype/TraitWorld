@@ -2940,6 +2940,11 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     known = known_args(st, argtypes)
     left === nothing && all(a -> a isa Const, argtypes) && return asked(raise_checked_known(interp, st, sv, dflt(), atype, fm, max_methods, known))
     rt, exct, by = julia_known(st, atype, known, max_methods)
+    # (the same of a call that Julia's method takes and raises in, a value that the replacements make given to it: `logging_error`)
+    if rt === Union{} && is_julias(fm)
+        r = replaced_result(interp, st, atype)
+        r === nothing || r === Union{} || return done(r)
+    end
     split_raise_rule!(st, sv, fm, atype, atype, max_methods, known)
     return asked(answers_read(raise_checked(interp, st, sv, done(told(st, sv, arginfo, atype, rt), exct), atype, fm, by), interp, st, sv, kft, fm, atype, argtypes, ms, rt, reader, left))
 end
