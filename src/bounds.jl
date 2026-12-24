@@ -2161,9 +2161,12 @@ end
 function settled_at!(st::State, sv, @nospecialize(kft), @nospecialize(atype), ms::Vector, rs::Vector{Reach})
     ls = Tuple{Any,Bool}[]
     seen, work = IdSet{Any}(), Any[]
-    beyond(m) = !is_julias(m.module) && !of_library(m) && !within(m.module, st.root) && !Base.isdispatchtuple(m.sig)
-    foreach(m -> beyond(m) && push!(work, own_policy_code(CC.specialize_method(mkmatch(atype, m, true)), st.world)), ms)
-    foreach(r -> foreach(mi -> beyond(mi.def) && push!(work, own_policy_code(mi, st.world)), r.insts), rs)
+    for m in ms
+        beyond(st, m) && push!(work, own_policy_code(CC.specialize_method(mkmatch(typeintersect(atype, m.sig), m, true)), st.world))
+    end
+    for r in rs, mi in r.insts
+        beyond(st, mi.def) && push!(work, own_policy_code(mi, st.world))
+    end
     whole = true
     while !isempty(work)
         x = pop!(work)
@@ -2179,12 +2182,26 @@ function settled_at!(st::State, sv, @nospecialize(kft), @nospecialize(atype), ms
             (c.edges[i] === Core.methodtable && taken_by_none(s)) || continue
             whole = false
             sure = its || c.rettype === Union{}
-            (its || names_open(st, s, sure || !all_julias(s))) && add_lack!(ls, s, sure)
+            (its || (names_open(st, s, true) && (!all_julias(s) || (sure && of_call(atype, s))))) && add_lack!(ls, s, sure)
         end
         foreach(e -> e isa Union{Core.CodeInstance,Core.MethodInstance} && push!(work, e), c.edges)
     end
     whole && foreach(x -> x isa Core.CodeInstance && push!(SETTLED, x), seen)
     return note_lacks!(st, sv, kft, ls)
+end
+# (another package's method, whose own check did not read it at the types of the call: not every type of it is stated)
+function beyond(st::State, m::Method)
+    (is_julias(m.module) || of_library(m) || within(m.module, st.root)) && return false
+    k = is_kwcall(m) ? keywords(m) : nothing
+    return !Base.isdispatchtuple(k === nothing ? m.sig : k.sig)
+end
+# (a call at Julia's types alone is the package's question where the types are those it was called at: `isless` of two `Nothing` at a `Vector{Nothing}`)
+function of_call(@nospecialize(atype), @nospecialize(s))
+    for p in (Base.unwrap_unionall(s)::DataType).parameters[2:end]
+        p isa DataType && p.name === Type.body.name && (p = p.parameters[1])
+        names(atype, p) || return false
+    end
+    return true
 end
 const SETTLED = IdSet{Core.CodeInstance}()        # code in which a method takes each call (a code instance's edges stay)
 # (at the module's own types a call in Julia's code that no method takes, where every run of its frame gets there; at an open type it may stand on a branch that no
@@ -4589,7 +4606,7 @@ function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospeci
             why = Any[]
             for e in es
                 r = CC.operation_entry_result(e::Core.SimpleVector, s)
-                r === nothing || ask_below(st, rt, r) || push!(why, Msg("returns ", rt, ", outside the contract's ", r))
+                r === nothing || ask_within(st, rt, r) || push!(why, Msg("returns ", rt, ", outside the contract's ", r))
             end
             append!(why, function_problems(X, p, kft))
             if isempty(why) && !isempty(es) && (r = familys_result(st, m, s, p)) !== nothing && !ask_below(st, rt, r)
@@ -4603,6 +4620,9 @@ function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospeci
     end
     return nothing
 end
+# (whether a set holds a type of the family's, `Measurement{T}` a `FloatLike`: asked at every type of its bound, which a kept verdict can name)
+ask_within(st::State, @nospecialize(a), @nospecialize(b)) =
+    (holds_standin(st, a) && !holds_standin(st, b) && has_open(b) && ask_below(st, first(generalize(st, a)), b)) || ask_below(st, a, b)
 # the result of the method that serves a family of another package's where this one is not, as the family's callers know it: at the family,
 # each type of this method's package any (`Ring{My}`: `Ring{T}`), so that no method of this package's is read. (`nothing`: the type is the package's own)
 function familys_result(st::State, m::Method, @nospecialize(sig), @nospecialize(p))
