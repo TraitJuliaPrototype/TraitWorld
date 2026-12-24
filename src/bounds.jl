@@ -97,8 +97,9 @@ mutable struct FrameNotes
     consts::Vector{Tuple{Int,CC.InferenceResult}}   # the inferences at constants its calls rest on, by statement
     linked::Vector{Any}             # the code its verdict rests on that its own edges do not name (`link!`)
     lacks::Vector{Tuple{Any,Bool}}  # in Julia's code read: the calls that some type under the bound has no method for, and whether none has (`lack!`)
+    beyond::Vector{Tuple{Any,Bool}} # those of the code its calls run, and whether each run of the frame with the call ends there (`note_lacks!`)
 end
-FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[], Tuple{Int,CC.InferenceResult}[], Any[], Tuple{Any,Bool}[])
+FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[], Tuple{Int,CC.InferenceResult}[], Any[], Tuple{Any,Bool}[], Tuple{Any,Bool}[])
 # A question whose answer a verdict rests on, and which Julia's edges do not hold: the engine's own lookups (`:lookup`: the
 # signature, the mode), results of Julia's it asked for (`:julia`: the call; `:known`: at its constants), tests of types that name an open set
 # (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:checked`, `:discharged`, `:residuals`,
@@ -1806,7 +1807,7 @@ struct Reach
     methods::Vector{Method}                 # the first methods, not Julia's, on each path of the code's edges
     insts::Vector{Core.MethodInstance}      # and the types they run at
     called::Vector{Any}                     # the types of the functions called there
-    lacks::Vector{Any}                      # the calls in Julia's code, at types not all Julia's, that no method takes
+    lacks::Vector{Tuple{Any,Bool}}          # the calls in Julia's code, at types not all Julia's, that no method takes; whether every run of a frame ends there
     complete::Bool                          # no call is left to dispatch on a path that returns
     keeps_none::Bool                        # it has no effect outside: what it was given is in its result or nowhere
 end
@@ -1822,8 +1823,20 @@ function taken_by_none(@nospecialize(s))
     return get!(() -> (ms = matches(lookup(s, 1, world)); ms isa Vector && isempty(ms)), D, s)
 end
 # (a lookup that found less than the call may be is an edge at the method table)
-taken_by_none!(lacks::Vector{Any}, edges) = for i in 2:length(edges)
-    edges[i] === Core.methodtable && (s = edges[i-1]; !all_julias(s)) && taken_by_none(s) && !(s in lacks) && push!(lacks, s)
+taken_by_none(edges, i::Int) = edges[i] === Core.methodtable && !all_julias(edges[i-1]) && taken_by_none(edges[i-1])
+any_taken_by_none(c::Core.CodeInstance) = any(i -> taken_by_none(c.edges, i), 2:length(c.edges))
+# such calls, each with whether its frame never returns: every run that gets there ends (else it may be one arm of several)
+function taken_by_none!(lacks::Vector{Tuple{Any,Bool}}, c::Core.CodeInstance)
+    for i in 2:length(c.edges)
+        taken_by_none(c.edges, i) || continue
+        add_lack!(lacks, c.edges[i-1], c.rettype === Union{})
+    end
+    return nothing
+end
+function add_lack!(lacks::Vector{Tuple{Any,Bool}}, @nospecialize(s), certain::Bool)
+    k = findfirst(l -> l[1] == s, lacks)
+    k === nothing ? push!(lacks, (s, certain)) : certain && (lacks[k] = (s, true))
+    return nothing
 end
 function all_julias(@nospecialize(t), d::Int = 0)
     d > 8 && return true
@@ -1834,7 +1847,7 @@ function all_julias(@nospecialize(t), d::Int = 0)
 end
 function reach_of(ci::Core.CodeInstance)
     return get!(REACH, ci) do
-        ms = Method[]; insts = Core.MethodInstance[]; called = Any[]; lacks = Any[]
+        ms = Method[]; insts = Core.MethodInstance[]; called = Any[]; lacks = false
         known = true
         seen = IdSet{Any}()
         work = Any[ci]
@@ -1856,20 +1869,21 @@ function reach_of(ci::Core.CodeInstance)
                 known = false
             elseif c === x
                 push_edges!(work, c.edges)
-                taken_by_none!(lacks, c.edges)
+                lacks |= any_taken_by_none(c)
             else
                 push!(work, c)
             end
         end
-        known && isempty(ms) && isempty(lacks) && foreach(x -> x isa Core.CodeInstance && push!(NO_REACH, x), seen)
+        known && isempty(ms) && !lacks && foreach(x -> x isa Core.CodeInstance && push!(NO_REACH, x), seen)
         e = CC.decode_effects(ci.ipo_purity_bits)
         TRACE[] && trace(:reach, (CC.get_ci_mi(ci).specTypes, known, length(seen), called))
-        Reach(ms, insts, called, lacks, known && CC.is_nodyncall(e), CC.is_effect_free(e))
+        Reach(ms, insts, called, lacks ? lacks_through!(Tuple{Any,Bool}[], ci) : Tuple{Any,Bool}[], known && CC.is_nodyncall(e), CC.is_effect_free(e))
     end
 end
 
-# the calls that no method takes in a call's code, through every package's but the module's own, which is read
-function lacks_through!(lacks::Vector{Any}, ci::Core.CodeInstance, root::Module)
+# the calls that no method takes in a call's code, through Julia's, or every package's but the module's own, which is read. (Along the code
+# each edge names: what a frame does at the constants it is called with, a field's name, is not what its instance does at any.)
+function lacks_through!(lacks::Vector{Tuple{Any,Bool}}, ci::Core.CodeInstance, root::Union{Nothing,Module} = nothing)
     seen = IdSet{Any}()
     work = Any[ci]
     while !isempty(work)
@@ -1877,11 +1891,11 @@ function lacks_through!(lacks::Vector{Any}, ci::Core.CodeInstance, root::Module)
         (x in seen || x in NO_REACH) && continue
         push!(seen, x)
         m = (x isa Core.CodeInstance ? CC.get_ci_mi(x) : x::Core.MethodInstance).def
-        m isa Method && within(m.module, root) && continue
+        m isa Method && (root === nothing ? !is_julias(m.module) : within(m.module, root)) && continue
         c = x isa Core.CodeInstance ? x : owned_ci(x, nothing)
         (c === nothing || !isdefined(c, :edges)) && continue
-        taken_by_none!(lacks, c.edges)
-        foreach(e -> e isa Union{Core.CodeInstance,Core.MethodInstance} && push!(work, e), c.edges)     # (the code itself: a package infers in its own way)
+        taken_by_none!(lacks, c)
+        foreach(e -> e isa Union{Core.CodeInstance,Core.MethodInstance} && push!(work, e), c.edges)
     end
     return lacks
 end
@@ -2003,12 +2017,12 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     open || none_takes!(st, sv, kft, rs)
     # (a declaration of another package that passed: its code at a type of the module's own, which its check read at the bound only)
     if !open && names_own(st, atype) && any(m -> !is_julias(m.module) && !within(m.module, st.root), ms)
-        ls = Any[]
+        ls = Tuple{Any,Bool}[]
         for m in ms
             ci = own_policy_code(mkmatch(atype, m, true), st.world)
             ci isa Core.CodeInstance && lacks_through!(ls, ci, st.root)
         end
-        note_lacks!(st, sv, kft, Tuple{Any,Bool}[(s, true) for s in ls if names_own(st, s) && names_open(st, s)])
+        note_lacks!(st, sv, kft, filter(l -> names_own(st, l[1]) && names_open(st, l[1]), ls))
     end
     given = Any[]
     for a in argtypes
@@ -2041,10 +2055,10 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     end
     return nothing
 end
-# (at the module's own types a call in Julia's code that no method takes; at an open type it may stand on a branch that no
+# (at the module's own types a call in Julia's code that no method takes, where every run of its frame gets there; at an open type it may stand on a branch that no
 # type under the bound takes: `sort` asks `signbit` of floats)
 function none_takes!(st::State, sv, @nospecialize(kft), rs::Vector{Reach}; open::Bool = false)
-    ls = Tuple{Any,Bool}[(s, !open) for r in rs for s in r.lacks if names_own(st, s)]
+    ls = Tuple{Any,Bool}[(s, ends && !open) for r in rs for (s, ends) in r.lacks if names_own(st, s)]
     own_frame(st, sv) || filter!(l -> names_open(st, l[1]), ls)
     return note_lacks!(st, sv, kft, ls)
 end
@@ -2052,8 +2066,8 @@ end
 function note_lacks!(st::State, sv, @nospecialize(kft), ls::Vector{Tuple{Any,Bool}})
     isempty(ls) && return nothing
     own_frame(st, sv) && return say_lacks!(st, sv, kft, ls)
-    n = frame_notes(st, sv).lacks
-    foreach(l -> any(o -> o[1] == l[1], n) || push!(n, l), ls)
+    n = frame_notes(st, sv).beyond
+    foreach(l -> add_lack!(n, l[1], l[2]), ls)
     return nothing
 end
 # whether the code reached calls the function (or the type) given; how many of the arguments' types name it
@@ -2380,6 +2394,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         ms = ask_lookup(st, atype, 8)
         ms isa Vector && !covers_bound(ms) &&
             (quiet ? lack!(st, sv, atype, atype, isempty(ms)) : fault!(st, sv, :nomethod, fm, Msg("a declared call no method takes: ", atype)))
+        quiet && ms isa Vector && isempty(ms) && return done(Union{})
         if !isconcretetype(drt) && Base.isdispatchtuple(atype)
             m = ask_meet(st, drt, julia_rt(st, atype, max_methods))
             m === Union{} || (drt = m)
@@ -2755,8 +2770,7 @@ end
 function lack!(st::State, sv, @nospecialize(gen), @nospecialize(atype), none::Bool)
     names_open(st, atype) || return nothing
     n = frame_notes(st, sv).lacks
-    any(x -> x[1] == gen, n) || push!(n, (gen, none && names_own(st, atype)))
-    return nothing
+    return add_lack!(n, gen, none && names_own(st, atype))
 end
 # an operation at a value of an open type or of one of the module's own (or at that type itself): of a public function, or of the module's
 function names_open(st::State, @nospecialize(atype))
@@ -2798,12 +2812,15 @@ function lacks_of(st::State, owner, es::Vector{Any})
         m = x isa CC.InferenceResult ? x.linfo.def : (x::Core.MethodInstance).def
         m isa Method && is_julias(m.module) || continue
         nt = get(st.notes, x, nothing)
+        ci = owned_ci(x, owner)
         if nt !== nothing
-            foreach(l -> any(o -> o[1] == l[1], out) || push!(out, l), nt.lacks)
+            # (such a call may stand on a branch no run takes, `sortperm`'s for integers: certain only in a frame that never returns)
+            ends = x isa CC.InferenceResult ? x.result === Union{} : ci !== nothing && ci.rettype === Union{}
+            foreach(l -> add_lack!(out, l[1], l[2] && ends), nt.lacks)
+            foreach(l -> add_lack!(out, l[1], l[2]), nt.beyond)
             foreach(c -> push!(work, c[2]), nt.consts)
             push_edges!(work, nt.linked)
         end
-        ci = owned_ci(x, owner)
         ci === nothing ? (known = false) : push_edges!(work, ci.edges, nt)
     end
     known && isempty(out) && union!(st.whole, seen)
