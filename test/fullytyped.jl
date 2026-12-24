@@ -96,7 +96,7 @@ once_kw() = OnceLib.withkw(DECAY, 1.0; scale = 2.0)
     r = fully_typed(total, (Holder,))
     @test !isfullytyped(r)
     s = sprint(show, MIME"text/plain"(), r)
-    @test occursin("field `data` of `Holder` is declared AbstractVector", s)
+    @test occursin("`h.data` is an `AbstractVector`: field `data` of `Holder` is declared so", s)
     @test isfullytyped(fully_typed(twice, (Int,)))
     # through a layer: the site in the callee, its cause there
     r2 = fully_typed(nested, (Holder,))
@@ -115,7 +115,7 @@ once_kw() = OnceLib.withkw(DECAY, 1.0; scale = 2.0)
     e = try dsum(Dynamic{Datum}(DVec([1.0]))) catch e; e end
     @test e isa NotFullyTypedError
     m = sprint(showerror, e)
-    @test occursin("`ddata` returns AbstractVector at ddata(::Dynamic{", m) && !occursin("Tuple{", m)   # a call, not the tuple type
+    @test occursin("`ddata(d)` is an `AbstractVector`", m) && !occursin("Tuple{", m)   # a call, not the tuple type
 
     h = Holder([1, 2])
     @test_throws NotFullyTypedError etotal(h)

@@ -1,6 +1,7 @@
 # The build's Base (traits §16; compiler §7.6). A `juliac` build replaces some of Base's and the
-# standard libraries' methods by forms a closed build can compile: printing a type, `sprint`, logging,
-# deprecation warnings (the build script's files `juliac-trim-base.jl` and `juliac-trim-stdlib.jl`).
+# standard libraries' methods by forms a closed build can compile: printing a type, `sprint`,
+# deprecation warnings (the build script's files `juliac-trim-base.jl` and `juliac-trim-stdlib.jl`), and,
+# for `make_executable` and `make_library`, the text of an error and logging (`build_errors.jl`).
 # The check that answers for the build (`fully_typed`) infers against the same replacements: the
 # files' method definitions are read once a session into an overlay method table, which the compiler's
 # check lays over the session's methods. The session's own methods and code are not touched.
@@ -22,7 +23,31 @@ const _BUILD_BASE_STATE = BuildBase(false, String[], Any[], Any[], Any[])
 function _build_base_files()
     script = try _juliac_buildscript() catch; return String[] end
     return String[f for f in (joinpath(dirname(script), "juliac-trim-base.jl"),
-                              joinpath(dirname(script), "juliac-trim-stdlib.jl")) if isfile(f)]
+                              joinpath(dirname(script), "juliac-trim-stdlib.jl"), _BUILD_ERRORS) if isfile(f)]
+end
+# the errors and the logging of a program built by this library: read by the check, and by the build after its own files
+const _BUILD_ERRORS = joinpath(@__DIR__, "build_errors.jl")
+
+# The errors whose `showerror` the build cannot compile (traits §16): a program prints each by its type and its message,
+# as a method of the build's Base says. Decided by the program's check, in the world it read; definitions made after it
+# may give the error a `showerror` that compiles, so a later check decides again
+const _BY_NAME = Any[]                   # (the exception's type, the method laid over, the refused call)
+const _BY_NAME_WORLD = Ref{UInt}(0)
+function _print_by_name!((T, call))
+    # (Base's method, as the build's process defines it)
+    m = Core.eval(Base, Expr(:macrocall, GlobalRef(Base.Experimental, Symbol("@overlay")), LineNumberNode(0, :none),
+                             GlobalRef(@__MODULE__, :_BUILD_BASE), :(showerror(io::IO, e::$T) = print(io, _built_name(e)))))
+    push!(_BY_NAME, (T, m, call))
+    _drop_kept_checks!()
+    _BY_NAME_WORLD[] = Base.get_world_counter()
+    return nothing
+end
+function _forget_by_name!()
+    (isempty(_BY_NAME) || _BY_NAME_WORLD[] == Base.get_world_counter()) && return nothing
+    foreach(x -> Base.delete_method(x[2]), _BY_NAME)
+    empty!(_BY_NAME)
+    _drop_kept_checks!()
+    return nothing
 end
 
 _is_overlay_definition(@nospecialize(ex)) = _is_definition(Base.unwrap_macrocalls(ex)) ||
@@ -125,6 +150,14 @@ function _rebinding(mod::Module, @nospecialize(ex))
     return (name, other)
 end
 
+# the library's own file holds only `@eval Mod begin … end`: each definition is laid over as it is read, with no `include`
+function _read_build_errors(file::String)
+    for ex in Meta.parseall(read(file, String); filename = file).args
+        Meta.isexpr(ex, :macrocall) && _overlay_eval(Core.eval(Main, ex.args[3])::Module, ex.args[4])
+    end
+    return nothing
+end
+
 """
 The overlay method table with the build's replacements of Base's methods, read from the build
 script's files at the first call in a session; `nothing` in a build's own process, while a package
@@ -137,6 +170,7 @@ function _build_base()
         st.read = true
         st.files = _build_base_files()
         for file in st.files
+            file == _BUILD_ERRORS && (_read_build_errors(file); continue)
             # the file's `@eval Mod begin … end` is this module's: it lays the definitions over
             M = Module(:BuildBase)
             ev = GlobalRef(@__MODULE__, :_overlay_eval)

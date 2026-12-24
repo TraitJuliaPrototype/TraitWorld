@@ -253,12 +253,10 @@ end
 # printing a value's parts gives it.
 const _STREAMS = (IOStream, Base.PipeEndpoint, Base.TTY)
 _is_stream(@nospecialize(p)) = p === IO || p === IOContext || p === IOContext{IO}
-function _quick_statements(@nospecialize(sig))
+function _quick_statements(sigs::Vector{Any})
     keep = get(_CHECKS_KEPT, _build_base(), nothing)
     keep === nothing && return String[]
     world = Base.get_world_counter()
-    ms = Base._methods_by_ftype(sig, 1, world)
-    (ms isa Vector && length(ms) == 1) || return String[]
     out, texts = String[], IdDict{Any,String}()
     seen = IdSet{Any}()
     function ask(mi::Core.MethodInstance)
@@ -276,7 +274,7 @@ function _quick_statements(@nospecialize(sig))
         end
         return nothing
     end
-    for ci in _reached_codes(keep::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
+    for mi in _instances(sigs, world), ci in _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world)
         ask(CC.get_ci_mi(ci::Core.CodeInstance))
         isdefined(ci, :edges) || continue
         for e in ci.edges
@@ -372,8 +370,9 @@ function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundl
         # the check, in the session, while the process loads and compiles what `main` calls by its types
         statements = String[]
         try
-            r = fully_typed(main, (Vector{String},))
-            statements = _quick_statements(Base.signature_type(main, (Vector{String},)))
+            sig, beside = Base.signature_type(main, (Vector{String},)), _error_report()
+            r = fully_typed_by_type(sig; beside)
+            statements = _quick_statements(Any[sig; beside])
         catch
             kill(p)
             rethrow()
@@ -394,7 +393,7 @@ function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundl
     finally
         keep || rm(dir; recursive = true, force = true)
     end
-    _say_quick(out, length(r.sites) + length(r.nomethods), changed, haskey(_PREPARING, roots) && prepared === nothing ? _PREPARING[roots] : nothing, bundle, (time_ns() - t0) / 1e9)
+    _say_quick(out, string(nameof(main)), isfullytyped(r) ? "" : _refused(r), changed, haskey(_PREPARING, roots) && prepared === nothing ? _PREPARING[roots] : nothing, bundle, (time_ns() - t0) / 1e9)
     return out
 end
 
@@ -521,7 +520,7 @@ function _write_quick_bundle(out::String, new::String, over::String, loads::Vect
 end
 _quick_processor() = _Images.cpu_target() == "native" ? ", on processors with the instructions of $(Sys.CPU_NAME), for which its images are made" : ""
 
-function _say_quick(out::String, refused::Int, changed::Vector{String}, @nospecialize(writer), bundle::Bool, seconds::Float64)
+function _say_quick(out::String, main::String, refused::String, changed::Vector{String}, @nospecialize(writer), bundle::Bool, seconds::Float64)
     _runtime_site() do
         name = basename(out)
         s = string(name, " is written in ", round(seconds; digits = 1), " s, for the work",
@@ -534,8 +533,7 @@ function _say_quick(out::String, refused::Int, changed::Vector{String}, @nospeci
         end
         @info s
         isempty(changed) || @warn "$name holds $(join(changed, ", ")) as now on disk; this session has an earlier state, and that is what was checked. Load it again (a file: `include`; a package: a new session) before you rely on the check"
-        refused == 0 || @warn string(name, " is not fully typed: it runs, and a build without `quick` would refuse it (",
-            refused, refused == 1 ? " call" : " calls", "; `fully_typed(main, (Vector{String},))` lists them)")
+        isempty(refused) || @warn "$name runs, but is not fully typed: without `quick`, $refused; `fully_typed($main, (Vector{String},))` lists them"
     end
 end
 
@@ -674,7 +672,7 @@ function _quick_workload()
     _statement(Tuple{typeof(sum),Vector{Pair{Symbol,Tuple{Int,Float64}}}}, IdDict{Any,String}())
     _typetext(Tuple{typeof(sum),NamedTuple{(:a, :b),Tuple{Int,Real}},Tuple{Int,Vararg{Real}},Type{Int},NamedTuple{(:c,)},Val{:a},Val{(1, :b)},Val{UInt8(1)}}, IdDict{Any,String}())
     Base.CoreLogging.with_logger(Base.CoreLogging.ConsoleLogger(IOBuffer())) do
-        _say_quick("a", 1, ["a"], nothing, false, 1.0)
+        _say_quick("a", "main", "a", ["a"], nothing, false, 1.0)
     end
     return nothing
 end
@@ -694,7 +692,9 @@ precompile(in!, (Tuple{Symbol,Vector{String},Symbol,Int}, Set{Any}))
 precompile(in!, (Tuple{Symbol,String,Symbol}, Set{Any}))
 precompile(_find_prepared, (Vector{Base.PkgId},))
 precompile(_image_process, (Base.PkgId, String, String, String, Vector{String}, String))
-precompile(_quick_statements, (Any,))
+precompile(_quick_statements, (Vector{Any},))
+precompile(_error_report, ())
+precompile(_instances, (Vector{Any}, UInt))
 precompile(_finish_image, (String,))
 precompile(_read_loaded, (String,))
 precompile(_changed, (Vector{_Held}, Vector{String}))

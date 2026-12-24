@@ -2,7 +2,9 @@
 # program, and what is compiled into its image.
 
 # What a run of the program does. The real `Main` sees what the program's module sees, so that a type prints as at the
-# prompt; an error that `main` leaves ends the program as it ends the trimmed one.
+# prompt; an error that leaves `main` ends the program as it ends the trimmed one (`Base._built_main`, build_errors.jl): one
+# message, exit 1, the frames with `JULIA_BACKTRACE=1`. The message is the session's `showerror`, which names a type with its
+# module and gives a `MethodError` its candidates and an error its hints.
 function var"#start"()
     global_names = names(@__MODULE__; all = true, imported = true)
     for m in ccall(:jl_module_usings, Any, (Any,), @__MODULE__)::Vector{Any}
@@ -16,8 +18,13 @@ function var"#start"()
     code = try
         r = var"#main"(ARGS)
         r === nothing ? Cint(0) : Cint(r)
-    catch
-        Base.invokelatest(Base.display_error, Base.current_exceptions())
+    catch e
+        flush(stdout)
+        println(stderr, "ERROR: ", e isa Exception ? sprint(showerror, e) : repr(e))
+        if get(ENV, "JULIA_BACKTRACE", "0") != "0"
+            flush(stderr)
+            ccall(:jl_print_backtrace, Cvoid, ())
+        end
         Cint(1)
     end
     exit(code)
