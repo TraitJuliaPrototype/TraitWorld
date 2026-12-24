@@ -13,7 +13,7 @@ import Dates
 
 @trait_module
 
-export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Elementary, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, Floatable, FloatLike, Elementary, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
        Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
        ConvertsTo
 
@@ -28,7 +28,7 @@ using Base: IntegerLike, HasTLength, lengthtype
 # The numeric hierarchy, `Comparable` and `Bounded` are Base's for the same reason (traits §10.6): `Additive`, `Arithmetic
 # <: Additive`, `IntegerLike` and `FloatLike` each `<: All{Arithmetic, Equatable, Comparable}`, with Base's numbers as
 # members. BaseTraits exports them.
-using Base: Additive, Arithmetic, FloatLike, Elementary, Comparable, Bounded     # (`Base.Ordered` names `OrderStyle`'s value)
+using Base: Additive, Arithmetic, Floatable, FloatLike, Elementary, Comparable, Bounded     # (`Base.Ordered` names `OrderStyle`'s value)
 # The kept forms' forwarding methods of the operations that their others determine (`x / n`, `1 - x`, `isfinite(x)`) are the
 # library's: a program that loads none dispatches over Base's own methods. Each function has more methods of Base's than a
 # call at an unknown argument is compiled for, so none ends plain code (gate n259; GT-37). `iszero` has one
@@ -51,6 +51,12 @@ let N = Union{IntegerLike, FloatLike}
         for f in (/, max, min)
             kept(:((::$(typeof(f)))(n::Int, a::$K{<:FloatLike})), :($f(n, getfield(a, :object))))
         end
+        # beside a `Float64` (`0.5 * x`), and a number's `Float64`
+        for f in (+, -, *, /, max, min, <, <=)
+            kept(:((::$(typeof(f)))(a::$K{<:FloatLike}, x::Float64)), :($f(getfield(a, :object), x)))
+            kept(:((::$(typeof(f)))(x::Float64, a::$K{<:FloatLike})), :($f(x, getfield(a, :object))))
+        end
+        kept(:((::Type{Float64})(a::$K{<:Floatable})), :($Float64(getfield(a, :object))))
     end
 end
 # `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept

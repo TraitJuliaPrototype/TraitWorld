@@ -17,14 +17,14 @@
 # others, and what Base's own methods say at a number of a package's, each by its arguments' types:
 # - `:no`: it is no answer;
 # - `:yes`: it is the operation, from the others;
-# - `:promotes`: it converts both to `promote_type(S, Int)`: no answer where there is none, else that type's;
+# - `:promotes`: it converts both to `promote_type(S, Int)`, or `S` with `Float64`: no answer where there is none, else that type's;
 # - a type: it is the operation for a member under that type.
 # (Two values of one family are asked at one shared variable; the matcher then finds `Tuple{Real,Real}` beside `Tuple{T,T} where {T <: Real}`.)
 const _DERIVED = let S = :Self, T = :TypeSelf, A2 = Tuple{Any,Any}, N2 = Tuple{Number,Number}, R2 = Tuple{Real,Real}, I2 = Tuple{Integer,Integer}
     same(X) = Tuple{V,V} where {V <: X}
-    # an operation beside an `Int`, on either side
-    beside(X, f, base...) = Any[(X, f, (:a => S, :n => Int), Expr(:call, nameof(f), :a, :(oftype(a, n))), base),
-                                (X, f, (:n => Int, :a => S), Expr(:call, nameof(f), :(oftype(a, n)), :a), base)]
+    # an operation beside an `Int`, or a `Float64`, on either side
+    beside(X, f, base...; by = Int) = Any[(X, f, (:a => S, :n => by), Expr(:call, nameof(f), :a, :(oftype(a, n))), base),
+                                          (X, f, (:n => by, :a => S), Expr(:call, nameof(f), :(oftype(a, n)), :a), base)]
     arith = (N2 => :promotes, I2 => :promotes)                   # (`+(x::Number, y::Number) = +(promote(x, y)...)`)
     order = (A2 => :no, R2 => :promotes)                         # (`x < y` is `isless(x, y)` there, and `x <= y` is `(x < y) | (x == y)`: at two types)
     Any[
@@ -33,6 +33,10 @@ const _DERIVED = let S = :Self, T = :TypeSelf, A2 = Tuple{Any,Any}, N2 = Tuple{N
         (Base.Additive, -, (:a => S,), :(zero(a) - a), ()),
         # at the type: from the value's, where that is not from the type's (`_FROM_THE_TYPE`)
         (Base.Arithmetic, one, (:T => T,), :(one(zero(T))), ((Tuple{Type{V}} where {V <: Number}) => :no,)),   # (`convert(T, 1)`, which a number need not have)
+        # a conversion from the `oftype` the member has (Base's `oftype` is the conversion: nothing is written from it, `_from_the_value`)
+        (Base.Arithmetic, convert, (:T => T, :n => Int), :(oftype(zero(T), n)), ((Tuple{Type{V},Number} where {V <: Number}) => :no,)),
+        (Base.FloatLike, convert, (:T => T, :n => Float64), :(oftype(zero(T), n)), ((Tuple{Type{V},Number} where {V <: Number}) => :no,)),
+        (Base.IntegerLike, Float64, (:a => S,), :(Float64(Int(a))), ()),
         (Base.Bounded, typemin, (:T => T,), :(typemin(zero(T))), ()),
         (Base.Bounded, typemax, (:T => T,), :(typemax(zero(T))), ()),
         (Base.FloatLike, eps, (:T => T,), :(eps(one(zero(T)))), ()),
@@ -50,6 +54,11 @@ const _DERIVED = let S = :Self, T = :TypeSelf, A2 = Tuple{Any,Any}, N2 = Tuple{N
         beside(Base.FloatLike, +, arith...)..., beside(Base.FloatLike, -, arith...)..., beside(Base.FloatLike, *, arith...)..., beside(Base.FloatLike, /, N2 => :promotes)...,
         beside(Base.FloatLike, ==, A2 => :no, N2 => :promotes)..., beside(Base.FloatLike, <, order...)..., beside(Base.FloatLike, <=, order...)...,
         beside(Base.FloatLike, max, order...)..., beside(Base.FloatLike, min, order...)...,
+        # and beside a `Float64`: a member with no promotion takes it at its own type
+        beside(Base.FloatLike, +, arith...; by = Float64)..., beside(Base.FloatLike, -, arith...; by = Float64)..., beside(Base.FloatLike, *, arith...; by = Float64)...,
+        beside(Base.FloatLike, /, N2 => :promotes; by = Float64)..., beside(Base.FloatLike, ==, A2 => :no, N2 => :promotes; by = Float64)...,
+        beside(Base.FloatLike, <, order...; by = Float64)..., beside(Base.FloatLike, <=, order...; by = Float64)...,
+        beside(Base.FloatLike, max, order...; by = Float64)..., beside(Base.FloatLike, min, order...; by = Float64)...,
         # `NaN` where either argument is one, else by `isless`, which orders `-0.0` before `0.0`: as for Base's floats. Base's methods
         # lose the `NaN` or the zero's sign: by `isless` alone, by `<`, or by a `signbit` that a member need not define
         (Base.FloatLike, max, (:a => S, :b => S), :(isnan(a) ? a : isnan(b) ? b : isless(a, b) ? b : a), (A2 => :no, R2 => :no, same(Real) => :no, same(AbstractFloat) => :no)),
@@ -137,25 +146,28 @@ function _member_answer(@nospecialize(call), @nospecialize(member), base, result
         how === :yes && return :serves
         how isa Type && return member <: how ? :serves : :write
         how === :promotes || return :write
-        P = _promoted_with_int(member)
+        by = _is_float_call(call) ? Float64 : Int
+        P = _promoted_with(by, member)
         P === nothing && return :write
-        (result === :Bool || P === member || (result === :IntegerLike && P <: Base.IntegerLike)) && return :serves
+        (result === :Bool || P === member || P === Float64 === by || (result === :IntegerLike && P <: Base.IntegerLike)) && return :serves
         return P
     end
     return :write
 end
-# `promote_type(S, Int)`: the member itself where that is it, another concrete type, or nothing where no rule names one.
+# whether a call beside another type is one beside a `Float64`
+_is_float_call(@nospecialize(call)) = any(p -> p === Float64, (Base.unwrap_unionall(call)::DataType).parameters[2:end])
+# `promote_type(S, by)`, `by` `Int` or `Float64`: the member itself where that is it, another concrete type, or nothing where no rule names one.
 # A family is asked at one of its types; one of which none is known here has a promotion where a package gives it a rule.
-function _promoted_with_int(@nospecialize(member))
+function _promoted_with(@nospecialize(by), @nospecialize(member))
     S = isconcretetype(member) ? member : _a_type_of(member, Ref(64))
     if S === nothing
         T = Base.rewrap_unionall(Type{Base.unwrap_unionall(member)}, member)
-        for tt in (Tuple{T, Type{Int}}, Tuple{Type{Int}, T}), m in methods(promote_rule, tt)
+        for tt in (Tuple{T, Type{by}}, Tuple{Type{by}, T}), m in methods(promote_rule, tt)
             Base.moduleroot(m.module) === Base || return member
         end
         return nothing
     end
-    P = try promote_type(S, Int) catch; nothing end
+    P = try promote_type(S, by) catch; nothing end
     (P isa Type && isconcretetype(P)) || return nothing
     return P === S ? member : P
 end
@@ -231,8 +243,8 @@ function _to_write(@nospecialize(Xb), @nospecialize(member), foreign::Bool)
         end
     end
     for (P, calls) in others
-        push!(problems, "the promotion of $member with an Int is $P (`promote_type`), so Base's methods, which promote, give $(P <: Base.IntegerLike ? "" : "a ")$P where the set states the member:\n" *
-                        "      $(join(calls, "\n      "))\n    fix: a `promote_rule` to the member, or these at $member and Int, before `@implement` or in its block")
+        push!(problems, "the promotion of $member with $(P === _promoted_with(Int, member) ? "an Int" : "a Float64") is $P (`promote_type`), so Base's methods, which promote, give $(P <: Base.IntegerLike ? "" : "a ")$P where the set states the member:\n" *
+                        "      $(join(calls, "\n      "))\n    fix: a `promote_rule` to the member, or these at $member and the other type, before `@implement` or in its block")
     end
     return write, problems
 end
@@ -240,6 +252,7 @@ end
 function _from_the_value(@nospecialize(f), @nospecialize(member))
     w = Base.get_world_counter()
     _first_serving(_member_call(zero, (:T => :TypeSelf,), member), w) === nothing && return false
+    f === convert && return any(S -> (m = _first_serving(_member_call(oftype, (:a => :Self, :n => S), member), w); m !== nothing && _listed(m, (Tuple{Any,Any} => :no,)) === nothing), (Int, Float64))
     m = _first_serving(_member_call(f, (:a => :Self,), member), w)
     m === nothing && return false
     for (g, t) in _FROM_THE_TYPE
@@ -268,10 +281,10 @@ function _record_written!(ms)
     end
     return nothing
 end
-# the member a written method is at: its argument that is no `Int`
+# the member a written method is at: its argument that is no `Int` and no `Float64`
 function _written_member(m::Method)
     ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
-    p = ps[2] === Int ? ps[3] : ps[2]
+    p = ps[2] === Int || (ps[2] === Float64 && length(ps) == 3) ? ps[3] : ps[2]
     p isa DataType && p.name === Type.body.name && (p = p.parameters[1])
     return Base.rewrap_unionall(p, m.sig)
 end

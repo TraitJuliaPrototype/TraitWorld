@@ -1158,8 +1158,8 @@ end
 function settles!(interp::BoundsInterp, st::State, sv, @nospecialize(fm), @nospecialize(atype))
     s = unsettled(interp, st, atype)
     s === nothing && return true
-    fault!(st, sv, :nomethod, fm, s === atype ? Msg("no method for some type of the call: ", atype) :
-        Msg("no method for a part of the call's type, ", s, ": ", atype))
+    fault!(st, sv, :nomethod, fm, s === atype ? Msg("no method for some type of the call: ", atype, stated_by(atype)) :
+        Msg("no method for a part of the call's type, ", s, ": ", atype, stated_by(s)))
     return false
 end
 
@@ -3079,6 +3079,10 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
         row!(st, sv, :fault, atype)
         return done(Any)
     end
+    if fm !== nothing && any(p -> of_abstract(st, p), (Base.unwrap_unionall(atype)::DataType).parameters[2:end])
+        d = member_result(st, sv, kft, atype)
+        d === nothing || return done(d)
+    end
     if quiet
         # (what it raises, or leaves to dispatch, is Julia's: a method that is not there is said where Julia's code is called)
         lacks_at(st, gen, G) && lack!(st, sv, gen, atype, G isa Vector && isempty(G))
@@ -3107,12 +3111,18 @@ end
 # An operation at a value of another package's type that is a member of the operation's trait, `iterate(v)` at `v::Ring{T}`: the
 # contract's result, which the package's check held the type to. The memberships that count are the type's own package's, the
 # function's and Julia's, which no later package adds to. (Julia's says so of every array: named, as the call rests on it.)
+# So at a value of one of Julia's abstract types that the library declares a member with every type under it, `v[i]` at `v::AbstractVector{T}`:
+# no method is asked, for the type that has it is not known; the contract states it, and the call rests on it by name.
+of_abstract(st::State, @nospecialize(p)) = p isa DataType && isabstracttype(p) && p !== Any && !isstandin(st, p) && holds_standin(st, p) &&
+    is_julias(p.name.module) && !TW._istrait_type(p)
 function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
     d = nothing
     for p in (Base.unwrap_unionall(atype)::DataType).parameters[2:end]
-        (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && other_package(st, p.name.module)) || continue
-        asked!(st, :passed, TW._package_root(p.name.module))
-        passed(p.name.module) || continue
+        if !of_abstract(st, p)
+            (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && other_package(st, p.name.module)) || continue
+            asked!(st, :passed, TW._package_root(p.name.module))
+            passed(p.name.module) || continue
+        end
         fr = fn_module(kft)
         for (X, m) in memberships(st, p)
             is_julias(m.module) || within(m.module, TW._package_root(p.name.module)) || (fr isa Module && within(m.module, TW._package_root(fr))) || continue
@@ -3302,7 +3312,7 @@ function read_call(clean, interp::BoundsInterp, st::State, sv, @nospecialize(kft
             return clean(call)::CC.CallMeta
         end
         # (what the bound does not state is said of a reading that failed too, where the arguments are known there)
-        note_lacks!(st, sv, kft, Tuple{Any,Bool}[(l[1], false) for l in lacks_of(st, interp.owner, es) if farness(l[1])[1:2] == (0, 0)])
+        note_lacks!(st, sv, kft, Tuple{Any,Bool}[(l[1], l[2] && is_conversion(l[1])) for l in lacks_of(st, interp.owner, es) if (l[2] && is_conversion(l[1])) || farness(l[1])[1:2] == (0, 0)])
         dropped!(st, es, from)
         resize!(cs, n)
         r = fallback(Msg("; read, ", innermost(f)))::CC.Future
@@ -3353,8 +3363,43 @@ function Base.print(io::IO, x::CallText)
 end
 function lack!(st::State, sv, @nospecialize(gen), @nospecialize(atype), none::Bool)
     names_open(st, atype) || return nothing
+    known_conversion(atype) && return add_lack!(frame_notes(st, sv).beyond, gen, true)
     n = frame_notes(st, sv).lacks
     return add_lack!(n, gen, none && names_own(st, atype))
+end
+# **A conversion between two known types that nothing states** (finding 776): a store into an array, a dictionary or a field converts, and every
+# type a program brings for the variables runs that very call; so it is a fault, though Julia's code makes it. Not where the reading knows the
+# target or the value by a variable of its own or not at all (`sort`'s places): there the call is named (`lack!`)
+function known_conversion(@nospecialize(sig))
+    ps = (Base.unwrap_unionall(sig)::DataType).parameters
+    (length(ps) == 3 && ps[1] === typeof(convert)) || return false
+    T, S = ps[2], ps[3]
+    return T isa DataType && T.name === Type.body.name && !Base.has_free_typevars(T) && S isa DataType && S !== Any && !Base.has_free_typevars(S) &&
+        (isconcretetype(S) || S.name === Type.body.name)
+end
+is_conversion(@nospecialize(sig)) = (Base.unwrap_unionall(sig)::DataType).parameters[1] === typeof(convert)
+# What a refused call of a conversion or of a number needs in the package's text: a bound that states it, or the call that converts
+function stated_by(@nospecialize(sig))
+    ps = Any[(Base.unwrap_unionall(sig)::DataType).parameters...]
+    f = popfirst!(ps)
+    any(p -> p isa Core.TypeofVararg, ps) && return ""
+    of(@nospecialize(p)) = p isa DataType && p.name === Type.body.name ? p.parameters[1] : nothing
+    if f === typeof(convert) && length(ps) == 2
+        S = ps[2] isa TypeVar ? ps[2].ub : ps[2]
+        T = of(ps[1])
+        T === Float64 && return "; write `Float64(x)`, which `x::T where {T <: Floatable}` states"
+        T === Int && return "; write `Int(x)`, which `x::T where {T <: IntegerLike}` states"
+        S === Int && return "; `T <: Arithmetic` states that a `T` takes an `Int`"
+        S === Float64 && return "; `T <: FloatLike` states that a `T` takes a `Float64`"
+        return "; no declaration states this conversion: convert the value where both types are known, or take a value of the type"
+    end
+    of(f) === Float64 && length(ps) == 1 && return "; `T <: Floatable` states `Float64(x)`"
+    of(f) === Int && length(ps) == 1 && return "; `T <: IntegerLike` states `Int(x)`"
+    if length(ps) == 2 && f in (typeof(+), typeof(-), typeof(*), typeof(/), typeof(max), typeof(min), typeof(<), typeof(<=))
+        Float64 in ps && return "; `T <: FloatLike` states it beside a `Float64`"
+        Int in ps && return "; a number trait (`T <: IntegerLike`, `T <: FloatLike`) states it beside an `Int`"
+    end
+    return ""
 end
 # an operation at a value of an open type or of one of the module's own (`any_type`: of any) (or at that type itself): of a public function, or of the module's
 function names_open(st::State, @nospecialize(atype), any_type::Bool = false)
@@ -3424,7 +3469,7 @@ function say_lacks!(st::State, sv, @nospecialize(kft), ls::Vector)
     ls = sort(ls; by = l -> farness(l[1]))
     text(xs) = Msg("`", f, "` calls ", CallText(xs[1][1]), (Msg(", ", CallText(x[1])) for x in xs[2:min(end, 3)])..., length(xs) > 3 ? Msg(" and ", length(xs) - 3, " more") : "")
     none = filter(last, ls)
-    isempty(none) || return fault!(st, sv, :nomethod, fn_module(kft), Msg("no method: ", text(none)))
+    isempty(none) || return fault!(st, sv, :nomethod, fn_module(kft), Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : ""))
     fault!(st, sv, :lacks, fn_module(kft), Msg(text(ls), ", which the bound does not state"); residual = true)
     row!(st, sv, :lacks, kft)
     return nothing
