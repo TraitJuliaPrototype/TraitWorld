@@ -2586,6 +2586,12 @@ function swaps!(st::State, sub::IdDict{Any,Any}, @nospecialize(a), @nospecialize
     (a isa DataType && b isa DataType && a.name === b.name && length(a.parameters) == length(b.parameters)) || return true
     return all(i -> swaps!(st, sub, a.parameters[i], b.parameters[i]), eachindex(a.parameters))
 end
+# what the declarations state of a call: their own lookup of the call's method is no part of the frame's verdict
+function by_declaration(interp::BoundsInterp, st::State, sv, @nospecialize(atype), argtypes)
+    prev = st.allow_inner
+    st.allow_inner = true
+    return try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing finally st.allow_inner = prev end
+end
 function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                    @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
     st = interp.st
@@ -2774,7 +2780,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
     # it, so it is the function's undeclared call, below)
     declared_here = isop || (has_contract_fn(kft) &&
-        (!open || (try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing end) !== nothing))
+        (!open || by_declaration(interp, st, sv, atype, argtypes) !== nothing))
     TRACE[] && trace(:class, (atype, open, traitish, isop, declared_here))
     if traitish && declared_here
         mark!(st, sv, :declared)
@@ -2814,7 +2820,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         open || return inner(:declared)
         declared(_) = (st.sv = sv; bottom_checked(interp, st, sv, inner(:declared), atype, fm))
         # given code, or typed by a declaration that states no concrete result: read, and the narrower result taken
-        d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : CC.declared_call_result(interp, atype, sv, argtypes)) catch; Any end
+        d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : by_declaration(interp, st, sv, atype, argtypes)) catch; Any end
         (given === nothing && (isop || isconcretetype(d)) && !tests_union(argtypes, d)) && return declared("")
         ms = matches(under_bound(st, atype)[3])
         kept = Any[given, d, fm]        # (the closures hold no type of their own: `OpenCall`)
@@ -2875,7 +2881,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             (quiet ? lack!(st, sv, atype, atype, isempty(ms)) : settles!(interp, st, sv, fm, atype))
         quiet && ms isa Vector && isempty(ms) && return done(Union{})
         quiet || ft !== typeof(Core.kwcall) || keywords_fit!(st, sv, fm, atype, max_methods)
-        if !isconcretetype(drt) && Base.isdispatchtuple(atype)
+        # (at concrete types, and at a small union of them, `Union{Float32,Float64}`, Julia's own result is one of the call)
+        if !isconcretetype(drt) && all(p -> all(CC.isdispatchelem, Base.uniontypes(p)), u.parameters)
             m = ask_meet(st, drt, julia_rt(st, atype, max_methods))
             m === Union{} || (drt = m)
         end
@@ -3227,10 +3234,8 @@ function declared_splits(interp::BoundsInterp, st::State, sv, @nospecialize(kft)
     ss isa Vector || return nothing
     d = Union{}
     for s in ss
-        prev = st.allow_inner
-        st.allow_inner = true
         ask_declared!(st, kft, s)
-        r = try CC.declared_call_result(interp, s, sv) catch; nothing finally st.allow_inner = prev end
+        r = by_declaration(interp, st, sv, s, nothing)
         (r === nothing || !taken(st, s)) && return nothing
         d = Union{d, widenconst(r)}
     end
@@ -3310,7 +3315,7 @@ function stated_splits(interp::BoundsInterp, st::State, sv, @nospecialize(kft), 
             r = try CC.declared_operation_result(interp, ps, s) catch; nothing end
             stated |= r !== nothing
             # (a declared signature, as the conversion of a value to the type it has)
-            r === nothing && taken(st, s) && (r = try CC.declared_call_result(interp, s, sv) catch; nothing end)
+            r === nothing && taken(st, s) && (r = by_declaration(interp, st, sv, s, nothing))
             r === nothing && return nothing
         else
             (Base.isdispatchtuple(s) && taken(st, s)) || return nothing
@@ -3999,9 +4004,7 @@ function stated_open_call(interp::BoundsInterp, st::State, sv, @nospecialize(kft
     d = Union{}
     foreach(b -> ask_declared!(st, kft, b), boxed)
     for b in boxed
-        prev = st.allow_inner
-        st.allow_inner = true       # (the declaration's own lookup, at the call the callee is asked at)
-        r = try CC.declared_call_result(interp, b, sv) catch; nothing finally st.allow_inner = prev end
+        r = by_declaration(interp, st, sv, b, nothing)
         d = r === nothing || d === nothing ? nothing : Union{d, widenconst(r)}
     end
     if d === nothing

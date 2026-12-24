@@ -58,6 +58,10 @@ function _entries_at(@nospecialize(F))
     return length(out) == length(es) ? es : Core.svec(out...)
 end
 _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
+# Julia declares a part of what its functions take, `copy(::AbstractArray)`: a declaration states that part, and what lies beside it, a
+# package's own method or a call, is an undeclared function's. (A package's declarations are the whole of its function, traits §6.8; `convert`
+# too: its missing method is Julia's failure signal, §10.6.)
+_declared_in_part(@nospecialize(f)) = f !== convert && owner(_callee_module(f)) === owner(Base)
 # the callee type of a callable: a function's type, or `Type{X}` for a type called as a constructor
 _callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
 # the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
@@ -369,8 +373,6 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
         end
         push!(reqs, (e, s))
     end
-    # (Julia declares a part of what its functions take, `copy(::AbstractArray)`: a declaration states that part, and a package's own method
-    # beside it, `Base.copy(x::Own)`, `Base.write(io::IO, x::Own)`, is one of an undeclared function)
     if !within_some && !own && !isempty(es) && owner(_callee_module(f)) !== owner(Base)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
     end
