@@ -171,6 +171,16 @@ end
             _built_type(io, x)
         end
     end
+    # a function is a type's one value: its name is known with the type. (A closure that holds something shows it)
+    function show(io::IO, f::Function)
+        if @generated
+            issingletontype(f) || return :(show_default(io, f))
+            return :(compact = _built_compact(io); print(io, $(_built_texts(show, f.instance))); nothing)
+        else
+            _built_function(io, f)
+        end
+    end
+    show(io::IO, ::MIME"text/plain", f::Function) = show(io, f)     # (not how many methods it has: a program has those it calls)
     # the name of a value's type, without its parameters
     @generated _built_type_name(x) = _built_session(show_type_name, x.name)
 
@@ -364,8 +374,10 @@ end
         end
         return nothing
     end
-    # a tuple's elements, each at its own type
-    @generated function join(io::IO, t::Tuple, delim, last)
+    # a tuple's elements, each at its own type where they share none
+    join(io::IO, t::Tuple, delim, last) = eltype(t) === Any ? _built_join(io, t, delim, last) :
+        invoke(join, Tuple{IO,Any,Any,Any}, io, t, delim, last)
+    @generated function _built_join(io::IO, t::Tuple, delim, last)
         n = fieldcount(t)
         ex = Expr(:block)
         for k in 1:n
@@ -383,7 +395,7 @@ end
     # ---- the lines of a file ----
     # `EachLine` keeps what to do at its end in a field typed `Function`, a call nobody can follow. Base stores one of two
     # there: nothing to do, or the file it opened to close. A build stores a mark for each, and reads the field as a callable
-    # that knows its stream; a function of the program's own there is refused.
+    # that knows its stream; a function of the program's own goes with the stream, whose type the `EachLine` says.
     _built_keep() = nothing
     _built_close() = nothing
     struct _BuiltDone{S}
@@ -391,16 +403,24 @@ end
         close::Bool
     end
     (d::_BuiltDone)() = d.close ? close(d.stream) : nothing
-    getproperty(x::EachLine, f::Symbol) =
-        f === :ondone ? _BuiltDone(getfield(x, :stream), getfield(x, :ondone) === _built_close) : getfield(x, f)
-    EachLine(stream::IO = stdin; ondone::F = _built_keep, keep::Bool = false) where {F<:Function} = _built_lines(stream, ondone, keep)
-    _built_lines(stream::IO, ondone::Union{typeof(_built_keep),typeof(_built_close)}, keep::Bool) =
-        $(Expr(:new, :(EachLine{typeof(stream)}), :stream, :ondone, :keep))
-    _built_lines(stream::IO, ondone::Function, keep::Bool) = (compilerbarrier(:type, ondone)(); _built_lines(stream, _built_keep, keep))
+    struct _BuiltEnds{S<:IO,F} <: IO
+        stream::S
+        ondone::F
+    end
+    _built_done(s::IO, @nospecialize(mark)) = _BuiltDone(s, mark === _built_close)
+    _built_done(s::_BuiltEnds, @nospecialize(mark)) = s.ondone
+    _built_stream(s::IO) = s
+    _built_stream(s::_BuiltEnds) = s.stream
+    getproperty(x::EachLine, f::Symbol) = f === :ondone ? _built_done(getfield(x, :stream), getfield(x, :ondone)) :
+        f === :stream ? _built_stream(getfield(x, :stream)) : getfield(x, f)
+    EachLine(stream::IO = stdin; ondone::F = _built_keep, keep::Bool = false) where {F<:Function} =
+        ondone isa Union{typeof(_built_keep),typeof(_built_close)} ? _built_lines(stream, ondone, keep) :
+        _built_lines(_BuiltEnds(stream, ondone), _built_keep, keep)
+    _built_lines(stream::IO, mark::Function, keep::Bool) = $(Expr(:new, :(EachLine{typeof(stream)}), :stream, :mark, :keep))
     eachline(filename::AbstractString; keep::Bool = false) = EachLine(open(filename); ondone = _built_close, keep)
 end
 
 @eval Base.Enums begin
     # (its method would be asked for every type a program shows)
-    @inline Base.show(io::IO, ::MIME"text/plain", t::Type{<:Enum}) = Base._built_type_plain(io, t)
+    @inline Base.show(io::IO, ::MIME"text/plain", t::Type{<:Enum}) = (Base._built_type_plain(io, Base._built_compact(io), t); nothing)
 end

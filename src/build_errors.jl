@@ -149,7 +149,8 @@
         elseif x isa Vector{Float64}; _built_vector(io, isempty(x) ? "Float64[" : "[", x)
         elseif x isa Vector{String}; _built_vector(io, isempty(x) ? "String[" : "[", x)
         elseif x isa Vector{Any}
-            show_circular(io, x) || _built_vector(IOContext(io, :SHOWN_SET => x), "Any[", x)
+            print(io, "Any[")
+            show_circular(io, x) ? print(io, ']') : _built_vector(IOContext(io, :SHOWN_SET => x), "", x)
         elseif x isa UnitRange{Int}; show(io, first(x)); print(io, ':'); show(io, last(x))
         elseif x isa OneTo{Int}; print(io, "Base.OneTo("); show(io, last(x)); print(io, ')')
         else
