@@ -334,7 +334,7 @@ end
 raising_need(x::Int) = x > 0 ? x : throw(ArgumentError("a positive number"))
 raising_end(code) = code == 0 ? "ok" : exit(code)
 @testset "a call that can only raise" begin
-    for (f, text) in ((() -> RaisingPoint(1, 2).z, "`RaisingPoint(1, 2).z` raises FieldError: type RaisingPoint has no field `z`"),
+    for (f, text) in ((() -> RaisingPoint(1, 2).z, "has no field `z`, available fields: `x`, `y`"),
                       (() -> raising_need(-1), "`raising_need(-1)` raises ArgumentError: a positive number"),
                       (() -> sqrt(-1.0), "`sqrt(-1.0)` raises DomainError with -1.0"), (() -> (1, 2)[3], "raises BoundsError"))
         r = fully_typed(f, ())
