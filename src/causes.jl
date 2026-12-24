@@ -318,6 +318,15 @@ function _first_root(tr::_Tracer, places)
             k === nothing || return _Root(:members, stack, st.args[k], CC.widenconst(_operand_type(sv, st.args[k])))
         end
     end
+    # no operand is unknown, and one is known by its trait alone: what makes it
+    if !isempty(stack) && (sv = _frame(tr, stack[1][1])) !== nothing && 1 <= stack[1][2] <= length(sv.src.code)
+        st = _statement(sv, stack[1][2])
+        for a in (Meta.isexpr(st, (:call, :new)) ? st.args[2:end] : ())
+            _only_a_set(_operand_type(sv, a)) || continue
+            r = _walk_set(tr, stack, a, stack[1][2])
+            r === nothing || return r
+        end
+    end
     return nothing
 end
 
@@ -456,6 +465,8 @@ function _call_text(sv, st::Expr, at::Int, depth::Int)
             return string(arg(as[2]), " .", g, " ", arg(as[3]))
         end
         return string(g, ".(", join(map(arg, as[2:end]), ", "), ")")
+    elseif f === Core.apply_type && length(as) >= 2
+        return string(arg(as[1]), "{", join(map(arg, as[2:end]), ", "), "}")
     elseif f === Core.tuple
         return string("(", join(map(arg, as), ", "), length(as) == 1 ? ",)" : ")")
     elseif f === Base.vect
