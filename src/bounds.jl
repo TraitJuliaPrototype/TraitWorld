@@ -2861,7 +2861,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     mark!(st, sv, :obligation)
     ms = matches(ask_lookup(st, atype, 8))
     if ms isa Vector && isempty(ms)
-        quiet ? lack!(st, sv, atype, atype, true) : fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
+        quiet && !at_answer(st, sv, arginfo.fargs) ? lack!(st, sv, atype, atype, true) : fault!(st, sv, :nomethod, fm, Msg("no method: ", atype))
         return done(Union{})
     end
     if !quiet && !settled(st, atype) && !any(p -> known_by_set(st, p) || is_box(p), u.parameters[2:end])
@@ -3508,6 +3508,27 @@ end
 # whether a raise of a call in this frame is Julia's own: in its code read, but at an argument that may be such an answer
 julias_raise(st::State, sv, @nospecialize(atype)) =
     julia_frame(st, sv) && (isempty(frame_given(st, sv)) || !any(several, @view collect(Any, (Base.unwrap_unionall(atype)::DataType).parameters)[2:end]))
+# (a test of an answer leaves it one: `v = default(); isa(v, V) || (v = convert(V, v))` calls `convert` at each type the answer
+# may be of and `V` does not hold. What a function given returns, and a variable of the frame that is given such a value)
+function at_answer(st::State, sv, fargs)
+    (fargs isa Vector{Any} && sv isa CC.InferenceState && julia_frame(st, sv) && !isempty(frame_given(st, sv))) || return false
+    code = sv.src.code
+    ps = (Base.unwrap_unionall(CC.frame_instance(sv).specTypes)::DataType).parameters
+    answer(pc, @nospecialize s) = (t = sv.ssavaluetypes[pc]; t !== CC.NOT_FOUND) && !no_answer(st, sv, s) &&
+        (several(t) || (Meta.isexpr(s, :call) && s.args[1] isa Core.SlotNumber && s.args[1].id <= length(ps) && !isempty(given_code(st, ps[s.args[1].id]))))
+    for i in 2:length(fargs)
+        x = fargs[i]
+        while x isa Core.SSAValue
+            answer(x.id, code[x.id]) && return true
+            x = code[x.id]
+        end
+        x isa Core.SlotNumber || continue
+        for (pc, s) in enumerate(code)
+            Meta.isexpr(s, :(=)) && s.args[1] === x && answer(pc, s.args[2]) && return true
+        end
+    end
+    return false
+end
 # (a value that Julia's code made with none of the code it was given, a call at known types that name none of it:
 # `iterate(inds)::NTuple{2, Any}` of an array known to hold something. Its union is Julia's own, and so is the assertion)
 function no_answer(st::State, sv, @nospecialize(x))
