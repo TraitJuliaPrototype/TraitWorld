@@ -1017,6 +1017,14 @@ function some_method(st::State, @nospecialize(atype))
     return !(ms isa Vector && isempty(ms))
 end
 
+# (where a box stands for an argument of an open type, the value is a member at run time: a trait whose box forwards nothing,
+# `ConvertsTo{Float64}`, states its operation at the members alone)
+function at_members(interp::BoundsInterp, st::State, @nospecialize(kft), @nospecialize(atype))
+    ps = Any[is_box_type(p) ? p.parameters[1] : p for p in (Base.unwrap_unionall(atype)::DataType).parameters]
+    any(p -> Base.has_free_typevars(p), ps) && return nothing
+    ask_declared!(st, kft, Tuple{ps...})
+    return try CC.declared_operation_result(interp, ps, Tuple{ps...}) catch; nothing end
+end
 # **Every part of a call's type is settled** (finding 674): each split of its unions by a contract that states it, or by a
 # method that takes it at every type it stands for (at an open value, every type under the bound; at a box or a set's
 # value, every member). A part neither settles is a call that raises there. `(the first such part, or nothing)`
@@ -1026,6 +1034,7 @@ function unsettled(interp::BoundsInterp, st::State, @nospecialize(atype))
     ss === :many && return atype
     for s in (ss === nothing ? Any[atype] : ss)
         ss !== nothing && taken(st, s) && continue
+        ask_declared!(st, (Base.unwrap_unionall(s)::DataType).parameters[1], s)
         stated = try CC.declared_operation_result(interp, Any[(Base.unwrap_unionall(s)::DataType).parameters...], s) catch; nothing end
         stated === nothing && return s
     end
@@ -2417,6 +2426,14 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         end
         # (an operation's contract has a method at every member, by the membership's check; a declared signature only
         # where a method covers it, traits §6.5)
+        fmeth = frame_method(sv)
+        if !isop && !open && !(fmeth !== nothing && takes_box(fmeth.sig)) && any(a -> is_box(a), argtypes[2:end]) && !some_method(st, atype)
+            d = at_members(interp, st, kft, atype)
+            if d !== nothing
+                row!(st, sv, :declared, atype)
+                return done(d)
+            end
+        end
         if !isop && !quiet
             settles!(interp, st, sv, fm, atype)
             ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
@@ -2427,7 +2444,6 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         # in a method defined at a trait's kept forms, an argument is a box at run time: there the contract's result
         # holds only where the box forwards the operation (lowering §2); a box whose trait has no kept forms forwards
         # nothing (`ConvertsTo{T}`, T-198), and no method takes the call there
-        fmeth = frame_method(sv)
         if !open && fmeth !== nothing && takes_box(fmeth.sig) && any(a -> is_box(a), argtypes[2:end]) && !some_method(st, atype)
             fault!(st, sv, :nomethod, fm, Msg("no method takes the call at the box: ", atype))
             row!(st, sv, :fault, atype)
@@ -2764,9 +2780,9 @@ function declared_splits(interp::BoundsInterp, st::State, sv, @nospecialize(kft)
     for s in ss
         prev = st.allow_inner
         st.allow_inner = true
+        ask_declared!(st, kft, s)
         r = try CC.declared_call_result(interp, s, sv) catch; nothing finally st.allow_inner = prev end
         (r === nothing || !taken(st, s)) && return nothing
-        ask_declared!(st, kft, s)
         d = Union{d, widenconst(r)}
     end
     return d
@@ -3298,7 +3314,7 @@ function stated_at(st::State, @nospecialize(sig), given::Vector{Any})
         for U in Base.uniontypes(Base.unwrap_unionall(P))
             sigs = try TW._signatures_of(U) catch; () end
             if isempty(sigs)
-                typeintersect(widenconst(given[i]), open_vars(U)) === Union{} && continue
+                ask_meet(st, widenconst(given[i]), open_vars(U)) === Union{} && continue
                 n = length(out)
                 break
             end
@@ -3360,6 +3376,7 @@ function stated_open_call(interp::BoundsInterp, st::State, sv, @nospecialize(kft
     foreach(m -> owner_asks!(st, sv, fm, atype, m), methods)
     (Base.unwrap_unionall(atype)::DataType).parameters[1] === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
     d = Union{}
+    foreach(b -> ask_declared!(st, kft, b), boxed)
     for b in boxed
         prev = st.allow_inner
         st.allow_inner = true       # (the declaration's own lookup, at the call the callee is asked at)
@@ -3370,7 +3387,6 @@ function stated_open_call(interp::BoundsInterp, st::State, sv, @nospecialize(kft
         fault!(st, sv, :undeclared, fm, Msg("another package's undeclared function at an open value: ", atype))
         d = Any
     else
-        foreach(b -> ask_declared!(st, kft, b), boxed)
         ask_owner!(st, sv, fm, atype)
     end
     return given_calls(done(d), interp, st, sv, code, atype, max_methods)
