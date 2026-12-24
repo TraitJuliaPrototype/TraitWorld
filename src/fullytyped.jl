@@ -128,9 +128,29 @@ fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}); package::B
 # `verify_main` reads a whole program
 const _VERIFY_BOUND = 100_000
 
+# What a program finds in `stdin`, `stdout` and `stderr`: where it starts, Julia stores in each a stream of the type of what is
+# there, a file, a pipe or a terminal (`Base.reinit_stdio`). A check takes a global that a start assigns (code of an `__init__`) at
+# the types stored there, and any other at the value the session holds. So each program is checked beside this start, which only
+# stores, and raises what Julia's can raise (a caught error is one of those the program's code raises): the verdict is the same
+# wherever this session prints, and code that reads no stream costs nothing more.
+module Start
+    const In = Union{IOStream, Base.PipeEndpoint, Base.TTY}
+    const Out = Union{In, IOContext{IOStream}, IOContext{Base.PipeEndpoint}, IOContext{Base.TTY}}     # (`--color`)
+    const Raised = Union{SystemError, Core.PrecompilableError, Base.CodePointError{UInt32}}
+    __init__() = nothing                               # (this module's own: Julia runs it)
+    @noinline function __init__(r::Base.RefValue{Any})  # (checked, never run)
+        setglobal!(Base, :stdin, r[]::In)
+        setglobal!(Base, :stdout, r[]::Out)
+        setglobal!(Base, :stderr, r[]::Out)
+        throw(r[]::Raised)
+    end
+end
+const _START = Tuple{typeof(Start.__init__),Base.RefValue{Any}}
+
 # (`beside`: signatures a build compiles beside the program, for its driver)
 function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
     _build_base()                                   # (read before the world is taken)
+    package || (beside = Any[beside; _START])
     package || world !== nothing || _forget_by_name!()
     latest = world === nothing
     world === nothing && (world = Base.get_world_counter())

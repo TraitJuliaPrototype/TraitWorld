@@ -149,10 +149,8 @@ function _refused(r::FullyTypedReport)
     m = length(r.nomethods)
     return m == 0 ? what : string(what, isempty(what) ? "" : ", and ", m, m == 1 ? " call has" : " calls have", " no method at the types known")
 end
-# What a program holds beside `main`, checked with it: the driver's report of an error that leaves the program (`_build_base`
-# defines it), and the start, which gives `stdin`, `stdout` and `stderr` each type a process can have. (Without the start the
-# check would take them as this session has them: a file, a pipe or a terminal.)
-_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}, Tuple{typeof(Base.reinit_stdio)}])
+# the driver's report of an error that leaves the program, checked with it (`_build_base` defines it)
+_beside_main() = (_build_base(); Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
 
 # A program builds exactly where its entry is fully typed (traits §14, §16): the build's check runs in
 # the session first, and a program that is not fully typed is refused here, with the report.
