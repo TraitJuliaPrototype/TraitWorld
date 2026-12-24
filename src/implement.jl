@@ -839,13 +839,14 @@ function _define_block!(mod::Module, traits::Vector{Any}, @nospecialize(member),
             call, body = item.args[1], item.args[2]
             fname = call.args[1]
             cargs = call.args[2:end]
-            op, c, X = _find_op(traits, fname, length(cargs))
+            op, c, X = _find_op(traits, fname, cargs)
             env = _stated_env(c, X)
             newargs = Any[]
             for (i, a) in enumerate(cargs)
                 if i == op.receiver && _at_type(op)
-                    # an operation at the type: `Base.one(::Type{S}) = …`, or a name, typed by the member
-                    push!(newargs, a isa Symbol ? Expr(:(::), a, :(Type{<:$member})) : a)
+                    # an operation at the type: `Base.one(::Type{S}) = …`, or a name, typed by the member's type
+                    nm = a isa Symbol ? a : Meta.isexpr(a, :(::), 2) ? a.args[1] : gensym(:T)
+                    push!(newargs, Expr(:(::), nm, Type{member}))
                 elseif i == op.receiver
                     nm = a isa Symbol ? a : Meta.isexpr(a, :(::)) ? a.args[1] : error("@implement: the receiver is a name: $a")
                     push!(newargs, Expr(:(::), nm, member))
@@ -867,10 +868,11 @@ function _define_block!(mod::Module, traits::Vector{Any}, @nospecialize(member),
                 k = nothing
                 for i in 1:length(newargs)  # a loop: Base's `findfirst` over `Vector{Any}` is outside the deep class (W-167)
                     a = newargs[i]
-                    Meta.isexpr(a, :(::)) && a.args[2] === member && (k = i; break)
+                    Meta.isexpr(a, :(::), 2) && (a.args[2] === member || a.args[2] === Type{member}) && (k = i; break)
                 end
                 if k !== nothing
-                    newargs[k] = Expr(:(::), newargs[k].args[1], _type_expr(Base.unwrap_unionall(member)))
+                    mex = _type_expr(Base.unwrap_unionall(member))
+                    newargs[k] = Expr(:(::), newargs[k].args[1], newargs[k].args[2] === member ? mex : :(Type{$mex}))
                     sig = Expr(:where, Expr(:call, fref, newargs...), wh...)
                 end
             end
@@ -917,14 +919,36 @@ function _type_expr(@nospecialize(t))
     return Expr(:curly, ref, Any[_type_expr(p) for p in t.parameters]...)
 end
 
-function _find_op(traits::Vector{Any}, fname, n::Int)
+# (a trait may state a function twice at one count of arguments, `a / b::Self`, `a / n::Int`, `one(a)`, `one(::Type{Self})`:
+# the arguments as written say which, and one written without a type is a value of the member where a statement has it so)
+function _find_op(traits::Vector{Any}, fname, cargs)
     name = fname isa Symbol ? fname : Meta.isexpr(fname, :.) ? fname.args[end].value : fname
+    n = length(cargs)
+    best, found = typemax(Int), nothing
     for X in traits, (c, _) in _contracts_of(X isa DataType ? X : bare(X))
         for op in c.operations
-            op.name === name && length(op.args) == n && return op, c, X
+            op.name === name && length(op.args) == n || continue
+            p = _misfit(op, cargs)
+            p < best && ((best, found) = (p, (op, c, X)))
         end
     end
-    error("@implement: $name with $n arguments is not an operation of $(_runtime_site(join, traits, ", "))")
+    found === nothing && error("@implement: $name with $n arguments is not an operation of $(_runtime_site(join, traits, ", "))")
+    return found
+end
+function _misfit(op::OperationDecl, cargs)
+    p = 0
+    for (i, a) in enumerate(cargs)
+        ty = op.args[i][2]
+        t = Meta.isexpr(a, :(::)) ? a.args[end] : nothing
+        if i == op.receiver
+            p += 100 * ((Meta.isexpr(t, :curly) && t.args[1] === :Type) != _at_type(op))
+        elseif t !== nothing
+            p += 100 * (ty !== nothing && ty !== :Self && t != ty)
+        else
+            p += ty !== nothing && ty !== :Self
+        end
+    end
+    return p
 end
 
 function _stated_env(c::Contract, @nospecialize(X))

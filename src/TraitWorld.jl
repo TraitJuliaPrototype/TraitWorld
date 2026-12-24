@@ -86,7 +86,7 @@ end
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
 using .BaseTraits
-export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Elementary, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
        Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
        ConvertsTo, check_laws, LawFailure
 
