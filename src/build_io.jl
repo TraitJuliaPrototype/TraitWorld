@@ -133,7 +133,8 @@ end
 
     # ---- a type's name ----
     # The text of a type known when the program is built is made then, by the session's own printer: Base's methods in the
-    # world before the build replaced any. The text of another is made as the program runs (`_built_type`)
+    # world before the build replaced any (`closed_verify_world!`: the build's script says it, trimmed or not). The text of
+    # another is made as the program runs (`_built_type`)
     _built_known(@nospecialize(x)) = x isa DataType && x.name === Type.body.name && !(x.parameters[1] isa TypeVar) ? x.parameters[1] : nothing
     function _built_session(f, @nospecialize(args...); context...)
         w = ccall(:jl_generating_output, Cint, ()) != 0 ? Compiler.closed_build_state().mode.verify_world : get_world_counter()

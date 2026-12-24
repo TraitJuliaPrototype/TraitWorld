@@ -206,7 +206,7 @@ function _lowered_statements(file::String)
     end
     return out
 end
-const _LOWERED = Dict{String,Vector{Tuple{Module,Any,Any}}}(f => _lowered_statements(f) for f in (_BUILD_ERRORS, _BUILD_IO))
+const _LOWERED = Dict{String,Vector{Tuple{Module,Any,Any}}}(_BUILD_ERRORS => _lowered_statements(_BUILD_ERRORS), _BUILD_IO => _lowered_statements(_BUILD_IO))
 foreach(include_dependency, (_BUILD_ERRORS, _BUILD_IO))
 function _read_build_errors(file::String)
     st = _BUILD_BASE_STATE
