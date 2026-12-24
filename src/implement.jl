@@ -212,6 +212,12 @@ function _implement!(mod::Module, traits::Vector{Any}, @nospecialize(member), by
     defined = block === nothing ? Method[] : _define_block!(mod, traits, member, block)
     added = Method[]
     try
+        # what Base's sets state and neither the member nor Base's own methods give it, written at the member (derive.jl)
+        if how.by === nothing
+            for X in traits
+                Base.invokelatest(_derive!, added, mod, X, member)
+            end
+        end
         for X in traits
             append!(added, Base.invokelatest(_implement_one!, mod, X, member, how, X in pirates))
         end
@@ -346,6 +352,8 @@ end
 # that holds a function is typed by that function, so a generic call at it (a `Set`'s `in` and `push!`) is compiled
 # again for each operation's function, at each load that makes a membership's records (E-564). The loop compares the
 # parts and is compiled once.
+# (with the receiver's position, and whether it is the member's type: `a / n::Int` and `n::Int / a` are two)
+_op_shape(op::OperationDecl) = length(op.args) + 100 * op.receiver + (_at_type(op) ? 10_000 : 0)
 function _first_op_key!(done::Vector{Any}, @nospecialize(f), n::Int, v::Bool)
     for i in 1:3:length(done)
         done[i] === f && done[i + 1]::Int == n && done[i + 2]::Bool == v && return false
@@ -360,9 +368,9 @@ function _kept_form_sigs(@nospecialize(member), @nospecialize(Xb))
     c === nothing && return out
     done = Any[]
     for op in c.operations
-        op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
-        ps = Any[i == op.receiver ? Compiled{member} : Any for i in 1:length(op.args)]
+        (op.hasdefault || _at_type(op)) && continue
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
+        ps = Any[i == op.receiver ? Compiled{member} : _before_receiver(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Tuple{Core.Typeof(op.f), ps...}))
     end
@@ -378,6 +386,14 @@ function _record_forwarders!(@nospecialize(X), @nospecialize(member), by::Symbol
     return nothing
 end
 
+# The type a method made for an operation gives its argument `i`, not the receiver: `Any`, but a declared concrete type before a
+# receiver that is not first (`n::Int / a`): two operations of one function with the receiver on either side would meet
+function _before_receiver(c::Contract, op::OperationDecl, i::Int)
+    (i < op.receiver && op.args[i][2] !== nothing) || return Any
+    t = try _eval_in(c, op.args[i][2], Dict{Symbol,Any}(), Any) catch; Any end
+    return t isa Type && isconcretetype(t) ? t : Any
+end
+
 # The signatures of the forwarding's methods `_define_fwd!` defines at `member` for `Xb`: for each
 # required operation and arity, the receiver typed by the member, the further arguments untyped.
 function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
@@ -388,8 +404,8 @@ function _fwd_sigs(@nospecialize(member), @nospecialize(Xb))
     done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
-        ps = Any[i == op.receiver ? core : Any for i in 1:length(op.args)]
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
+        ps = Any[i == op.receiver ? (_at_type(op) ? Type{core} : core) : _before_receiver(c, op, i) for i in 1:length(op.args)]
         op.vararg && (ps[end] = Vararg{ps[end]})
         push!(out, (op.f, Base.rewrap_unionall(Tuple{Core.Typeof(op.f), ps...}, member)))
     end
@@ -790,12 +806,14 @@ function _define_fwd!(mod::Module, @nospecialize(member), @nospecialize(Xb), by:
     done = Any[]
     for op in c.operations
         op.hasdefault && continue
-        _first_op_key!(done, op.f, length(op.args), op.vararg) || continue
+        _first_op_key!(done, op.f, _op_shape(op), op.vararg) || continue
         fref = GlobalRef(parentmodule(op.f), nameof(op.f))
         names = Symbol[nm for (nm, _) in op.args]
         rname = names[op.receiver]
-        sigargs = Any[i == op.receiver ? Expr(:(::), nm, member) : nm for (i, nm) in enumerate(names)]
-        callargs = Any[i == op.receiver ? :(getfield($rname, $(QuoteNode(by)))) : nm for (i, nm) in enumerate(names)]
+        at = _at_type(op)               # at the type: called at the field's type
+        sigargs = Any[i == op.receiver ? Expr(:(::), nm, at ? :(Type{<:$member}) : member) :
+                      _before_receiver(c, op, i) === Any ? nm : Expr(:(::), nm, _before_receiver(c, op, i)) for (i, nm) in enumerate(names)]
+        callargs = Any[i == op.receiver ? (at ? :($fieldtype($rname, $(QuoteNode(by)))) : :(getfield($rname, $(QuoteNode(by))))) : nm for (i, nm) in enumerate(names)]
         if op.vararg
             sigargs[end] = Expr(:..., sigargs[end])
             callargs[end] = Expr(:..., callargs[end])
@@ -825,7 +843,10 @@ function _define_block!(mod::Module, traits::Vector{Any}, @nospecialize(member),
             env = _stated_env(c, X)
             newargs = Any[]
             for (i, a) in enumerate(cargs)
-                if i == op.receiver
+                if i == op.receiver && _at_type(op)
+                    # an operation at the type: `Base.one(::Type{S}) = …`, or a name, typed by the member
+                    push!(newargs, a isa Symbol ? Expr(:(::), a, :(Type{<:$member})) : a)
+                elseif i == op.receiver
                     nm = a isa Symbol ? a : Meta.isexpr(a, :(::)) ? a.args[1] : error("@implement: the receiver is a name: $a")
                     push!(newargs, Expr(:(::), nm, member))
                 elseif a isa Symbol

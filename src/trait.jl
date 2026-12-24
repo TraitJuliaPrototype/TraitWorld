@@ -107,7 +107,8 @@ function _trait(mod::Module, head, body)
     # compiler §7.1); at `Compiled{<:X}`, on the wrapper's object, a static call of its own method
     seen = Set{Any}()
     for op in items.ops
-        op.body === nothing || continue
+        # (an operation at the type has no object to open: a kept form's type is not its object's)
+        (op.body === nothing && !_at_type(op)) || continue
         overloaded = arities[(op.fname, length(op.args))] > 1
         key = (op.fname, length(op.args), op.vararg, overloaded ? Any[ty for (_, ty) in op.args] : nothing)
         key in seen && continue
@@ -332,7 +333,14 @@ function _parse_op(trait::Symbol, sig, body)
         end
         push!(args, nm => ty)
     end
-    receiver == 0 && error("@trait $trait: $call has no argument typed by $trait or Self, the receiver")
+    # an operation at the type (traits §4.1): `Base.one(::Type{Self})::Self`, its receiver the member's type
+    if receiver == 0
+        for i in eachindex(args)
+            _is_selftype(args[i][2]) && (receiver = i; break)
+        end
+        receiver == 0 || body === nothing || error("@trait $trait: $call is an operation at the type and has no default: each member defines it")
+    end
+    receiver == 0 && error("@trait $trait: $call has no argument typed by $trait, Self or Type{Self}, the receiver")
     return (fname = fname, args = args, vararg = vararg, receiver = receiver, result = result,
             wherevars = wherevars, body = body)
 end
@@ -343,7 +351,7 @@ function _operation_doc(name::Symbol, params::Vector{Symbol}, bounds::Vector{Any
     T = isempty(params) ? name : Expr(:curly, name, params...)
     args = Any[]
     for (i, (n, ty)) in enumerate(op.args)
-        t = ty === nothing ? :Any : _subst(ty, :Self, T)
+        t = ty === nothing ? :Any : _is_selftype(ty) ? :(Type{<:$T}) : _subst(ty, :Self, T)
         push!(args, op.vararg && i == length(op.args) ? Expr(:(::), n, Expr(:curly, :Vararg, t)) : Expr(:(::), n, t))
     end
     sig = Expr(:call, op.fname, args...)
@@ -352,6 +360,10 @@ function _operation_doc(name::Symbol, params::Vector{Symbol}, bounds::Vector{Any
     isempty(vars) || (sig = Expr(:where, sig, vars...))
     return Expr(:macrocall, GlobalRef(Core, Symbol("@doc")), LineNumberNode(@__LINE__, Symbol(@__FILE__)), op.doc, sig)
 end
+
+# an argument that takes the member's type (`Base.zero(::Type{Self})::Self`)
+_is_selftype(@nospecialize(ty)) = ty == :(Type{Self})
+_at_type(op) = _is_selftype(op.args[op.receiver][2])
 
 _is_self(ty, trait::Symbol) = ty === trait || ty === :Self || (Meta.isexpr(ty, :curly) && ty.args[1] === trait)
 
@@ -607,10 +619,12 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
     lib(s) = GlobalRef(@__MODULE__, s)
     full = isempty(params) ? trait : Expr(:curly, trait, params...)
     rname, rty = op.args[op.receiver]
-    selfy = rty === nothing || rty === :Self || rty === trait
+    attype = _is_selftype(rty)
+    S = gensym(:Self)                   # the member, a variable of the operation at the type
+    selfy = attype || rty === nothing || rty === :Self || rty === trait
     tys = Any[]
     for (i, (nm, ty)) in enumerate(op.args)
-        t = i == op.receiver ? (selfy ? full : _subst(rty, :Self, full)) :
+        t = i == op.receiver ? (attype ? :(Type{$S}) : selfy ? full : _subst(rty, :Self, full)) :
             ty === nothing ? :Any : _subst(ty, :Self, full)
         (op.vararg && i == length(op.args)) && (t = :(Vararg{$t}))
         push!(tys, t)
@@ -624,11 +638,15 @@ function _operation_entry(trait::Symbol, params::Vector{Symbol}, op, mod::Module
     end
     if _mentions(rt, :Self)
         (rt === :Self && selfy) || return :nothing
-        rt = full
+        rt = attype ? S : full
         mark |= 1
     end
     wdefs = Any[]
     wnames = Any[]
+    if attype
+        push!(wdefs, :($S = Core.TypeVar(:Self, $full)))
+        push!(wnames, S)
+    end
     for w in op.wherevars
         if w isa Symbol
             push!(wdefs, :($w = Core.TypeVar($(QuoteNode(w)))))

@@ -177,6 +177,35 @@ function _laws_additive(@nospecialize(X), a, out)
     _reflexive(a) || return out
     _law!(out, X, a, _same(s, a), "zero(a) is the identity of +: a + zero(a) == a", string(s))
     _law!(out, X, a, _same(a - z, a), "a - zero(a) == a", string(a - z))
+    m = try -a catch; return out end                      # (an overflow may raise)
+    _law!(out, X, a, _same(m, z - a), "-a == zero(a) - a", string(m))
+end
+# what an operation says must be what the member's others say (traits §10.6): `f()` against `g()`, of one type where
+# `same`; nothing where the second raises (an `Int` that is no value of the member's)
+function _agrees!(out, @nospecialize(X), a, law::String, f, g, same::Bool = true)
+    r = try g() catch; return out end
+    v = try f() catch err; return push!(out, LawFailure(X, a, law, string("raises ", typeof(err)))) end
+    _law!(out, X, a, _same(v, r) !== false && (!same || typeof(v) === typeof(a)), law, string(v, " and ", r))
+end
+_laws_bound_type(@nospecialize(X), a, out) = (_agrees!(out, X, a, "typemin(T) == typemin(a)", () -> typemin(typeof(a)), () -> typemin(a));
+                                              _agrees!(out, X, a, "typemax(T) == typemax(a)", () -> typemax(typeof(a)), () -> typemax(a)))
+function _laws_beside_int(@nospecialize(X), a, out)
+    for n in (0, 1, 3)
+        b = try oftype(a, n) catch; continue end
+        for (f, name) in ((<, "<"), (<=, "<="))
+            _agrees!(out, X, a, string("a ", name, " n == (a ", name, " oftype(a, n))"), () -> f(a, n), () -> f(a, b), false)
+            _agrees!(out, X, a, string("n ", name, " a == (oftype(a, n) ", name, " a)"), () -> f(n, a), () -> f(b, a), false)
+        end
+        # an integer's result beside an `Int` need not be the member's (`Int8(127) + 1` is 128): its mirror agrees
+        fl = a isa FloatLike
+        for (f, name) in ((+, "+"), (*, "*"), (-, "-"))
+            fl && _agrees!(out, X, a, string("a ", name, " n == a ", name, " oftype(a, n)"), () -> f(a, n), () -> f(a, b))
+            fl && _agrees!(out, X, a, string("n ", name, " a == oftype(a, n) ", name, " a"), () -> f(n, a), () -> f(b, a))
+            fl || f === (-) || _agrees!(out, X, a, string("n ", name, " a == a ", name, " n"), () -> f(n, a), () -> f(a, n), false)
+        end
+    end
+    _agrees!(out, X, a, "iszero(a) == (a == zero(a))", () -> iszero(a), () -> a == zero(a), false)
+    return out
 end
 function _laws_additive2(@nospecialize(X), a, b, out)
     p = try a + b catch; return out end                   # (an overflow may raise: the laws hold where it returns)
@@ -197,6 +226,7 @@ end
 function _laws_arithmetic(@nospecialize(X), a, out)
     o = one(a)
     typeof(o) === typeof(a) || return push!(out, LawFailure(X, a, "one(a) is of a's type", string(typeof(o))))
+    _agrees!(out, X, a, "one(T) == one(a) at the member's type", () -> one(typeof(a)), () -> o)
     _reflexive(a) && _law!(out, X, a, _same(a * o, a), "one(a) is the identity of *: a * one(a) == a", string(a * o))
     z0 = try oftype(a, 0) catch; nothing end
     z0 === nothing || _law!(out, X, a, _same(z0, zero(a)), "oftype(a, 0) == zero(a)", string(z0))
@@ -232,6 +262,7 @@ function _laws_bounded(@nospecialize(X), a, out)
     lo, hi = typemin(a), typemax(a)
     (typeof(lo) === typeof(a) && typeof(hi) === typeof(a)) ||
         return push!(out, LawFailure(X, a, "typemin(a) and typemax(a) are of a's type", string(typeof(lo), ", ", typeof(hi))))
+    _laws_bound_type(X, a, out)
     (isless(a, lo) || isless(hi, a)) && push!(out, LawFailure(X, a, "typemin(a) <= a <= typemax(a)", string(lo, ", ", hi)))
     return out
 end
@@ -250,6 +281,21 @@ end
 function _laws_floatlike_ieee(@nospecialize(X), a, out)
     o = try oftype(a, 1.0) catch; nothing end
     o === nothing || _law!(out, X, a, _same(o, one(a)), "oftype(a, 1.0) == one(a)", string(o))
+    _laws_beside_int(X, a, out)
+    for n in (1, 3)
+        _agrees!(out, X, a, "a / n == a / oftype(a, n)", () -> a / n, () -> a / oftype(a, n))
+        _agrees!(out, X, a, "n / a == oftype(a, n) / a", () -> n / a, () -> oftype(a, n) / a)
+        _agrees!(out, X, a, "max(a, n) == max(a, oftype(a, n))", () -> max(a, n), () -> max(a, oftype(a, n)))
+        _agrees!(out, X, a, "min(a, n) == min(a, oftype(a, n))", () -> min(a, n), () -> min(a, oftype(a, n)))
+        _agrees!(out, X, a, "clamp(a, 0, n) == clamp(a, zero(a), oftype(a, n))", () -> clamp(a, 0, n), () -> clamp(a, zero(a), oftype(a, n)))
+    end
+    _agrees!(out, X, a, "isfinite(a) == !isnan(a - a)", () -> isfinite(a), () -> !isnan(a - a), false)
+    _agrees!(out, X, a, "isinf(a) == !isnan(a) & isnan(a - a)", () -> isinf(a), () -> !isnan(a) & isnan(a - a), false)
+    _agrees!(out, X, a, "float(a) == a", () -> float(a), () -> a)
+    _agrees!(out, X, a, "sign(a) by the order", () -> sign(a), () -> a < zero(a) ? zero(a) - one(a) : zero(a) < a ? one(a) : a)
+    _agrees!(out, X, a, "hypot(a, zero(a)) == abs(a)", () -> hypot(a, zero(a)), () -> abs(a))
+    _agrees!(out, X, a, "eps(T) == eps(one(a))", () -> eps(typeof(a)), () -> eps(one(a)))
+    _agrees!(out, X, a, "typemax(T) == typemax(a)", () -> typemax(typeof(a)), () -> typemax(a))
     isnan(a) || _law!(out, X, a, !(abs(a) < zero(a)), "abs(a) is not below zero(a) where a is no NaN", string(abs(a)))
     return out
 end
@@ -263,6 +309,8 @@ function _laws_floatlike2(@nospecialize(X), a, b, out)
     return out
 end
 function _laws_integerlike(@nospecialize(X), a, out)
+    _laws_beside_int(X, a, out)
+    _agrees!(out, X, a, "abs(a) by the order", () -> abs(a), () -> isless(a, zero(a)) ? -a : a)
     for n in (-2, -1, 0, 1, 2, 7)
         r = try oftype(a, n) catch; continue end          # (it may raise `InexactError`)
         Int(r) == n || push!(out, LawFailure(X, a, "Int(oftype(a, n)) == n where it returns", string(n, " became ", r)))
@@ -288,6 +336,7 @@ function _laws_integerlike(@nospecialize(X), a, out)
 end
 function _laws_integerlike2(@nospecialize(X), a, b, out)
     _law!(out, X, a, (a <= b) == !isless(b, a), "a <= b == !isless(b, a)", string("with b = ", b))
+    _law!(out, X, a, (a < b) == isless(a, b), "a < b == isless(a, b)", string("with b = ", b))
     if !(a isa Bounded) || _raises(() -> typemax(a) + one(a))
         # an order kept by +, over ℤ where + does not wrap
         c = one(a)
@@ -300,7 +349,7 @@ function _laws_integerlike2(@nospecialize(X), a, b, out)
 end
 # a member whose `==` is no `Bool` (a symbolic number): its results' types only, the contract being same-type
 function _laws_types(@nospecialize(X), @nospecialize(Y), a, out)
-    for (what, f) in ((Additive, () -> (a + a, a - a, zero(a))), (Arithmetic, () -> (a * a, one(a), oftype(a, 1))))
+    for (what, f) in ((Additive, () -> (a + a, a - a, -a, zero(a))), (Arithmetic, () -> (a * a, one(a), oftype(a, 1))))
         Y === what || continue
         rs = try f() catch err; return push!(out, LawFailure(X, a, string("the operations of ", Y, " run"), sprint(showerror, err))) end
         all(r -> typeof(r) === typeof(a), rs) ||
@@ -358,7 +407,8 @@ type: same-type results, `zero` and `one` the identities, `+` and `*` commutativ
 the member's arithmetic is exact (`Additive`, `Arithmetic`); exactly one of `isless(a, b)`, `isless(b, a)`,
 `isequal(a, b)`, `isless` transitive (`Comparable`); `typemin(a) <= a <= typemax(a)` (`Bounded`); `isnan`, `eps` and
 `typemax` as the infinity (`FloatLike`); `Int(oftype(a, n)) == n`, `<=` by the order, `+` wrapping at the width or
-raising, and the laws over ℤ for a member that does not wrap (`IntegerLike`). A member whose `==` is no `Bool` (a
+raising, and the laws over ℤ for a member that does not wrap (`IntegerLike`); and what each operation beside an `Int`, each test and each value at the type
+says against the operation that determines it (`x / 3` and `x / oftype(x, 3)`). A member whose `==` is no `Bool` (a
 symbolic number) is tested for its types only. A sample that is no member of `X` is a failure. Empty where every
 law holds over the samples.
 """

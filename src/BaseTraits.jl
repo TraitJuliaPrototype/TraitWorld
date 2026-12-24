@@ -13,7 +13,7 @@ import Dates
 
 @trait_module
 
-export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
+export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, FloatLike, Elementary, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
        Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
        ConvertsTo
 
@@ -51,6 +51,24 @@ it. It is no parameter of the trait: one box holds members with different states
 box's own; it types `iterate(c, s)` where the member is known.
 """
 iterstate(::Type) = Any
+
+@trait Elementary <: FloatLike begin
+    Base.exp(a::Elementary)::Self
+    Base.expm1(a::Elementary)::Self
+    Base.log(a::Elementary)::Self
+    Base.log1p(a::Elementary)::Self
+    Base.log10(a::Elementary)::Self
+    Base.sin(a::Elementary)::Self
+    Base.cos(a::Elementary)::Self
+    Base.tanh(a::Elementary)::Self
+end
+@doc """
+    Elementary <: FloatLike
+
+A float with the elementary functions: `exp`, `expm1`, `log`, `log1p`, `log10`, `sin`, `cos`, `tanh`, each of the member's
+type. `FloatLike` states what arithmetic, a root and an order determine; each of these is an algorithm of its own, which a
+number has or has not (a fixed-point number has none). Code that calls one says so in its bound. Base's members: its floats.
+""" Elementary
 
 @trait Iterable{T} begin
     T = eltype(Self)
@@ -193,6 +211,11 @@ declared type, as a declared field's read.
 """ HasProperty
 
 # --- Base's types, by Base's abstract types and Base's own methods (lowering §10) ---------------
+
+@implement Elementary Float16
+@implement Elementary Float32
+@implement Elementary Float64
+@implement Elementary BigFloat
 
 # The state's type of Base's own concrete types, declared by the trait's owner where Base's `iterate` fixes it: an
 # `Array`'s, a `String`'s and a `SubString{String}`'s index, a `Dict`'s and a `Set`'s slot; a stream's `nothing`. A
