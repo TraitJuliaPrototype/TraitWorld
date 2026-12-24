@@ -935,17 +935,18 @@ function _find_op(traits::Vector{Any}, fname, cargs)
     found === nothing && error("@implement: $name with $n arguments is not an operation of $(_runtime_site(join, traits, ", "))")
     return found
 end
-function _misfit(op::OperationDecl, cargs)
+function _misfit(op::OperationDecl, cargs::Vector{Any})
     p = 0
-    for (i, a) in enumerate(cargs)
-        ty = op.args[i][2]
-        t = Meta.isexpr(a, :(::)) ? a.args[end] : nothing
+    for i in 1:length(cargs)
+        a, ty = cargs[i], op.args[i][2]
+        t = a isa Expr && a.head === :(::) ? a.args[end] : nothing
+        value = ty === nothing || ty === :Self          # a value of the member, or of any type
         if i == op.receiver
-            p += 100 * ((Meta.isexpr(t, :curly) && t.args[1] === :Type) != _at_type(op))
+            p += (t isa Expr && t.head === :curly && t.args[1] === :Type) == _at_type(op) ? 0 : 100
         elseif t !== nothing
-            p += 100 * (ty !== nothing && ty !== :Self && t != ty)
+            p += value || _runtime_site(==, t, ty)::Bool ? 0 : 100
         else
-            p += ty !== nothing && ty !== :Self
+            p += value ? 0 : 1
         end
     end
     return p

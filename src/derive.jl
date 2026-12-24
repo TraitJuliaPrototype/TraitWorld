@@ -43,7 +43,6 @@ const _DERIVED = let S = :Self, T = :TypeSelf
         (Base.FloatLike, min, (:a => S, :b => S), :(isnan(a) ? a : isnan(b) ? b : b < a ? b : a)),
         (Base.FloatLike, max, (:a => S, :n => Int), :(max(a, oftype(a, n)))),
         (Base.FloatLike, min, (:a => S, :n => Int), :(min(a, oftype(a, n)))),
-        (Base.FloatLike, clamp, (:a => S, :lo => Int, :hi => Int), :(clamp(a, oftype(a, lo), oftype(a, hi)))),
         (Base.FloatLike, abs2, (:a => S,), :(a * a)),
         # (scaled, so that a square neither overflows nor vanishes; an infinity before a `NaN`, as Base's)
         (Base.FloatLike, hypot, (:a => S, :b => S), quote
@@ -114,7 +113,8 @@ function _derive!(added::Vector{Method}, mod::Module, @nospecialize(X), @nospeci
     ex = _type_expr(u)
     for (Y, f, args, text) in _DERIVED
         Xb <: Y || continue
-        at = args[1][2] === :TypeSelf
+        # (from `zero(T)`, which `Bounded` does not state: a member without it writes the operation itself)
+        args[1][2] === :TypeSelf && _first_serving(Tuple{typeof(zero), Base.rewrap_unionall(Type{u}, member)}, Base.get_world_counter()) === nothing && continue
         tt = Tuple{Any[t === :Self ? member : t === :TypeSelf ? Base.rewrap_unionall(Type{u}, member) : t for (_, t) in args]...}
         _runtime_site(_has_operation, f, tt, member, f !== (<) && f !== (<=) && !(Y === Base.IntegerLike) && !(f in (iszero, isfinite, isinf))) && continue
         # (named by its value: at `GlobalRef(Base, :hypot)`, a name that Base only uses from `Base.Math`, a definition makes a new function)

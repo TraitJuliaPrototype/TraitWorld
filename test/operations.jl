@@ -149,7 +149,7 @@ machinery(s) = occursin("Tuple{typeof(", s) || occursin("var\"#", s) || occursin
         bt = f.traits[findfirst(g -> g.trait === BoundedText, f.traits)]
         @test texts(bt.operations) == ["textbound(x::BoundedText)::Int"]
         @test bt.via == "as Number"
-        @test texts(f.traits[1].operations) == ["+(a::Additive, b::Self)::Self", "-(a::Additive, b::Self)::Self", "zero(a::Additive)::Self",
+        @test texts(f.traits[1].operations) == ["+(a::Additive, b::Self)::Self", "-(a::Additive, b::Self)::Self", "-(a::Additive)::Self", "zero(a::Additive)::Self",
                                                 "zero(t::Type{Self})::Self"]
         @test length(f.other) == 12 && f.more > 0                       # the bound, with the count of the rest
         @test length(TraitWorld.operations(1.5; limit = 3).other) == 3

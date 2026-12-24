@@ -29,6 +29,28 @@ using Base: IntegerLike, HasTLength, lengthtype
 # <: Additive`, `IntegerLike` and `FloatLike` each `<: All{Arithmetic, Equatable, Comparable}`, with Base's numbers as
 # members. BaseTraits exports them.
 using Base: Additive, Arithmetic, FloatLike, Elementary, Comparable, Bounded     # (`Base.Ordered` names `OrderStyle`'s value)
+# The kept forms' forwarding methods of the operations that their others determine (`x / n`, `1 - x`, `isfinite(x)`) are the
+# library's: a program that loads none dispatches over Base's own methods. Each function has more methods of Base's than a
+# call at an unknown argument is compiled for, so none ends plain code (gate n259; GT-37). `iszero` has one
+# of Base's at every type, which serves a box. The operations that `IntegerLike` and `FloatLike` both state are one method
+# for both.
+let N = Union{IntegerLike, FloatLike}
+    for K in (Dynamic, Compiled)
+        kept(call, back) = Core.eval(@__MODULE__, Expr(:function, call, Expr(:block, Expr(:meta, :no_forwarder), Expr(:meta, :kept_forwarding), back)))
+        for f in (+, -, *, <, <=)
+            kept(:((::$(typeof(f)))(a::$K{<:$N}, n::Int)), :($f(getfield(a, :object), n)))
+            kept(:((::$(typeof(f)))(n::Int, a::$K{<:$N})), :($f(n, getfield(a, :object))))
+        end
+        kept(:((::$(typeof(abs)))(a::$K{<:$N})), :($abs(getfield(a, :object))))
+        for (X, fs) in ((Additive, (-,)), (FloatLike, (inv, sign, isfinite, isinf, float, abs2)), (Elementary, (exp, expm1, log, log1p, log10, sin, cos, tanh))), f in fs
+            kept(:((::$(typeof(f)))(a::$K{<:$X})), :($f(getfield(a, :object))))
+        end
+        for f in (/, max, min, ^)
+            kept(:((::$(typeof(f)))(a::$K{<:FloatLike}, n::Int)), :($f(getfield(a, :object), n)))
+        end
+        kept(:((::$(typeof(/)))(n::Int, a::$K{<:FloatLike})), :($(/)(n, getfield(a, :object))))
+    end
+end
 # `ConvertsTo{T}` is Base's too (traits §10.6): its operation is Base's `convert`, declared in Base's image with its kept
 # forms' forwarding methods and Base's numbers' memberships. BaseTraits exports it.
 using Base: ConvertsTo

@@ -287,7 +287,6 @@ function _laws_floatlike_ieee(@nospecialize(X), a, out)
         _agrees!(out, X, a, "n / a == oftype(a, n) / a", () -> n / a, () -> oftype(a, n) / a)
         _agrees!(out, X, a, "max(a, n) == max(a, oftype(a, n))", () -> max(a, n), () -> max(a, oftype(a, n)))
         _agrees!(out, X, a, "min(a, n) == min(a, oftype(a, n))", () -> min(a, n), () -> min(a, oftype(a, n)))
-        _agrees!(out, X, a, "clamp(a, 0, n) == clamp(a, zero(a), oftype(a, n))", () -> clamp(a, 0, n), () -> clamp(a, zero(a), oftype(a, n)))
     end
     _agrees!(out, X, a, "isfinite(a) == !isnan(a - a)", () -> isfinite(a), () -> !isnan(a - a), false)
     _agrees!(out, X, a, "isinf(a) == !isnan(a) & isnan(a - a)", () -> isinf(a), () -> !isnan(a) & isnan(a - a), false)
