@@ -687,12 +687,13 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
     ft_abstract(result) && (result_cause = _result_cause(r0, q, 0))
     work = Any[r0]
     seen = IdSet{Any}()
+    from = IdDict{Any,Any}()                    # a record, with the one that first led to it
     while !isempty(work)
         r = popfirst!(work)
         r in seen && continue
         if nread >= bound
             complete = false
-            unread = 1 + count(x -> !(x in seen) && x !== r, unique(work))
+            unread += 1 + count(x -> !(x in seen) && x !== r, unique(work))
             break
         end
         push!(seen, r)
@@ -710,12 +711,26 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
             elseif CC.cr_settled(row.kind) && row.below != 0
                 for t in row.targets
                     tr = q(t)
-                    (tr === nothing || tr in seen) || push!(work, tr)
+                    (tr === nothing || tr in seen) && continue
+                    # (a recursion whose types grow has a next record without end, each at larger types)
+                    _chain_grows(tr.mi, r, from) && (complete = false; unread += 1; continue)
+                    get!(from, tr, r)
+                    push!(work, tr)
                 end
             end
         end
     end
     return (; sites, at, result, result_cause, complete, unread, read = nread)
+end
+
+# whether the instance is one more step of a recursion whose types grow, on the way of records that led to `r`
+function _chain_grows(mi::Core.MethodInstance, @nospecialize(r), from::IdDict{Any,Any})
+    n = 0
+    while r !== nothing
+        r.mi.def === mi.def && r.mi !== mi && _grown(mi, r.mi, false, n += 1) && return true
+        r = get(from, r, nothing)
+    end
+    return false
 end
 
 # the file and line of a row: a generated function's kept with the row; else read from the method's code as written
@@ -1250,7 +1265,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if !isempty(r.result_cause)
         print(io, "\n  the result is ", _tstr(r.result), ": ", join(r.result_cause, " ← "))
     end
-    r.complete || print(io, "\n  (the record's query stopped after $(_QUERY_BOUND) records, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
+    r.complete || print(io, "\n  (the record's query stops after $(_QUERY_BOUND) records, and at a recursion whose types grow: $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
 # The refused calls by their causes (traits §14): each value that is not known, once, with the calls refused because of it
 function _show_causes(io::IO, r::FullyTypedReport)
