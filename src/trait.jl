@@ -73,7 +73,7 @@ function _trait(mod::Module, head, body)
     push!(out.args, :(Core.declare_global($mod, $(QuoteNode(name)), false)), Expr(:latestworld))
     push!(out.args, Expr(:let, Expr(:block, tvdefs...), quote
         local $t = Core._abstracttype($mod, $(QuoteNode(name)), Core.svec($(params...)))
-        $(lib(:_open_set!))($t)
+        $(lib(:_open_set!))(Core.svec($t))
         $(isempty(items.inputs) ? nothing : :($(lib(:_set_inputs!))($t, $(_input_mask(name, params, items.inputs)))))
         Core._setsuper!($t, Any)
         Core._typebody!(false, $t)
