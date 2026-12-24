@@ -344,7 +344,10 @@ function _write_bundle(own, root::String, program::String, uses::_Uses, strip::U
     finally
         rm(tmp; recursive = true, force = true)
     end
-    size = sum(sum(filesize, Iterators.filter(!islink, joinpath.(d, fs)); init = 0) for (d, _, fs) in walkdir(root))
+    size = 0
+    for f in _files_of(root)
+        islink(joinpath(root, f)) || (size += filesize(joinpath(root, f)))
+    end
     _runtime_site(() -> @info "$(basename(root))/ holds $program and all it uses, $(_megabytes(size)); it runs on $(Sys.ARCH) Linux with glibc $(glibc.major).$(glibc.minor) or later$processor")
     return nothing
 end

@@ -248,9 +248,11 @@ end
 
 # What a run of the program calls, as statements, where no image of this session holds its code: the instances the check of
 # the program reached, and those they call that the build inlines (this program is compiled as a session is, which may call
-# them). The build compiles one instance for every stream, at `IO`; a session one for each type of stream, and here the
-# streams of a process are the types that `stdout` has: a file, a pipe, a terminal.
+# them). Where the build has a method in place of one of Base's, the statement finds Base's. The build compiles one instance for every stream, at `IO`; a session one for each type of stream, and here the
+# streams of a process are the types that `stdout` has: a file, a pipe, a terminal, each also with the settings (`IOContext`) that
+# printing a value's parts gives it.
 const _STREAMS = (IOStream, Base.PipeEndpoint, Base.TTY)
+_is_stream(@nospecialize(p)) = p === IO || p === IOContext || p === IOContext{IO}
 function _quick_statements(@nospecialize(sig))
     keep = get(_CHECKS_KEPT, _build_base(), nothing)
     keep === nothing && return String[]
@@ -263,11 +265,11 @@ function _quick_statements(@nospecialize(sig))
         mi in seen && return nothing
         push!(seen, mi)
         m = mi.def
-        (m isa Method && !isdefined(m, :external_mt) && !_compiled_in_image(mi)) || return nothing
+        (m isa Method && !_compiled_in_image(mi)) || return nothing
         T = mi.specTypes
-        if T isa DataType && any(p -> p === IO || p === IOContext{IO}, T.parameters)
-            for S in _STREAMS
-                push!(out, _statement(Tuple{Any[p === IO ? S : p === IOContext{IO} ? IOContext{S} : p for p in T.parameters]...}, texts))
+        if T isa DataType && any(_is_stream, T.parameters)
+            for S in _STREAMS, C in (IO in T.parameters ? (S, IOContext{S}) : (S,))
+                push!(out, _statement(Tuple{Any[p === IO ? C : _is_stream(p) ? IOContext{S} : p for p in T.parameters]...}, texts))
             end
         else
             push!(out, _statement(T, texts))
@@ -300,7 +302,11 @@ _statement(@nospecialize(T), texts::IdDict{Any,String}) = string("precompile(", 
 function _typetext(@nospecialize(T), texts::IdDict{Any,String})
     haskey(texts, T) && return texts[T]
     text = if T isa DataType && !isempty(T.parameters)
-        string(sprint(Base.show_type_name, T.name; context = :module => _Images.PrintContext), "{", join((_typetext(p, texts) for p in T.parameters), ", "), "}")
+        string(sprint(Base.show_type_name, T.name; context = :module => _Images.PrintContext), "{", _typetexts(collect(Any, T.parameters), texts), "}")
+    elseif T isa Tuple
+        string("(", _typetexts(Any[getfield(T, i) for i in 1:nfields(T)], texts), nfields(T) == 1 ? ",)" : ")")
+    elseif T isa UnionAll && _is_short(T)
+        string(sprint(Base.show_type_name, Base.unwrap_unionall(T).name; context = :module => _Images.PrintContext), "{", _typetexts(_first_parameters(T), texts), "}")
     elseif T isa Core.TypeofVararg && isdefined(T, :T) && !(T.T isa TypeVar)
         string("Vararg{", _typetext(T.T, texts), isdefined(T, :N) ? string(", ", _typetext(T.N, texts)) : "", "}")
     else
@@ -308,6 +314,15 @@ function _typetext(@nospecialize(T), texts::IdDict{Any,String})
     end
     return texts[T] = text
 end
+# `A{X}` for a type of two parameters, as `NamedTuple{(:a,)}`
+_first_parameters(T::UnionAll) = (ps = Base.unwrap_unionall(T).parameters; Any[ps[i] for i in 1:length(ps) if !(ps[i] isa TypeVar)])
+function _is_short(T::UnionAll)
+    D = Base.unwrap_unionall(T)
+    D isa DataType && D.name !== Tuple.name || return false
+    ps = _first_parameters(T)
+    return !isempty(ps) && !any(p -> p isa Type && Base.has_free_typevars(p), ps) && try Core.apply_type(D.name.wrapper, ps...) === T catch; false end
+end
+_typetexts(ps::Vector{Any}, texts::IdDict{Any,String}) = join(String[_typetext(p, texts) for p in ps], ", ")
 
 # A process that writes a package image: it includes `source` as the package `id`, over the image `over`. The statements
 # come to it on its standard input.
@@ -365,11 +380,15 @@ function _make_quick(@nospecialize(main), out::String, @nospecialize(src); bundl
         end
         there = prepared === nothing ? Set{String}() : Set(eachline(joinpath(prepared.dir, "statements")))
         # (a process that failed reads no more: its log says why)
-        try write(p.in, join(filter!(!in(there), statements), "\n")); close(p.in) catch e; e isa Base.IOError || rethrow() end
+        asked = IOBuffer()
+        for s in statements
+            s in there || println(asked, s)
+        end
+        try write(p.in, take!(asked)); close(p.in) catch e; e isa Base.IOError || rethrow() end
         success(p) || throw(BuildError("the process that writes the program's image failed", read(log, String)))
         _finish_image(new)
         loads, files = _read_loaded("$new.loaded")
-        changed = _changed(prepared === nothing ? loads : [prepared.held; loads], src[1] === :file ? filter(f -> dirname(f) != dirname(source), files) : String[])
+        changed = _changed(prepared === nothing ? loads : append!(copy(prepared.held), loads), src[1] === :file ? filter(f -> dirname(f) != dirname(source), files) : String[])
         bundle ? _write_quick_bundle(out, new, over, loads) : _write_program(out, new, over, loads)
         prepared === nothing && _worth_preparing(loads) && _start_preparing(roots, statements)
     finally
@@ -644,11 +663,13 @@ end
 # ---- what a session's first quick build runs, compiled into the library's image (as `report_workload.jl`) -----------------
 
 function _quick_workload()
-    src = (:session, _last_definitions(["using Dates", "\"a\"\n_quick_workload(x::Int, y = 1) = 1", "_quick_workload(x::Int, y = 1) = 2"], @__MODULE__), :_quick_workload, 0)
+    inputs = ["using Dates", "struct A{T}\n    x::T\nend", "\"a\"\n_quick_workload(x::Int, y = 1) = 1", "_quick_workload(x::Int, y = 1) = 2"]
+    defs, _ = _needed_definitions(inputs, :_quick_workload)
+    src = (:session, _last_definitions(defs, @__MODULE__), :_quick_workload, 0)
     _quick_source(src)
     _quick_project(_roots(src))
     _statement(Tuple{typeof(sum),Vector{Pair{Symbol,Tuple{Int,Float64}}}}, IdDict{Any,String}())
-    _typetext(Tuple{typeof(sum),NamedTuple{(:a, :b),Tuple{Int,Real}},Tuple{Int,Vararg{Real}},Type{Int},Val{:a},Val{(1, :b)}}, IdDict{Any,String}())
+    _typetext(Tuple{typeof(sum),NamedTuple{(:a, :b),Tuple{Int,Real}},Tuple{Int,Vararg{Real}},Type{Int},NamedTuple{(:c,)},Val{:a},Val{(1, :b)},Val{UInt8(1)}}, IdDict{Any,String}())
     Base.CoreLogging.with_logger(Base.CoreLogging.ConsoleLogger(IOBuffer())) do
         _say_quick("a", 1, ["a"], nothing, false, 1.0)
     end
@@ -666,6 +687,8 @@ end
 precompile(Core.kwcall, (@NamedTuple{quick::Bool}, typeof(make_executable), Function, String))
 precompile(Core.kwcall, (@NamedTuple{quick::Bool, bundle::Bool}, typeof(make_executable), Function, String))
 precompile(Core.kwcall, (@NamedTuple{bundle::Bool, keep::Bool}, typeof(_make_quick), Function, String, Tuple{Symbol,Vector{String},Symbol,Int}))
+precompile(in!, (Tuple{Symbol,Vector{String},Symbol,Int}, Set{Any}))
+precompile(in!, (Tuple{Symbol,String,Symbol}, Set{Any}))
 precompile(_find_prepared, (Vector{Base.PkgId},))
 precompile(_image_process, (Base.PkgId, String, String, String, Vector{String}, String))
 precompile(_quick_statements, (Any,))
@@ -676,3 +699,5 @@ precompile(_note_included, (Module, String))
 precompile(_write_program, (String, String, String, Vector{_Held}))
 precompile(_start_preparing, (Vector{Base.PkgId}, Vector{String}))
 precompile(haskey, (Dict{Vector{Base.PkgId},Base.Process}, Vector{Base.PkgId}))
+precompile(setindex!, (Dict{Vector{Base.PkgId},Base.Process}, Base.Process, Vector{Base.PkgId}))
+precompile(_only_ambiguous, (Any, Method, UInt))
