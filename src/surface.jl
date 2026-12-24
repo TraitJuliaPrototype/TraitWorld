@@ -243,7 +243,8 @@ function propose_declaration(m::Method; check::Union{Nothing,MethodCheck} = noth
         (length(ts) > 4 || !all(t -> is_declared_type(t), ts)) &&
             return DeclarationProposal(m, "", string("the result at the check signature is a wide union, ", _tstr(rt)), "")
     end
-    is_declared_type(rt) || return DeclarationProposal(m, "", string("the result at the check signature, ", _tstr(rt),
+    # (a concrete type can be written whatever its parameters are, `Table{Any}`)
+    isconcretetype(rt) || is_declared_type(rt) || return DeclarationProposal(m, "", string("the result at the check signature, ", _tstr(rt),
         ", is an abstract type that is no trait: bound the variable by a trait, or narrow the method"), "")
     text, note = _declaration_text(m, cs, rt)
     return DeclarationProposal(m, text, "", note)

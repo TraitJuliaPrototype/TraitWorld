@@ -599,7 +599,12 @@ function _gen(st::State, @nospecialize(T), vars, depth)
         isdefined(T, :N) && holds_standin(st, T.N) && return _cutvar(vars)
         return isdefined(T, :N) ? Vararg{_gen(st, T.T, vars, depth + 1), T.N} : Vararg{_gen(st, T.T, vars, depth + 1)}
     elseif T isa UnionAll
-        (holds_standin(st, T.var.ub) || holds_standin(st, T.var.lb)) && return _cutvar(vars)
+        holds_standin(st, T.var.lb) && return _cutvar(vars)
+        # (`NamedTuple{(:n,), <:Tuple{Union{Nothing, S}}}`, a keyword's value: its variable under the bound generalized)
+        if holds_standin(st, T.var.ub)
+            w = TypeVar(T.var.name, _gen(st, T.var.ub, vars, depth + 1))
+            return UnionAll(w, _gen(st, T{w}, vars, depth + 1))
+        end
         return UnionAll(T.var, _gen(st, T.body, vars, depth + 1))
     elseif T isa DataType
         ps = Any[_gen(st, p, vars, depth + 1) for p in T.parameters]
@@ -1856,6 +1861,10 @@ function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), argi
         mark!(st, sv, :test)
         c = CC.abstract_call_builtin(interp, ===, CC.ArgInfo(arginfo.fargs, Any[Const(===), argtypes[2], argtypes[3]]), sv)
         return done(c isa CC.Conditional ? CC.Conditional(c.slot, c.elsetype, c.thentype) : c isa Const ? Const(!c.val) : Bool)
+    elseif f === (!) && la == 2 && (c = argtypes[2]; c isa CC.Conditional || (c isa Const && c.val isa Bool))
+        # (`!isnothing(x)`: what the test told, the other way round)
+        mark!(st, sv, :test)
+        return done(c isa Const ? Const(!c.val) : CC.Conditional(c.slot, c.elsetype, c.thentype))
     elseif f === Core.:(>:) && la == 3
         # (Julia's `>:` is `<:` with its arguments swapped: the table's `<:`)
         mark!(st, sv, :test)
@@ -2422,12 +2431,104 @@ function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), 
     st = interp.st
     prev = (st.allow_inner, st.reading)
     st.allow_inner = false; st.reading = nothing
-    call = try
-        call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...)
+    try
+        w = wrapping(st, func, arginfo.argtypes)
+        w === nothing || (mark!(st, sv, :machinery); st.sv = sv; row!(st, sv, :library, atype); return done(w, Union{}))
+        opened = open_wrappers(st, arginfo.argtypes, atype)
+        opened === nothing ||
+            return closed_over(call_rule(interp, func, CC.ArgInfo(nothing, opened), si, CC.argtypes_to_type(opened), sv, max_methods; kws...), interp, st, sv, arginfo.argtypes, opened)
+        return CC.Future{CC.CallMeta}(in_variables, call_rule(interp, func, arginfo, si, atype, sv, max_methods; kws...), interp, sv)
     finally
         st.allow_inner, st.reading = prev
     end
-    return CC.Future{CC.CallMeta}(in_variables, call, interp, sv)
+end
+# **The wrapper of a value known only by its trait** (`compiled_for(c)` at `c::Column`, a box of the check's) holds an object of
+# some type under the trait: `Compiled{T} where {T <: Column}`. A call given it runs at that one type, whichever it is: it is
+# read at `Compiled{S}`, `S` a stand-in under the trait, and what the call returns names the type no more (two such calls are
+# at two types). A wrapper of a box or a wrapper is its object's, so an open value's wrapper is told by its bound alone.
+const COMPILED = (Base.unwrap_unionall(Core.Compiled)::DataType).name
+is_wrapper(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === COMPILED)
+function wrapping(st::State, @nospecialize(f), argtypes::Vector{Any})
+    ((f === TW.compiled_for || f === Core.Compiled) && length(argtypes) == 2 && !(argtypes[2] isa Core.TypeofVararg)) || return nothing
+    t = widenconst(argtypes[2])
+    is_wrapper(t) && return t
+    X = is_box_type(t) ? t.parameters[1] : isstandin(st, t) ? st.bound[t] : (holds_standin(st, t) || known_by_set(st, t)) ? t : return nothing
+    (X isa TypeVar || X === Union{}) && return nothing
+    (isconcretetype(t) && !is_box_type(t) && !isstandin(st, t)) && return Core.Compiled{t}
+    return a_wrapper(X)
+end
+# (`Compiled{T} where {E, T <: Column{E}}`: Julia's membership of a wrapper's family is asked with the trait's parameters named)
+function a_wrapper(@nospecialize(X))
+    v = TypeVar(:T, Base.unwrap_unionall(X))
+    t = UnionAll(v, Core.Compiled{v})
+    vs = TypeVar[]
+    while X isa UnionAll; push!(vs, X.var); X = X.body; end
+    for w in reverse!(vs); t = UnionAll(w, t); end
+    return t
+end
+# the trait a wrapper's object is known by, where that is all its type says
+function wrapped_bound(@nospecialize(t))
+    (t isa UnionAll && is_wrapper(t)) || return nothing
+    v = (Base.unwrap_unionall(t)::DataType).parameters[1]
+    (v isa TypeVar && v.lb === Union{} && v.ub !== Any) || return nothing
+    X = v.ub
+    vs = TypeVar[]
+    while t isa UnionAll; t.var === v || push!(vs, t.var); t = t.body; end
+    for w in reverse!(vs); X = UnionAll(w, X); end
+    return representable(X) && !Base.has_free_typevars(X) ? X : nothing
+end
+function open_wrappers(st::State, argtypes::Vector{Any}, @nospecialize(atype))
+    out = argtypes
+    for i in 2:length(argtypes)
+        a = argtypes[i]
+        a isa Core.TypeofVararg && continue
+        X = wrapped_bound(widenconst(a))
+        X === nothing && continue
+        S = narrow_to!(st, (:wrapped, atype, i), X)
+        S === nothing && continue
+        st.bound[S] = supertype(S)
+        out === argtypes && (out = copy(argtypes))
+        out[i] = Core.Compiled{S}
+        trip_collect!(st, out[i], st.tabs.placed)
+    end
+    return out === argtypes ? nothing : out
+end
+# a call's result, the stand-ins the call was read at (those `opened` holds and `given` does not) each some type under its bound
+# the kept form (a box or a wrapper) a type is, or is the type of
+function kept_form(@nospecialize(t))
+    t isa DataType && t.name === Type.body.name && (t = t.parameters[1])
+    return t isa DataType && (t.name === COMPILED || t.name === DYNAMIC) ? t : nothing
+end
+holds_type(@nospecialize(t), @nospecialize(S)) = t === S || (t isa DataType && any(p -> holds_type(p, S), t.parameters))
+function closed_over(call::CC.Future, interp::BoundsInterp, st::State, sv, given::Vector{Any}, opened::Vector{Any})
+    mine, theirs = IdSet{Any}(), IdSet{Any}()
+    for (a, b) in zip(given, opened)
+        trip_collect!(st, a, theirs)
+        a === b && continue
+        trip_collect!(st, b, mine)
+        # (the trait's parameters there, a column's element type: the ones its stand-in was made under)
+        for S in collect(Any, mine); trip_collect!(st, supertype(S), mine); end
+    end
+    setdiff!(mine, theirs)
+    return CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+        call = in_variables(call, interp, sv)
+        sub = IdDict{Any,Any}()
+        vs = TypeVar[]
+        function var!(S)
+            haskey(sub, S) && return nothing
+            B = st.bound[S]
+            for Q in mine; Q !== S && holds_type(B, Q) && var!(Q); end
+            v = TypeVar(:T, substitute(B, sub))
+            push!(vs, v); sub[S] = v
+            return nothing
+        end
+        foreach(var!, mine)
+        t = widenconst(call.rt)
+        T = substitute(t, sub)
+        T === t && return call
+        for v in reverse!(vs); T = UnionAll(v, T); end
+        return CC.CallMeta(T, substitute(widenconst(call.exct), sub) === widenconst(call.exct) ? call.exct : Any, call.effects, call.info)
+    end
 end
 # An arm read at a type `X` in place of a stand-in `S` runs where `S` is `X`: a type of its result that is another arm's with
 # `X` for `S` is that type (`T[]`: Julia has a method of its own for `Any[]`, whose `Vector{Any}` is `Vector{T}` there).
@@ -2526,6 +2627,19 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         frt = CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
         frt === Union{} || (mark!(st, sv, :obligation); row!(st, sv, :builtin, atype); return done(frt))
     end
+    # a trait's equation asked of a kept form (`_kept_equation`, trait.jl): of a wrapper, it is asked of its object; of a box,
+    # it is the parameter's value at the box's trait instance (`eltype(c)` at `c::Column{T}` is `T`)
+    if open && length(argtypes) == 2 && (K = kept_form(widenconst(argtypes[2]))) !== nothing && kft isa DataType && isdefined(kft, :instance) &&
+       !within(fm, st.root) && TW._kept_answers(kft.instance)
+        W = K.parameters[1]
+        if K.name === COMPILED && isstandin(st, W)
+            b = widenconst(argtypes[2]) === K ? W : Type{W}
+            return CC.abstract_call_gf_by_type(interp, func, CC.ArgInfo(nothing, Any[argtypes[1], b]), si, Tuple{ft, b}, sv, max_methods)
+        elseif K.name === DYNAMIC && !Base.has_free_typevars(W)
+            v = Base.invoke_in_world(st.world, TW._equation_value, kft.instance, W)
+            v isa TW.NoEquation || (mark!(st, sv, :machinery); row!(st, sv, :library, atype); return done(Const(v), Union{}))
+        end
+    end
     # an operation's call at a value typed by its set is typed by the contract (the box forwards it, lowering §2; a
     # stand-in under the trait is a member): asked before the box's forwarder, which is never read for it, and before the
     # module's own methods, each of which is an entry (or a member's method, held to the contract) where the trait is the module's
@@ -2558,8 +2672,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             end
             newargs === argtypes && return dflt(arginfo, atype, read_si(si))
             # (the stand-ins this rule makes, kept: a result at no stand-in may hold them, and the tripwire reads past them)
+            # (and what it returns names them no more: two such calls are at two types)
             foreach(t -> trip_collect!(st, t, st.tabs.placed), newargs)
-            return dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si))
+            return closed_over(dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si)), interp, st, sv, argtypes, newargs)
         end
         # at concrete types a call no method takes raises
         if any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end])
@@ -2756,6 +2871,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         asked!(st, :passed, TW._package_root(fm))
         passed(fm) || fault!(st, sv, :notyet, fm, Msg("not yet: an obligation on another package's code that no check discharged: ", atype))
     end
+    # (a typed place's conversion of a value whose type is not wholly known, `Vector` to `Vector{Int}`: each element's is
+    # Julia's to settle at run time)
+    !quiet && kft === typeof(convert) && !Base.isdispatchtuple(atype) && length(argtypes) == 3 && argtypes[2] isa Const && !(widenconst(argtypes[3]) <: argtypes[2].val) &&
+        fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
     # (every argument a constant, as a module's global read as `M.x`: the result is Julia's own inference of the call,
@@ -5223,7 +5342,8 @@ function bounds_entries(M::Module; own::Bool = false)
             push!(es, m)
         end
     end
-    return es
+    # (a trait's equations, `Base._equation_value`, are the library's code, which `@trait` writes in the module)
+    return filter!(m -> is_kwcall(m) || !TW._is_machinery(m), es)
 end
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0x00
 

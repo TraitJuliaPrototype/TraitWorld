@@ -180,10 +180,26 @@ function _same_type_trait(@nospecialize(X))
     # (a trait instance; an intersection keeps its box, traits T-200: a stand-in declared under `All{X, Y}` is no subtype
     # of its components)
     (u isa DataType && isabstracttype(u) && !_has_free(X) && istrait(u)) || return false
-    return CC.same_type_set(X)
+    return CC.same_type_set(X) || _at_type_trait(X)
+end
+# Whether it has an operation at the type (`tryparse(::Type{Self}, s)::Union{Nothing, Self}`): the box has none, since its type
+# says no member's, so a variable of the trait is read at a stand-in, a member's type.
+function _at_type_trait(@nospecialize(X))
+    es = Any[]
+    CC.operation_entries!(es, Any, X, 0)
+    for e in es
+        (length(e::Core.SimpleVector) >= 5 && e[2] isa UnionAll) || continue
+        ps = (Base.unwrap_unionall(e[2])::DataType).parameters
+        for i in 2:length(ps)
+            p = ps[i]
+            (e[5]::Int) & (1 << (i - 1)) != 0 && p isa DataType && p.name === Type.body.name && p.parameters[1] isa TypeVar && return true
+        end
+    end
+    return false
 end
 
-# The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): where the trait has a same-type operation,
+# The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): where the trait has a same-type operation, or
+# one at the type,
 # one opaque stand-in declared under it, which the compiler reads as a member (compiler §7.1), so that two values of the
 # variable are of one type, as at every member (`length(xs) + one(length(xs))` at `HasLength`'s `L`, `a + b` at
 # `T <: Arithmetic`); else the box, a value known by its trait. A narrowed variable takes its override.
@@ -775,6 +791,7 @@ function _gen(@nospecialize(T), vs, map, depth = 0)
 end
 # whether a test of a type that holds stand-ins depends on them: not true for every instantiation, nor for none
 function _depends(@nospecialize(X), @nospecialize(S))
+    mentions_standin(X) || mentions_standin(S) || return false     # (it is Julia's own test of the value)
     if mentions_standin(S)
         # a test against a type that holds the same stand-ins (`isa(v, Vector{T})` at `v::Vector{T}`, a declared
         # result's check): read with each stand-in a variable shared by both sides
@@ -1547,13 +1564,13 @@ function _builtin_test(@nospecialize(f), ats)
         k = standin_id(X)
         _depends(X, S) || return (0, :independent, "")
         k != 0 && return (k, S, string("isa(", _tstr(X), ", ", S, ")"))
-        return (minimum(standins_in(X)), nothing, string("isa(", _tstr(X), ", ", S, ")"))
+        return (minimum(standins_in(Tuple{X, S})), nothing, string("isa(", _tstr(X), ", ", S, ")"))
     elseif f === (<:) && ats[1] isa Core.Const && ats[2] isa Core.Const && ats[1].val isa Type
         A, B = ats[1].val, ats[2].val
         k = standin_id(A)
         _depends(A, B) || return (0, :independent, "")
         k != 0 && return (k, B, string(_tstr(A), " <: ", B))
-        return (minimum(standins_in(A)), nothing, string(_tstr(A), " <: ", B))
+        return (minimum(standins_in(Tuple{A, B})), nothing, string(_tstr(A), " <: ", B))
     elseif f === (===)
         for (a, b) in ((ats[1], ats[2]), (ats[2], ats[1]))
             if a isa Core.Const && a.val isa Type && standin_id(a.val) != 0 && b isa Core.Const && b.val isa Type
