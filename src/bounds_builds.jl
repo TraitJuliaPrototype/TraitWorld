@@ -239,7 +239,7 @@ function program_report(@nospecialize(main), @nospecialize(argtypes::Tuple); mod
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || throw(ArgumentError(string(TW._callform(sig), " selects no one method")))
     reached = IdSet{Method}()
-    for ci in TW._reached_codes(TW._CHECKS_KEPT[TW._build_base()]::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
+    for ci in TW._reached_codes(TW._LAST_ANSWER[]::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
         m = CC.get_ci_mi(ci).def
         m isa Method && push!(reached, m)
     end

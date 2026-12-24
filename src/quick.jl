@@ -254,7 +254,7 @@ end
 const _STREAMS = (IOStream, Base.PipeEndpoint, Base.TTY)
 _is_stream(@nospecialize(p)) = p === IO || p === IOContext || p === IOContext{IO}
 function _quick_statements(sigs::Vector{Any})
-    keep = get(_CHECKS_KEPT, _build_base(), nothing)
+    keep = _LAST_ANSWER[]
     keep === nothing && return String[]
     world = Base.get_world_counter()
     out, texts = String[], IdDict{Any,String}()
