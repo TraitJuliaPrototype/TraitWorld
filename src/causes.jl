@@ -460,6 +460,8 @@ function _call_text(sv, st::Expr, at::Int, depth::Int)
         # (a box's value is the box, as the user wrote it)
         _operand_value(sv, as[2]) === :object && CC.widenconst(_operand_type(sv, as[1])) <: Dynamic && return arg(as[1])
         return string(arg(as[1]), ".", _operand_value(sv, as[2]))
+    elseif f === Base.setproperty! && length(as) == 3 && _operand_value(sv, as[2]) isa Symbol
+        return string(arg(as[1]), ".", _operand_value(sv, as[2]), " = ", arg(as[3]))
     elseif f === Core.typeassert && length(as) == 2
         return string(arg(as[1]), "::", arg(as[2]))
     elseif f === Base.materialize && length(as) == 1 && as[1] isa Core.SSAValue

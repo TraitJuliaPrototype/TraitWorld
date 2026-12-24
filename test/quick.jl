@@ -46,14 +46,26 @@ end
 end
 
 # a check of a program does not depend on where this session reads and prints: here files, whose reads and prints are typed
+struct NoStream <: IO end
 @testset "quick: the streams are those a process can have" begin
     @eval Here fromstdin(args::Vector{String}) = (println(readline(stdin)); 0)
+    @eval Here prints(args::Vector{String}) = (try println("a") catch e; show(e) end; 0)
     file = tempname()
     sig = Tuple{typeof(Here.fromstdin),Vector{String}}
     r, statements = redirect_stdio(stdin = devnull, stdout = file, stderr = file) do
-        beside = TW._beside_main()
-        TW.fully_typed_by_type(sig; beside), TW._quick_statements(Any[sig; beside])
+        TW.fully_typed_by_type(sig), TW._quick_statements(Any[sig])
     end
     @test !TW.isfullytyped(r)
     @test any(contains("Base.TTY"), statements)
+    # they are the ones that Julia's own start gives: the code reached beside it is the same
+    sig = Tuple{typeof(Here.prints),Vector{String}}
+    @test TW.isfullytyped(TW.fully_typed_by_type(sig))
+    statements = sort!(TW._quick_statements(Any[sig]))
+    TW.fully_typed_by_type(sig; beside = Any[Tuple{typeof(Base.reinit_stdio)}])
+    @test sort!(TW._quick_statements(Any[sig])) == statements
+    # and no other, also where the session has one of its own (a notebook's)
+    was = stdout
+    setglobal!(Base, :stdout, NoStream())
+    r, given = try TW.fully_typed_by_type(sig), sort!(TW._quick_statements(Any[sig])) finally setglobal!(Base, :stdout, was) end
+    @test TW.isfullytyped(r) && given == statements
 end
