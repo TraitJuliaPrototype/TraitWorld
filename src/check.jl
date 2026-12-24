@@ -50,6 +50,31 @@ function check_member(@nospecialize(X), @nospecialize(S); @nospecialize(stated =
     return (inst, receiver, problems)
 end
 
+# What a contract asks of one function's methods at a member beside their results, which the bounds check reads (`held!` in
+# bounds.jl: a method defined after the membership): one method serves each call the contract states, each equation that
+# reads the function gives the parameter the membership states, and what stands beside the contract agrees with it
+function function_problems(@nospecialize(X), @nospecialize(S), @nospecialize(ft))
+    problems = String[]
+    for (c, env) in _contracts_of(X)
+        for op in c.operations
+            (Core.Typeof(op.f) === ft && !op.hasdefault) || continue
+            tt = _call_types(c, op, env, S)
+            tt === nothing || _serving_method(op, tt) !== nothing || push!(problems, "no one method serves $(_declared(op, c)) at $S$(_near(op, S))")
+        end
+        for (p, ex) in c.equations
+            _calls(ex, c.mod, ft) || continue
+            v = try _eval_in(c, ex, env, S) catch; nothing end
+            v == env[p] || push!(problems, "the parameter $p is $(env[p]), and its equation $p = $ex gives $v")
+        end
+        ft === Core.Typeof(Base.IteratorSize) && _check_iteratorsize!(problems, c, S)
+        (ft === typeof(iterate) || (isdefined(@__MODULE__, :BaseTraits) && ft === typeof(getglobal(@__MODULE__, :BaseTraits).iterstate))) && _check_iterstate!(problems, c, S)
+    end
+    return problems
+end
+_calls(@nospecialize(ex), mod::Module, @nospecialize(ft)) = ex isa Expr ? any(x -> _calls(x, mod, ft), ex.args) :
+    ex isa GlobalRef ? isdefined(ex.mod, ex.name) && Core.Typeof(getglobal(ex.mod, ex.name)) === ft :
+    ex isa Symbol ? isdefined(mod, ex) && Core.Typeof(getglobal(mod, ex)) === ft : Core.Typeof(ex) === ft
+
 # The iteration state, an associated type that is no parameter of `Iterable` (traits §10.6): the member's `iterstate`,
 # where its owner declares one, is compared with what `iterate(c)` infers at the member, and `iterate(c, s)` at a state of
 # that type stays within it. A type known when the check runs, read through a run-time site (W-167)
@@ -64,9 +89,14 @@ function _check_iterstate_at!(problems, c::Contract, @nospecialize(S), how::How)
     R = _receiver_type(S, how)
     (R isa DataType && !Base.has_free_typevars(R)) || return
     st = B.iterstate(R)
-    (st isa Type && st !== Any) || return
+    st isa Type || return
     states(rt) = Any[fieldtype(t, 2) for t in Base.uniontypes(rt) if t isa DataType && t <: Tuple && length(t.parameters) == 2]
     r1 = try Base.infer_return_type(iterate, (R,)) catch; Any end
+    if st === Any       # (none declared: what `iterate(c)` hands on, where it is known)
+        k = findfirst(x -> isconcretetype(x) && !hasmethod(iterate, Tuple{R, x}), states(r1))
+        k === nothing || push!(problems, string("`iterate(c)` returns a state of type ", states(r1)[k], ", and no `iterate(c, s)` takes it"))
+        return
+    end
     for x in states(r1)
         x <: st || (push!(problems, string("`iterstate(", R, ")` is ", st, ", and `iterate(c)` returns a state of type ", x,
                                            ": declare `iterstate` as the state `iterate` returns")); return)
