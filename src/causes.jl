@@ -71,7 +71,8 @@ function _unknown(@nospecialize(T))
 end
 
 _lost(tr::_Tracer, @nospecialize(T)) = _unknown(T) || (tr.strict && (S = CC.widenconst(T); !isconcretetype(S) && S !== Union{} && !CC.isType(S) && !_only_a_set(S)))
-_only_a_set(@nospecialize(T)) = (T = CC.widenconst(T); T isa DataType && !isconcretetype(T) && T !== Any && !CC.isType(T) && CC.closed_set_type(T))
+# whether a type is a set the build knows the members of, a trait's or a trait's with parameters (`Column`)
+_only_a_set(@nospecialize(T)) = (T = CC.widenconst(T); T isa Union{DataType,UnionAll} && !isconcretetype(T) && T !== Any && !(T <: Tuple) && !CC.isType(T) && !_unknown(T))
 
 _operand_type(sv, @nospecialize(x)) =
     x isa Core.SSAValue ? sv.src.ssavaluetypes[x.id] :
@@ -527,14 +528,19 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
         name === nothing || (what = string(name, " = ", what))
     end
     may = _missing_operand(sv, r)
-    may === nothing || push!(fix, "`$may` may hold `missing`: give the values there are, `collect(skipmissing($may))`, or `Float64.(…)` of rows that have one")
+    if may !== nothing
+        why = string(why, "; `$may` may hold `missing`")
+        push!(fix, "pass values that hold none: `collect(skipmissing($may))`, or `Float64.($may)` where the missing ones are left out already")
+    end
     text = r.kind === :caught || startswith(what, "[… ") || what == "…" ? nothing : what
-    if length(seen) == 1
+    if may !== nothing
+        # (no type to assert: the values are to change)
+    elseif length(seen) == 1
         push!(fix, text === nothing ? "assert its type, in this session `$(_type_text(seen[1]))`" :
                                       "write `$text::$(_type_text(seen[1]))`, the type it had in this session")
     elseif !isempty(seen)
         push!(fix, string("assert its type", text === nothing ? "" : ", `$text::T`", "; in this session it was ", join(("`$(_type_text(s))`" for s in first(seen, 3)), ", ", " or ")))
-    elseif may === nothing
+    else
         push!(fix, text === nothing ? "assert the type it must have, `x::T`" : "write `$text::T`, with `T` the type it must have")
     end
     _is_map(sv, r) && push!(fix, "a comprehension is known where the function's result is: `[f(x) for x in xs]`")
@@ -553,12 +559,19 @@ _method_place(mi::Core.MethodInstance) = mi.def isa Method ? ((mi.def::Method).f
 
 # the operand of a call that may hold `missing`, where the call's result is not known
 function _missing_operand(sv, r::_Root)
-    (r.kind === :result && r.x isa Core.SSAValue) || return nothing
-    st = _statement(sv, r.x.id)
-    Meta.isexpr(st, :call) || return nothing
+    (r.kind in (:result, :variable) && r.x isa Core.SSAValue) || return nothing
+    return _missing_in(sv, r.x, r.x.id, 0)
+end
+function _missing_in(sv, @nospecialize(x), at::Int, depth::Int)
+    T = CC.widenconst(_operand_type(sv, x))
+    T <: AbstractArray && isconcretetype(T) && Missing <: eltype(T) && eltype(T) !== Any && return _value_text(sv, x, at, 2)
+    (x isa Core.SSAValue && depth < 4) || return nothing
+    st = _statement(sv, x.id)
+    st isa Expr || return _missing_in(sv, st, x.id, depth + 1)
+    st.head === :call || return nothing
     for a in st.args[2:end]
-        T = CC.widenconst(_operand_type(sv, a))
-        T <: AbstractArray && isconcretetype(T) && Missing <: eltype(T) && eltype(T) !== Any && return _value_text(sv, a, r.x.id, 2)
+        r = _missing_in(sv, a, x.id, depth + 1)
+        r === nothing || return r
     end
     return nothing
 end
@@ -568,7 +581,7 @@ function _is_map(sv, r::_Root)
     return Meta.isexpr(st, :call) && _operand_value(sv, st.args[1]) === map
 end
 # a cause in a library's code: the program's operand that brings it there, where it holds values of any type
-_library_repair(tr::_Tracer, r::_Root, k::Int) = String["give the call values of concrete types, or ask the library's owner"]
+_library_repair(tr::_Tracer, r::_Root, k::Int) = String["the value is made inside the library, so no type written here reaches it: do this step from values whose types are known, or tell the library's owner"]
 
 """
 The causes of a report's refused calls: `places[i]` are the places of the call `sites[i]`, the innermost first. Each call

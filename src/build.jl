@@ -359,7 +359,7 @@ function make_executable(@nospecialize(main), path::AbstractString; project = Ba
         throw(ArgumentError("`main(args::Vector{String})` returns an exit code, an integer; it infers $rt"))
     src = _source_of(main, Tuple{Vector{String}}, session)
     _build_base()                      # (it defines the program's report of an error)
-    r = _check_before_build(main, (Vector{String},); beside = Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Exception}])
+    r = _check_before_build(main, (Vector{String},); beside = Any[Tuple{typeof(Base.invokelatest(getglobal, Base, :_built_report)),Base.RefValue{Exception}}])
     src[1] === :session && src[4] > 0 &&
         _runtime_site(() -> @info "make_executable: the build replays the $(length(src[2])) definitions of the session that $(src[3]) depends on; $(src[4]) other statements are not replayed")
     dir = mktempdir(; cleanup = false)

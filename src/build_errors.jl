@@ -68,13 +68,38 @@
         elseif x isa UInt16; show(io, x)
         elseif x isa UInt32; show(io, x)
         elseif x isa UInt64; show(io, x)
-        elseif x isa Float32; show(io, x)
+        elseif x isa Float32; _built_float(io, Float64(x), 9, 'f')
         elseif x isa Int128; show(io, x)
         elseif x isa UInt128; show(io, x)
-        elseif x isa Float16; show(io, x)
+        elseif x isa Float16; print(io, "Float16("); _built_float(io, Float64(x), 5, 'e'); print(io, ')')
         else; return false
         end
         return true
+    end
+
+    # a `Float32` or `Float16`: the shortest decimal that reads back as it, found with the `Float64` printer every program has
+    function _built_float(io::IO, x::Float64, digits::Int, e::Char)
+        y = x
+        if isfinite(x) && x != 0.0
+            m = 1.0                                 # a power of ten: `m * |x|` in 1 to 10
+            while abs(x) * m < 1.0; m *= 10.0; end
+            while abs(x) * m >= 10.0; m /= 10.0; end
+            for _ in 1:digits
+                y = round(x * m) / m
+                (digits == 9 ? Float64(Float32(y)) : Float64(Float16(y))) == x && break
+                m *= 10.0
+            end
+        end
+        s = string(y)
+        if e === 'f'
+            isfinite(x) || return (print(io, s); print(io, "32"); nothing)
+            k = 0
+            for i in 1:ncodeunits(s); codeunit(s, i) === UInt8('e') && (k = i); end
+            k == 0 ? (print(io, s); print(io, "f0")) : (print(io, unsafe_string(pointer(s), k - 1)); print(io, 'f'); print(io, unsafe_string(pointer(s) + k, ncodeunits(s) - k)))
+        else
+            print(io, s)
+        end
+        return nothing
     end
 
     # as `show` for a value whose type the build may not know
@@ -127,8 +152,6 @@
         elseif x isa Symbol; print(io, x)
         elseif x isa Char; print(io, x)
         elseif x isa Union{UInt8,UInt16,UInt32,UInt64}; print(io, string(UInt64(x)))
-        elseif x isa Float32; print(io, x)
-        elseif x isa Float16; print(io, x)
         elseif x isa AbstractString; print(io, String(x)::String)
         elseif x isa Exception; showerror(io, x)
         else; _built_show(io, x)
@@ -379,6 +402,19 @@
         print(io, ')')
         return nothing
     end
+    # An error's text, made in one place: it branches over every error the program can raise, so a caller hands it the error in
+    # a `Ref`, whose type is one for all of them
+    @noinline function _built_message(r::RefValue{Exception})
+        io = IOBuffer()
+        showerror(io, r[])
+        return String(_unsafe_take!(io))
+    end
+    @inline sprint(f::typeof(showerror), e::Exception; context = nothing, sizehint::Integer = 0) = _built_message(RefValue{Exception}(e))
+    function showerror_nostdio(@nospecialize(err), msg::AbstractString)
+        text = err isa Exception ? _built_message(RefValue{Exception}(err)) : _built_text(err)
+        Core.println(Core.stderr, String(msg)::String, ": ", text)
+        return nothing
+    end
     function _built_text(@nospecialize(x))
         io = IOBuffer()
         _built_show(io, x)
@@ -391,15 +427,15 @@
             r = main(args)
             return r === nothing ? Cint(0) : Cint(r)
         catch e
-            e isa Exception ? _built_report(e) : _built_leave(_built_text(e))
+            e isa Exception ? _built_report(RefValue{Exception}(e)) : _built_leave(_built_text(e))
         end
         return Cint(1)
     end
-    function _built_report(e::Exception)
+    @noinline function _built_report(r::RefValue{Exception})
         text = try
-            sprint(showerror, e)
+            _built_message(r)
         catch
-            _built_name(e)
+            _built_named(r)
         end
         return _built_leave(text)
     end
@@ -414,7 +450,9 @@
         return nothing
     end
     # an error by its type and its message: of one the build cannot print by its `showerror`
-    function _built_name(@nospecialize(e))
+    @inline _built_name(e::Exception) = _built_named(RefValue{Exception}(e))
+    @noinline function _built_named(r::RefValue{Exception})
+        e = getfield(r, :x)
         io = IOBuffer()
         _built_type(io, typeof(e))
         ns = (getfield(typeof(e)::DataType, :name)::Core.TypeName).names
@@ -450,6 +488,21 @@
         result = ct.result
         ct.result = nothing
         return result
+    end
+    function yieldto(t::Task, @nospecialize(x = nothing))
+        ct = current_task()
+        if t._state === task_state_done
+            return x
+        elseif t._state === task_state_failed
+            exc = t.result
+            exc isa Exception && throw(exc)
+            throw(ErrorException(_built_text(exc)))
+        end
+        record_running_time!(ct)
+        maybe_record_enqueued!(t)
+        setfield!(t, :result, x)
+        set_next_task(t)
+        return try_yieldto(identity)
     end
 end
 
