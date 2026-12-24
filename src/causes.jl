@@ -34,20 +34,25 @@ mutable struct _Tracer
     const own::Module                       # the program's own code
     const interp::Any
     const frames::IdDict{Any,Any}           # instance => its typed code as written
-    const results::IdDict{Any,Vector{Any}}  # a function's type => the instances the check compiled of it
+    const codes::Any                        # () -> the check's code that the entry reaches
+    results::Union{Nothing,IdDict{Any,Vector{Any}}}  # a function's type => the instances the check compiled of it, read from `codes` when first asked
     steps::Int
     strict::Bool                            # a union of a few types counts as not known too: it makes a type that is not concrete
 end
-function _Tracer(world::UInt, own::Module, codes, interp)
+_Tracer(world::UInt, own::Module, codes, interp) = _Tracer(world, own, interp, IdDict{Any,Any}(), codes, nothing, 0, false)
+function _results(tr::_Tracer, @nospecialize(F))
+    results = tr.results
+    results === nothing || return get(results, F, ())
     results = IdDict{Any,Vector{Any}}()
-    for ci in codes
+    for ci in tr.codes()::Vector{Any}
         mi = CC.get_ci_mi(ci::Core.CodeInstance)
         m = mi.def
-        (m isa Method && _own_code(m.module, own)) || continue
+        (m isa Method && _own_code(m.module, tr.own)) || continue
         ps = (Base.unwrap_unionall(mi.specTypes)::DataType).parameters
         isempty(ps) || push!(get!(() -> Any[], results, ps[1]), mi)
     end
-    return _Tracer(world, own, interp, IdDict{Any,Any}(), results, 0, false)
+    tr.results = results
+    return get(results, F, ())
 end
 _own_code(m::Module, own::Module) = Base.moduleroot(m) === Base.moduleroot(own)
 _own_frame(tr::_Tracer, mi) = mi isa Core.MethodInstance && mi.def isa Method && _own_code((mi.def::Method).module, tr.own)
@@ -244,7 +249,7 @@ end
 function _walk_result(tr::_Tracer, here, sv, st::Expr)
     ts = Any[CC.widenconst(_operand_type(sv, a)) for a in st.args]
     for t in ts[2:end], F in _held_functions(t)
-        for mi in get(tr.results, F, ())
+        for mi in _results(tr, F)
             r = _walk_returns(tr, mi, here)
             r === nothing || return r
         end
@@ -658,10 +663,10 @@ _library_repair(tr::_Tracer, r::_Root, k::Int) = String["the value is made insid
 The causes of a report's refused calls: `places[i]` are the places of the call `sites[i]`, the innermost first. Each call
 is under one cause; a call whose cause cannot be read is a cause of its own.
 """
-function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, own::Module, keep, interp)
+function _causes(sites::Vector{RuntimeSite}, places::Vector{Any}, world::UInt, own::Module, codes, interp)
     out = RefusalCause[]
     isempty(sites) && return out
-    let tr = _Tracer(world, own, keep.codes, interp)
+    let tr = _Tracer(world, own, codes, interp)
         roots = Pair{Any,Tuple{Any,Vector{Int}}}[]
         for (i, s) in enumerate(sites)
             r = s.kind === :instance ? nothing : try _find_root(tr, places[i]) catch; nothing end

@@ -64,7 +64,7 @@ function ask_build(@nospecialize(sig), world::UInt, base)
     mm === nothing && return Answer(:unbacked, "no one method takes it")      # (the check's own fault where none does)
     ASKED[] += 1
     # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
-    keep = CC.ClosedCheck(base)
+    keep = CC.ClosedCheck(base; kept = base === nothing ? nothing : TW._kept_owner())
     CC.closed_errors!(keep.tables)
     errors, parents, members, _ = try
         TW._with_build_settings(() -> CC.closed_check(Any[CC.specialize_method(mm::Core.MethodMatch)], world, base; keep))

@@ -257,6 +257,25 @@ function _build_base()
     return isempty(st.replaced) ? nothing : _BUILD_BASE
 end
 
+# The owner of the check's code that holds for every program (compiler §7.6): the build's Base by its content, so that two
+# checks against the same replacements and settings share the code, and no others. `nothing`, and every check's code is its
+# own, where there is no such Base, and while a program has errors printed by name: those methods are laid over for the
+# program alone (`_print_by_name!`), and code already kept reads the ones they replace
+const _KEEP_CHECKS = Ref(true)
+const _KEPT_OWNER = Ref{Union{Nothing,Symbol}}(nothing)
+function _kept_owner()::Union{Nothing,Symbol}
+    st = _BUILD_BASE_STATE
+    (_KEEP_CHECKS[] && st.read && !isempty(st.replaced) && isempty(_BY_NAME)) || return nothing
+    if _KEPT_OWNER[] === nothing
+        h = hash(length(st.left_out))
+        for f in st.files
+            h = hash(read(f, String), h)
+        end
+        _KEPT_OWNER[] = Symbol("check-", string(h; base = 16))
+    end
+    return _KEPT_OWNER[]
+end
+
 """
     build_base_report() -> (; files, replaced, left_out)
 

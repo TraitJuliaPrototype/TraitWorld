@@ -188,13 +188,19 @@ const _PROGRAM_ENTRY = Ref{Any}(nothing)
 function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
     keep = get(_CHECKS_KEPT, base, nothing)
     if keep === nothing
-        keep = CC.ClosedCheck(base; package = false, modular = false)
+        keep = CC.ClosedCheck(base; package = false, modular = false, kept = _kept_owner())
         CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
         return keep
     end
     keep = keep::CC.ClosedCheck
     delete!(_CHECKS_KEPT, base)
     _PROGRAM_ENTRY[] === sig && return keep
+    if keep.kept !== nothing
+        # what holds for every program is kept under an owner of its own: the rest was the other entry's
+        _in_compiler(CC.closed_drop!, world, keep, world)
+        empty!(keep.opinsts); empty!(keep.results); empty!(keep.counts)
+        return keep
+    end
     active = CC.closed_active!(keep)
     try
         union!(keep.tables.operation_instances, keep.opinsts)
@@ -218,19 +224,24 @@ function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::U
     whole && (_CHECKS_KEPT[base] = keep; _PROGRAM_ENTRY[] = sig)
     return nothing
 end
+# The code instances of `mi` the check reads in `world`: its own, and those kept for every program, the first made first
+function _check_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
+    out = Any[]
+    ci = isdefined(mi, :cache) ? mi.cache : nothing
+    while ci !== nothing
+        CC.reads_owner(ci.owner, keep) && ci.min_world <= world <= ci.max_world && pushfirst!(out, ci)
+        ci = isdefined(ci, :next) ? ci.next : nothing
+    end
+    return out
+end
 # The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
 # callees it calls and those it inlined
 function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
-    held = IdDict{Core.MethodInstance,Vector{Any}}()
-    for ci in keep.codes
-        ci = ci::Core.CodeInstance
-        ci.min_world <= world <= ci.max_world && push!(get!(() -> Any[], held, CC.get_ci_mi(ci)), ci)
-    end
     out, seen, work = Any[], IdSet{Any}(), Any[(mi, false)]
     while !isempty(work)
         (m, done) = pop!(work)::Tuple{Core.MethodInstance,Bool}
-        cis = get(held, m, nothing)
-        cis === nothing && continue
+        cis = _check_codes(keep, m, world)
+        isempty(cis) && continue
         done && (append!(out, cis); continue)
         m in seen && continue
         push!(seen, m); push!(work, (m, true))
@@ -282,7 +293,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
-    keep.reader = (errors, parents, interp) -> _read_refusals(errors, parents, interp, q, program, pm, package, keep, world)
+    keep.reader = (errors, parents, interp) -> _read_refusals(errors, parents, interp, q, program, pm, package, () -> _reached_codes(keep, mi, world), world)
     read, codes = try
         found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
         reached = _reached_codes(keep, mi, world)
@@ -294,7 +305,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     sites, used, refusals, nomethods, asserted, by_name, causes = read
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes
 end
-function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, keep, world::UInt)
+function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, codes, world::UInt)
     known = q.sites
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
@@ -388,7 +399,7 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
         push!(sites, RuntimeSite(kind, code, file, line, call, cause)); push!(places, _chain_places(e, parents))
     end
     by_name = package || isempty(refusals) ? Any[] : _unprintable(errors, parents)
-    return sites, used, refusals, nomethods, asserted, by_name, _causes(sites, places, world, pm, keep, interp)
+    return sites, used, refusals, nomethods, asserted, by_name, _causes(sites, places, world, pm, codes, interp)
 end
 _causes_unread(sites) = Any[_plain_cause(sites, Int[i]) for i in eachindex(sites)]
 function _instances(sigs::Vector{Any}, world::UInt)
