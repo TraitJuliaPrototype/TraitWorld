@@ -1101,8 +1101,7 @@ end
 # time there is no fault of the call's. It warns once, names whose fault it is, and the call runs; a build refuses it. (The
 # raise stays for a method's own mode, at a type that is no declared type, which the program answers for, traits §14, and
 # wherever the bounds check is not in use: only its verdict is a claim about each instance.) The warning's text, or nothing.
-const _FT_PASSED = IdDict{Core.MethodInstance,Union{Nothing,String}}()
-const _FT_SAID = Base.IdSet{Core.MethodInstance}()
+const _FT_PASSED = IdDict{Core.MethodInstance,Bool}()
 function _passed_by_check(mi::Core.MethodInstance, r::Union{Nothing,FullyTypedReport})
     @static if _BOUNDS_COMPILED
         m = mi.def::Method
@@ -1121,6 +1120,14 @@ function _passed_by_check(mi::Core.MethodInstance, r::Union{Nothing,FullyTypedRe
             string(head, "The fault is not the call's: ", join(nameof.(others), ", "), ", whose types it runs at, ", length(others) == 1 ? "has" : "have", " no check that passed:")
     end
     return nothing
+end
+# (the runtime asks at each run of code in this mode: the answer is kept, and said once)
+function _warned_instead(mi::Core.MethodInstance, err::NotFullyTypedError)
+    haskey(_FT_PASSED, mi) && return _FT_PASSED[mi]
+    why = _passed_by_check(mi, err.report)
+    _FT_PASSED[mi] = why !== nothing
+    why === nothing || @warn string(why, "\n", sprint(showerror, err))
+    return why !== nothing
 end
 # the packages whose types a type names
 function _type_owners!(out::Vector{Module}, @nospecialize(t), depth::Int = 0)
@@ -1150,10 +1157,7 @@ function _fully_typed_hook(site::Core.SimpleVector)
     end
     err === nothing && return nothing
     if level == 2 && (err.report === nothing || !isfullytyped(err.report))
-        why = get!(() -> _runtime_site(_passed_by_check, mi, err.report), _FT_PASSED, mi)
-        why === nothing && throw(err)
-        # (the runtime asks at each run of code in this mode)
-        mi in _FT_SAID || (push!(_FT_SAID, mi); _runtime_site(() -> @warn string(why, "\n", sprint(showerror, err))))
+        _runtime_site(_warned_instead, mi, err)::Bool || throw(err)
         return nothing
     end
     _runtime_site(() -> @warn "@warn_not_fully_typed: " * sprint(showerror, err))
@@ -1168,6 +1172,9 @@ Fully typed mode with errors (traits §14): the method (or every method of the m
 facts; where its code at a signature has a call it cannot resolve when compiled, in it or in what it
 calls, the code raises `NotFullyTypedError`. The result's type is no fault: a type is a fault where it
 is used (`@enforce_concrete_only result` asks for a concrete result). Fully typed code pays nothing.
+With the bounds check in use, an entry of a module whose check passed, called at types it is declared
+for, warns once and runs: the call the compiler leaves there is no fault of the caller's. A build
+refuses it.
 """
 macro enforce_fully_typed(ex)
     esc(_fully_typed_mode(__module__, ex, :enforce))
