@@ -122,7 +122,18 @@ function _elf(b::Vector{UInt8})
     return _ELF(value(14) == 0 ? "" : text(value(14)), String[text(t[2]) for t in tags if t[1] == 1], glibc, Int[t[3] for t in tags if t[1] == 29])
 end
 
-# ---- the bundle ------------------------------------------------------------------------------------
+# ---- libraries and artifacts into a directory ------------------------------------------------------
+#
+# This part knows nothing of how the program was built: it is given the names of libraries and the directories of
+# artifacts, and copies them with all they need (`_collect_files`).
+
+"What a program uses of this machine. What finds it out depends on the kind of program (`_uses_of_image`)."
+struct _Uses
+    libraries::Vector{Tuple{String,String}} # the names of the libraries it opens or needs, each with who asks
+    artifacts::Vector{Tuple{String,Bool}}   # the directories of its artifacts, each with whether it is a JLL package's
+    refused::Vector{String}                 # what it uses and no bundle can hold
+    certificates::Bool                      # whether it reads Julia's list of certificate authorities
+end
 
 mutable struct _Bundle
     const root::String                      # the directory as it is built
@@ -130,7 +141,7 @@ mutable struct _Bundle
     const libdir::String                    # this Julia's: where `libjulia` is
     const have::Set{String}                 # the names by which the bundle's libraries are found
     const asked::Vector{Tuple{String,String}} # the names still to be found, each with who asks
-    const refused::Vector{String}
+    const refused::Vector{String}           # what is to be found nowhere
     glibc::VersionNumber
 end
 
@@ -204,9 +215,42 @@ function _add_artifact!(b::_Bundle, src::String, jll::Bool)
     return nothing
 end
 
+# Julia's own libraries without its code generator, those of `uses` with all they need, and its artifacts, into the
+# directory `root`. Gives the glibc they ask for. What cannot be found is refused by its name.
+function _collect_files(root::String, uses::_Uses, strip::Union{Nothing,String})
+    b = _Bundle(root, strip, unsafe_string(ccall(:jl_get_libdir, Cstring, ())), Set{String}(), Tuple{String,String}[], copy(uses.refused), v"0")
+    libjulia = _julia_library(b, "libjulia.so.$(VERSION.major).$(VERSION.minor)")
+    _add_julia_library!(b, libjulia)
+    opened = only(Iterators.filter(contains(":@"), _texts(read(libjulia))))
+    for part in eachsplit(opened, ':'; keepempty = false)
+        lib = basename(lstrip(part, '@'))
+        contains(lib, "libjulia-codegen") || _add_julia_library!(b, something(_julia_library(b, lib)))
+    end
+    # a library it names is this Julia's, or one that an artifact must hold
+    for (l, by) in uses.libraries
+        f = something(_julia_library(b, l), _julia_library(b, l * ".so"), Some(nothing))
+        f === nothing || isabspath(l) ? push!(b.asked, (l, by)) : _add_julia_library!(b, f)
+    end
+    uses.certificates && _add_file!(b, joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "cert.pem"), joinpath(root, "share", "julia", "cert.pem"))
+    foreach(((dir, jll),) -> _add_artifact!(b, dir, jll), uses.artifacts)
+    while !isempty(b.asked)
+        lib, by = popfirst!(b.asked)
+        (lib in b.have || basename(lib) in _SYSTEM_LIBRARIES) && continue
+        f = isabspath(lib) ? nothing : _julia_library(b, lib)
+        f === nothing || _add_julia_library!(b, f)
+        f === nothing && push!(b.refused, isabspath(lib) ? "the library $lib, which $by opens at a path of this machine" :
+                               "the library $lib, which $by needs and which is neither this Julia's nor an artifact's")
+        push!(b.have, lib)
+    end
+    isempty(b.refused) || throw(BuildError("the program cannot be bundled: it uses what would be missing on another machine", join(("  " * r for r in unique(b.refused)), "\n")))
+    return b.glibc
+end
+
+# ---- what a trimmed program uses -------------------------------------------------------------------
+
 # The artifacts the program names. Its image holds the path of the `Artifacts.toml` it reads one from, and the hash of the
 # one it takes; a table without a hash means that the name or the platform is chosen when the program runs.
-function _add_artifacts!(b::_Bundle, image::Vector{UInt8}, texts::Set{String})
+function _artifacts_of_image!(uses::_Uses, image::Vector{UInt8}, texts::Set{String})
     for toml in sort!(String[t for t in texts if endswith(t, "Artifacts.toml") && isabspath(t) && isfile(t)])
         package = basename(dirname(toml))
         project = joinpath(dirname(toml), "Project.toml")
@@ -221,12 +265,12 @@ function _add_artifacts!(b::_Bundle, image::Vector{UInt8}, texts::Set{String})
         if isempty(taken)
             missing_ = filter(e -> inimage(e[2]), entries)
             if isempty(missing_)
-                push!(b.refused, "an artifact of $package, which the program chooses when it runs (one of $(join(sort!(unique(first.(entries))), ", ")))")
+                push!(uses.refused, "an artifact of $package, which the program chooses when it runs (one of $(join(sort!(unique(first.(entries))), ", ")))")
             else
-                foreach(e -> push!(b.refused, "the artifact $(e[1]) of $package, which is $(e[3] ? "lazy and " : "")not installed here"), missing_)
+                foreach(e -> push!(uses.refused, "the artifact $(e[1]) of $package, which is $(e[3] ? "lazy and " : "")not installed here"), missing_)
             end
         end
-        foreach(e -> _add_artifact!(b, installed(e[2])::String, endswith(package, "_jll")), taken)
+        foreach(e -> push!(uses.artifacts, (installed(e[2])::String, endswith(package, "_jll"))), taken)
     end
     return nothing
 end
@@ -247,6 +291,18 @@ function _ccall_libraries(texts::Set{String})
     return sort!(collect(out))
 end
 
+# What the linked, trimmed program `image` uses, read from the texts of its image.
+function _uses_of_image(image::Vector{UInt8}, name::String)
+    texts = _texts(image)
+    opens = String[t for t in texts if contains(t, r"^lib[\w.+-]+\.so(\.\d+)*$") || (isabspath(t) && contains(t, r"\.so(\.\d+)*$") && isfile(t))]
+    libraries = sort!(append!(opens, _ccall_libraries(texts), _elf(image).needed))
+    uses = _Uses([(l, name) for l in libraries], Tuple{String,Bool}[], String[], "cert.pem" in texts)
+    _artifacts_of_image!(uses, image, texts)
+    return uses
+end
+
+# ---- the bundle ------------------------------------------------------------------------------------
+
 _megabytes(n) = string(round(Int, n / 1e6), " MB")
 
 # the bundle of the linked program or library `product`, at its place `out`
@@ -254,47 +310,11 @@ function _make_bundle(product::String, out::String, cc)
     root = dirname(dirname(out))
     tmp = mktempdir(mkpath(dirname(root)); prefix = ".bundle-", cleanup = true)
     strip = try readchomp(`$cc -print-prog-name=strip`) catch; "strip" end
-    b = _Bundle(tmp, Sys.which(strip), unsafe_string(ccall(:jl_get_libdir, Cstring, ())), Set{String}(), Tuple{String,String}[], String[], v"0")
+    local glibc
     try
         image = read(product)
-        texts = _texts(image)
         name = basename(out)
-        # Julia's own: what `libjulia` opens, but its code generator
-        libjulia = _julia_library(b, "libjulia.so.$(VERSION.major).$(VERSION.minor)")
-        _add_julia_library!(b, libjulia)
-        opened = only(Iterators.filter(contains(":@"), _texts(read(libjulia))))
-        for part in eachsplit(opened, ':'; keepempty = false)
-            lib = basename(lstrip(part, '@'))
-            contains(lib, "libjulia-codegen") || _add_julia_library!(b, something(_julia_library(b, lib)))
-        end
-        elf = _elf(image)
-        b.glibc = elf.glibc
-        append!(b.asked, ((l, name) for l in elf.needed))
-        # the libraries it opens by name: this Julia's, or one that an artifact below must hold
-        opens = String[t for t in texts if contains(t, r"^lib[\w.+-]+\.so(\.\d+)*$")]
-        for l in sort!(append!(opens, _ccall_libraries(texts)))
-            f = something(_julia_library(b, l), _julia_library(b, l * ".so"), Some(nothing))
-            f === nothing ? push!(b.asked, (l, name)) : _add_julia_library!(b, f)
-        end
-        for t in sort!(collect(texts))
-            isabspath(t) && contains(t, r"\.so(\.\d+)*$") && isfile(t) && !(basename(t) in _SYSTEM_LIBRARIES) &&
-                push!(b.refused, "the library $t, which $name opens at a path of this machine")
-        end
-        "cert.pem" in texts && _add_file!(b, joinpath(Sys.BINDIR, Base.DATAROOTDIR, "julia", "cert.pem"), joinpath(tmp, "share", "julia", "cert.pem"))
-        _add_artifacts!(b, image, texts)
-        while !isempty(b.asked)
-            lib, by = popfirst!(b.asked)
-            (lib in b.have || basename(lib) in _SYSTEM_LIBRARIES) && continue
-            if isabspath(lib)
-                push!(b.refused, "the library $lib, which $by opens at a path of this machine")
-                continue
-            end
-            f = _julia_library(b, lib)
-            f === nothing ? push!(b.refused, "the library $lib, which $by needs and which is neither this Julia's nor an artifact's") :
-                            _add_julia_library!(b, f)
-            push!(b.have, lib)
-        end
-        isempty(b.refused) || throw(BuildError("the program cannot be bundled: it uses what would be missing on another machine", join(("  " * r for r in unique(b.refused)), "\n")))
+        glibc = max(_elf(image).glibc, _collect_files(tmp, _uses_of_image(image, name), Sys.which(strip)))
         # (the program keeps its symbols and lines: an error's trace names them)
         cp(product, mkpath(dirname(joinpath(tmp, relpath(out, root)))) * "/" * name)
         chmod(tmp, 0o755)
@@ -305,7 +325,7 @@ function _make_bundle(product::String, out::String, cc)
     end
     processor = _bundle_processor()
     size = sum(sum(filesize, Iterators.filter(!islink, joinpath.(d, fs)); init = 0) for (d, _, fs) in walkdir(root))
-    _runtime_site(() -> @info "$(basename(root))/ holds $(relpath(out, root)) and all it uses, $(_megabytes(size)); it runs on $(Sys.ARCH) Linux with glibc $(b.glibc.major).$(b.glibc.minor) or later$processor")
+    _runtime_site(() -> @info "$(basename(root))/ holds $(relpath(out, root)) and all it uses, $(_megabytes(size)); it runs on $(Sys.ARCH) Linux with glibc $(glibc.major).$(glibc.minor) or later$processor")
     return out
 end
 
