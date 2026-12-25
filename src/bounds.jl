@@ -3189,6 +3189,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         ask_declared!(st, kft, atype)
         ask_owner!(st, sv, fm, atype)
         given = first_given(st, kft, argtypes)
+        given !== nothing && open && !isop && called_by_none(st, fm, atype) && (given = nothing)
         if given !== nothing && !open
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
@@ -4235,6 +4236,29 @@ function julias_own(st::State, sv, @nospecialize(kft), argtypes::Vector{Any})
     any(several, @view argtypes[2:end]) && return false
     types = any(g -> g isa DataType && g.name === Type.body.name, gs)
     return !any(a -> hides_code(widenconst(a isa Core.TypeofVararg ? Base.unwrapva(a) : a), types), argtypes)
+end
+# A value that is a member of a trait and callable besides (a solution, `sol(t)`), given to a function of a package whose check has passed: at
+# a place bounded by the trait the function was read at the trait, which states no call, so it calls none.
+function called_by_none(st::State, @nospecialize(fm), @nospecialize(atype))
+    fm isa Module && !is_julias(fm) && !within(fm, st.root) || return false
+    asked!(st, :passed, TW._package_root(fm))
+    passed(fm) || return false
+    ms = matches(under_bound(st, atype)[3])
+    ms isa Vector && !isempty(ms) || return false
+    ps = (Base.unwrap_unionall(atype)::DataType).parameters
+    for (i, p) in enumerate(ps)
+        i == 1 && continue
+        gs = given_code(st, p)
+        isempty(gs) && continue
+        (length(gs) == 1 && gs[1] === p) || return false
+        for mm in ms
+            T = place_type((mm::Core.MethodMatch).method, i)
+            B = Base.unwrap_unionall(T)
+            B isa TypeVar && (B = Base.unwrap_unionall(B.ub))
+            (B isa DataType && (is_all(B) || TW._istrait_type(B)) && isempty(TW._signatures_of(B))) || return false
+        end
+    end
+    return true
 end
 # the first of the functions, types and callable values a call gives its callee, or `nothing`
 # (an exception of Julia's keeps a function to name it, `throw(MethodError(f, args))`: no code of Julia's calls it, and a call the
