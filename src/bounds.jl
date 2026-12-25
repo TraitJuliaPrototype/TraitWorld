@@ -660,7 +660,7 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
     isconcretetype(I) && return I
     haskey(st.bound, S) && st.bound[S] === I && return S
     # (under an intersection with its own bound no stand-in stands, traits T-200: the stand-in itself, which is wider)
-    haskey(st.bound, S) && (J = Base.unwrap_unionall(I); J isa DataType && J.name === ALL_NAME) && ask_below(st, I, bound_of(st, S)) && return S
+    haskey(st.bound, S) && is_all(I) && ask_below(st, I, bound_of(st, S)) && return S
     isempty(counted(I)) || (st.sampled && family) || return nothing
     family || !(I isa UnionAll) || isabstracttype(Base.unwrap_unionall(I)) || return nothing
     return get!(st.tabs.fresh, (S, I)) do
@@ -717,6 +717,7 @@ function counted(@nospecialize(I))
 end
 const AT_A_COUNT = "not yet: a value whose number of elements is open"
 const ALL_NAME = (Base.unwrap_unionall(Core.All)::DataType).name
+is_all(@nospecialize(I)) = (J = Base.unwrap_unionall(I); J isa DataType && J.name === ALL_NAME)
 # a type a fresh subtype can be made under: an abstract type, possibly with variables (else a tuple type, a union, a
 # type of types: no stand-in stands under it)
 representable(@nospecialize(I)) = (J = Base.unwrap_unionall(I); J isa DataType && isabstracttype(J))
@@ -946,7 +947,9 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         ask_below(st, bound_of(st, S), I) && continue                # the method takes every type under the bound: the stand-in itself
         # (Julia's code is read at an abstract type, not at each struct a method of it names: its reading would open a type for each)
         family = within(m.module, st.root)
-        v = narrow_to!(st, S, I; family)
+        # (at an intersection, a value alone is read at its box, where each of the traits is known of it)
+        J = is_all(I) && all(p -> p === S || !holds_type(p, S), ps) && !TW._same_type_trait(st.bound[S]) ? foldl((t, i) -> ask_meet(st, t, place_type(m, i, fixed)), (i for i in 2:length(ps) if ps[i] === S); init = st.bound[S]) : nothing
+        v = is_all(J) && J isa DataType ? Core.Dynamic{J} : narrow_to!(st, S, I; family)
         if v === nothing && I isa Union
             vs = Any[narrow_to!(st, S, X; family) for X in Base.uniontypes(I)]
             if !any(isnothing, vs) && length(vs) * prod(a -> length(a[2]), alts; init = 1) <= READ_ARMS
@@ -2097,13 +2100,118 @@ function members_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         a = argtypes[i]
         (a isa Const || a isa Core.TypeofVararg) && continue
         T = widenconst(a)
-        (T isa DataType && isabstracttype(T) && TW._istrait_type(T) && holds_standin(st, T)) || continue
+        # (no stand-in stands under an intersection, traits T-200: the value as it is)
+        (T isa DataType && isabstracttype(T) && TW._istrait_type(T) && T.name !== ALL_NAME && holds_standin(st, T)) || continue
         X = at_kept(st, atype, i) ? Core.Dynamic{T} : narrow_to!(st, (:place, (atype, i)), T)
         X === nothing && continue
         out === argtypes && (out = copy(argtypes))
         out[i] = X
     end
     return out
+end
+
+# **A value read at the box of its trait is some member.** An argument `x::A` is read at `Dynamic{A}`, and the code runs with a member
+# as it is: a test of its type, and a method that asks for one member or another trait, may take it. So at a call of the module's own
+# that a further method takes at some member, the value is read at a fresh stand-in under the trait, and each arm with it; where every
+# member goes the box's way, at the box. (Under an intersection no stand-in stands, traits T-200: not yet.)
+function boxes_opened(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @nospecialize(atype))
+    out = argtypes
+    ks = Int[i for i in 2:length(argtypes) if boxed_type(argtypes[i]) !== nothing]
+    isempty(ks) && return out
+    ts = Any[a isa Core.TypeofVararg ? a : CC.argtypes_to_type(Any[a]).parameters[1] for a in argtypes]
+    all(t -> !(t isa Core.TypeofVararg), ts) || return out
+    at(i) = (D = boxed_type(argtypes[i]); is_box(argtypes[i]) ? D.parameters[1] : TypeVar(:T, D.parameters[1]))
+    vs = Any[i in ks ? at(i) : t for (i, t) in enumerate(ts)]
+    wide = Tuple{Any[v isa TypeVar ? Type{v} : v for v in vs]...}
+    for v in vs; v isa TypeVar && (wide = UnionAll(v, wide)); end
+    here = matches(under_bound(st, atype)[3])
+    ms = matches(under_bound(st, wide)[3])
+    ms isa Vector && here isa Vector || return out
+    # (an operation at a value of its trait: the contract says it of every member, whose own methods are entries)
+    TW._is_operation_fn(atype_fn(atype)) && library_call(here) && return out
+    for mm in ms
+        m = (mm::Core.MethodMatch).method
+        for i in ks
+            D, P = boxed_type(argtypes[i]), place_type(m, i)
+            X = D.parameters[1]
+            of(@nospecialize(T)) = first(generalize(st, is_box(argtypes[i]) ? T : Type{T}))
+            (ask_below(st, of(X), P) || ask_below(st, of(D), P)) && continue
+            out === argtypes && (out = copy(argtypes))
+            out[i] === argtypes[i] || continue
+            S = narrow_to!(st, (:place, (atype, i)), X)
+            if S === nothing
+                fault!(st, sv, :notyet, fm, Msg("not yet: a member of ", X, " at a method that takes some of them, ", m.sig))
+                return argtypes
+            end
+            out[i] = is_box(argtypes[i]) ? S : Const(S)
+        end
+    end
+    return out
+end
+atype_fn(@nospecialize(atype)) = (Base.unwrap_unionall(atype)::DataType).parameters[1]
+# the box that a value, or a type, is read at (`x`, and `T`, at `x::T` with `T <: A`)
+function boxed_type(@nospecialize(a))
+    a isa Core.TypeofVararg && return nothing
+    is_box(a) && return widenconst(a)
+    return a isa Const && is_box_type(a.val) ? a.val : nothing
+end
+# (in the module's own frames: a test of a value read at its box, or of its type, answered for the members)
+as_member(st::State, @nospecialize(u)) = first(generalize(st, is_box_type(u) ? u.parameters[1] : u))
+function member_test(st::State, sv, @nospecialize(f), argtypes::Vector{Any}, fargs)
+    length(argtypes) == 3 && own_frame(st, sv) || return nothing
+    a, b = argtypes[2], argtypes[3]
+    (a isa Core.TypeofVararg || b isa Core.TypeofVararg) && return nothing
+    boxes(@nospecialize(x)) = !(x isa Const) && any(is_box_type, Base.uniontypes(widenconst(x)))
+    if f === isa || f === typeassert
+        (boxes(a) && b isa Const && b.val isa Type && !names_box(b.val) && !holds_standin(st, b.val)) || return nothing
+        us = Base.uniontypes(widenconst(a))
+        all(u -> ask_below(st, as_member(st, u), b.val), us) && return f === isa ? Const(true) : a
+        none = all(u -> ask_meet(st, as_member(st, u), b.val) === Union{}, us)
+        f === isa && none && return Const(false)
+        if f === typeassert
+            none && return Union{}
+            x = refined(st, us, b.val)
+            return x === nothing ? b.val : x[1]
+        end
+        c = fargs isa Vector{Any} ? test_branch(st, sv, fargs[2], a, b.val) : nothing
+        return c === nothing ? Bool : c
+    elseif f === (===)
+        if a isa Const && b isa Const
+            return a.val isa Type && b.val isa Type && (names_box(a.val) || names_box(b.val)) ? Bool : nothing
+        end
+        boxes(a) || boxes(b) || return nothing
+        A, B = widenconst(a), widenconst(b)
+        all(u -> all(w -> ask_meet(st, as_member(st, u), as_member(st, w)) === Union{}, Base.uniontypes(B)), Base.uniontypes(A)) && return Const(false)
+        fargs isa Vector{Any} || return Bool
+        c = something(egal_branch(st, sv, fargs[2], a, b), egal_branch(st, sv, fargs[3], b, a), Some(nothing))
+        return c === nothing ? Bool : c
+    elseif f === (<:)
+        (a isa Const && b isa Const && a.val isa Type && b.val isa Type && (names_box(a.val) || names_box(b.val))) || return nothing
+        return !names_box(b.val) && (a.val <: b.val || ask_below(st, as_member(st, a.val), b.val)) ? Const(true) : Bool
+    end
+    return nothing
+end
+# the types of a value in a test's branch, and out of it: of each what `T` holds, and what it does not (a box at the trait's part of `T`);
+# nothing where no type says it
+function refined(st::State, us, @nospecialize(T))
+    then = other = Union{}
+    for u in us
+        g = as_member(st, u)
+        if ask_below(st, g, T)
+            then = Union{then, u}
+            continue
+        end
+        other = Union{other, u}
+        for I in Base.uniontypes(ask_meet(st, is_box_type(u) ? u.parameters[1] : isstandin(st, u) ? bound_of(st, u) : g, T))
+            I === Union{} && continue
+            # (a type no stand-in stands under: no refinement, the branch is read at the value's own type)
+            n = is_box_type(u) ? (isconcretetype(I) ? I : I isa DataType && (TW._istrait_type(I) || is_all(I)) ? Core.Dynamic{I} : narrow_to!(st, u, I)) :
+                isstandin(st, u) ? narrow_to!(st, u, I) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
+            n === nothing && return nothing
+            then = Union{then, n}
+        end
+    end
+    return then, other
 end
 
 # ------------------------------------------------------------------------- what a call asks (one rule for every way)
@@ -2691,12 +2799,19 @@ function closed_over(call::CC.Future, interp::BoundsInterp, st::State, sv, given
             a === b || !is_box(b) || (sub[b] = EachOne(widenconst(a), vs))
         end
         t = widenconst(call.rt)
+        # (a value given at its box and read at a stand-in: where the call returns it, it is known by its trait as before)
+        for (a, b) in zip(given, opened)
+            a === b || !is_box(a) || (t = as_given(t, b, widenconst(a)))
+        end
+        t === widenconst(call.rt) || (call = CC.CallMeta(t, call.exct, call.effects, call.info))
         T = substitute(t, sub)
         T === t && return call
         for v in reverse!(vs); T = UnionAll(v, T); end
         return CC.CallMeta(T, substitute(widenconst(call.exct), sub) === widenconst(call.exct) ? call.exct : Any, call.effects, call.info)
     end
 end
+as_given(@nospecialize(t), @nospecialize(S), @nospecialize(D)) = t === S ? D : t isa Union ? Union{as_given(t.a, S, D), as_given(t.b, S, D)} :
+    t isa DataType && t.name === Tuple.name && !any(p -> p isa Core.TypeofVararg, t.parameters) ? Tuple{Any[as_given(p, S, D) for p in t.parameters]...} : t
 # An arm read at a type `X` in place of a stand-in `S` runs where `S` is `X`: a type of its result that is another arm's with
 # `X` for `S` is that type (`T[]`: Julia has a method of its own for `Any[]`, whose `Vector{Any}` is `Vector{T}` there).
 function in_variables(call::CC.CallMeta, interp::BoundsInterp, sv)
@@ -2878,8 +2993,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
         own_read(ai, @nospecialize(at)) = was_read(dflt(ai, at, read_si(si)), interp, st, sv, fm, at)
-        if open
-            newargs = members_args(st, argtypes, atype)
+        unboxed = boxes_opened(st, sv, fm, argtypes, atype)
+        if open || unboxed !== argtypes
+            newargs = members_args(st, unboxed, atype)
             newargs === argtypes && return own_read(arginfo, atype)
             foreach(t -> trip_collect!(st, t, st.tabs.placed), newargs)
             return closed_over(own_read(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs)), interp, st, sv, argtypes, newargs)
@@ -4856,6 +4972,8 @@ function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo
     (; fargs, argtypes) = arginfo
     julia_frame(st, sv) && (store_escapes!(st, sv, f, argtypes[2:end]); answer_breaks!(st, sv, f, argtypes[2:end], fargs))
     f === isa && length(argtypes) == 3 && forwards_box(st, sv, argtypes[2]) && (st.table_hits += 1; return Const(false))
+    r = member_test(st, sv, f, argtypes, fargs)
+    r === nothing || (st.table_hits += 1; return r)
     if !any(a -> lat_holds(st, a), argtypes)
         rt = @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
         # (a test of a field's value narrows the field: `field_read`)
@@ -4894,21 +5012,9 @@ function test_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nosp
     xt = widenconst(x)
     slot isa Core.SlotNumber || (slot = field_read(st, sv, farg, xt))
     slot === nothing && return nothing
-    then = other = Union{}
-    for u in Base.uniontypes(xt)
-        g = first(generalize(st, u))
-        if ask_below(st, g, T)
-            then = Union{then, u}
-            continue
-        end
-        other = Union{other, u}
-        I = ask_meet(st, isstandin(st, u) ? bound_of(st, u) : g, T)
-        I === Union{} && continue
-        # (a type no stand-in stands under: no refinement, the branch is read at the value's own type)
-        n = isstandin(st, u) ? narrow_to!(st, u, I) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
-        n === nothing && return nothing
-        then = Union{then, n}
-    end
+    r = refined(st, Base.uniontypes(xt), T)
+    r === nothing && return nothing
+    then, other = r
     then === Union{} && return nothing
     return tested(slot, then, other === Union{} ? xt : other)
 end
@@ -5192,6 +5298,10 @@ end
 function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     (oldtyp isa Type && newtyp isa Type) || return false
     isstandin(st, oldtyp) && return ask_below(st, newtyp, bound_of(st, oldtyp))
+    # (a value read at its box, narrowed to a member or to the box of a trait below)
+    us = Base.uniontypes(oldtyp)
+    any(is_box_type, us) && return all(n -> n in us || any(u -> is_box_type(u) && ask_below(st, is_box_type(n) ? n.parameters[1] : n, u.parameters[1]), us),
+                                       Base.uniontypes(newtyp))
     # a type that holds a stand-in, narrowed to a type within its generalization (`v isa Vector{Int}` at `Vector{S}`)
     return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && ask_below(st, newtyp, first(generalize(st, oldtyp)))
 end
