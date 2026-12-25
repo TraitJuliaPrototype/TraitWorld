@@ -400,7 +400,7 @@ function frame_method(sv)
 end
 own_frame(st::State, sv) = (m = frame_method(sv); m !== nothing && within(m.module, st.root) && !is_kept_forwarding(m))
 # (the library's forwarding method of a box, which `@trait` puts in the module: its call at the member is the box's, by design)
-is_kept_forwarding(m::Method) = get!(() -> !isdefined(m, :generator) && TW._has_meta(Base.uncompressed_ast(m), :kept_forwarding), KEPT_FORWARDING, m)
+is_kept_forwarding(m::Method) = get!(() -> TW._is_kept_forwarding(m), KEPT_FORWARDING, m)
 const KEPT_FORWARDING = IdDict{Method,Bool}()
 # a frame the engine reads: the module's own, or another's read at a stand-in (the library's machinery, a box's forwarder):
 # the engine's rules hold in each, and each notes its faults
@@ -2278,7 +2278,7 @@ function refined(st::State, us, @nospecialize(T))
             # (a type no stand-in stands under: no refinement, the branch is read at the value's own type)
             I = tied(st, is_box_type(u) ? u.parameters[1] : isstandin(st, u) ? st.bound[u] : u, I)
             n = is_box_type(u) ? (isconcretetype(I) ? I : I isa DataType && (TW._istrait_type(I) || is_all(I)) ? Core.Dynamic{I} : narrow_to!(st, u, I)) :
-                isstandin(st, u) ? narrow_to!(st, u, I) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
+                isstandin(st, u) ? (is_all(I) && I isa DataType ? Core.Dynamic{I} : narrow_to!(st, u, I)) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
             n === nothing && return nothing
             then = Union{then, n}
         end
@@ -3113,6 +3113,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         # at concrete types a call no method takes raises
         if any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end])
             settles!(interp, st, sv, fm, atype)
+            # (a value known by two traits, a method at each and none at both)
+            ambiguous(under_bound(st, atype)[3]) && fault!(st, sv, :dispatch, fm, Msg("an ambiguity for a member of the traits: ", atype))
         else
             some_method(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
         end
@@ -5060,8 +5062,14 @@ end
 
 # (what an open value is after it is asserted a member of a trait: one value, some type under the trait; of an intersection, under
 # which no stand-in stands, at the box, as an argument of that type is read)
-asserted(st::State, @nospecialize(S), @nospecialize(T)) = !(isstandin(st, S) && T isa DataType) ? T :
-    is_all(T) ? Core.Dynamic{T} : TW._istrait_type(T) ? something(narrow_to!(st, S, T), T) : T
+function asserted(st::State, @nospecialize(S), @nospecialize(T))
+    known = isstandin(st, S) ? st.bound[S] : is_box_type(S) ? S.parameters[1] : S isa DataType && TW._istrait_type(S) ? S : nothing
+    (known !== nothing && T isa DataType && (is_all(T) || TW._istrait_type(T))) || return T
+    B, members = known, X -> is_all(X) ? (X.parameters[1]::DataType).parameters : (X,)
+    # (a value known by another trait is a member of both)
+    T = !(B isa DataType && (is_all(B) || TW._istrait_type(B))) || ask_below(st, T, B) ? T : Core.All{Tuple{members(B)..., members(T)...}}
+    return is_all(T) || !isstandin(st, S) ? Core.Dynamic{T} : something(narrow_to!(st, S, T), T)
+end
 
 # the types of a lattice element hold a stand-in (a `Conditional`'s by its branches' types)
 lat_holds(st::State, @nospecialize(a)) = holds(st, a)
@@ -5126,7 +5134,8 @@ function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     T = c isa Const ? c.val : (t = widenconst(c); t isa DataType && t.name === Type.body.name ? t.parameters[1] : nothing)
     T isa Type || return nothing
     holds_standin(st, T) && return TW._istrait_type(T) ? member_branch(st, sv, farg, x, T) : own_branch(st, sv, farg, x, T, field_only)
-    return c isa Const ? test_branch(st, sv, farg, x, T, field_only) : nothing
+    r = c isa Const ? test_branch(st, sv, farg, x, T, field_only) : nothing
+    return r === nothing && TW._istrait_type(T) && !field_only ? member_branch(st, sv, farg, x, T) : r
 end
 # A test against a variable's own type, `x isa T ? x : convert(T, x)`, which each store of Julia's makes: what passes is a `T`, though the
 # value was known by another type (at the member that this type is); what fails is as before, less the values known to be of `T`
@@ -5143,10 +5152,11 @@ function own_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     other === Union{} && return nothing
     return tested(slot, T, other)
 end
-# A test of an open value against a trait at a variable of the method, `cb isa Callback{U}`: what passes is a member, as after the assertion
+# A test of an open value against a trait at a variable of the method, `cb isa Callback{U}`, or against a second trait: what passes is a member, as after
+# the assertion
 function member_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(T))
     slot, xt = CC.ssa_def_slot(farg, sv), widenconst(x)
-    (slot isa Core.SlotNumber && isstandin(st, xt)) || return nothing
+    slot isa Core.SlotNumber || return nothing
     S = asserted(st, xt, T)
     return S === T ? nothing : tested(slot, S, xt)
 end
@@ -5411,6 +5421,7 @@ function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     us = Base.uniontypes(oldtyp)
     any(is_box_type, us) && return all(n -> n in us || any(u -> is_box_type(u) && ask_below(st, is_box_type(n) ? n.parameters[1] : n, u.parameters[1]), us),
                                        Base.uniontypes(newtyp))
+    TW._istrait_type(oldtyp) && return ask_below(st, newtyp, oldtyp)
     # a type that holds a stand-in, narrowed to a type within its generalization (`v isa Vector{Int}` at `Vector{S}`)
     return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && ask_below(st, newtyp, first(generalize(st, oldtyp)))
 end

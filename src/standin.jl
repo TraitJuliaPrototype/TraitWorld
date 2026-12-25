@@ -288,6 +288,8 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
         ub = v.ub
+        # (a value known by its trait, written `Dynamic{<:X}`, as a joint method's receiver is: at the box, as `x::X`)
+        p.body isa DataType && p.body.name === _KEPT_NAMES[1] && p.body.parameters[1] === v && _istrait_type(ub) && return _check_arg!(b, ub, label, depth + 1)
         val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
                                    Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)) :      # (as `Vector{T}` with `T <: X`)
               ub === Any ? _newvar!(b, "$(v.name) of $label", :open, Any).standin :

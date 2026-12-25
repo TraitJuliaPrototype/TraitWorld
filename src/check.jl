@@ -493,8 +493,31 @@ function _first_serving(@nospecialize(T), world::UInt, covers::Bool = true)
     return nothing
 end
 
+# A kept form's forwarding method: marked by the definition that makes it, or a joint method that does the same, `-(a::Dynamic{<:All{X, Y}},
+# b::Float64) = unwrap(a) - b`: what a reader writes where two traits state one operation (traits §6.3) forwards to the member as each of the
+# two does. A joint method that does anything else is a method like any other
+_is_kept_forwarding(m::Method) = !isdefined(m, :generator) && (_has_meta(Base.uncompressed_ast(m), :kept_forwarding) || _is_joint_forwarding(m))
+function _is_joint_forwarding(m::Method)
+    ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
+    joint(@nospecialize(p)) = (u = Base.unwrap_unionall(p); u isa DataType && (u.name === _KEPT_NAMES[1] || u.name === _KEPT_NAMES[2]) &&
+                               u.parameters[1] isa TypeVar && _is_meet((u.parameters[1]::TypeVar).ub))
+    (any(joint, ps) && !m.isva && ps[1] isa DataType && isdefined(ps[1], :instance)) || return false
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    value(@nospecialize(x)) = x isa Core.SSAValue ? value(code[x.id]) : x isa GlobalRef ? (isconst(x.mod, x.name) ? getglobal(x.mod, x.name) : nothing) : x
+    function given(@nospecialize(x), i::Int)
+        x isa Core.SSAValue && return given(code[x.id], i)
+        joint(ps[i]) || return x === Core.SlotNumber(i) || x === Core.Argument(i)
+        return Meta.isexpr(x, :call) && length(x.args) == 2 && value(x.args[1]) === unwrap && x.args[2] === Core.SlotNumber(i)
+    end
+    ret = code[end]
+    c = ret isa Core.ReturnNode ? ret.val : nothing
+    c isa Core.SSAValue && (c = code[c.id])
+    (Meta.isexpr(c, :call) && length(c.args) == length(ps) && value(c.args[1]) === ps[1].instance && all(i -> given(c.args[i], i), 2:length(ps))) || return false
+    return count(x -> Meta.isexpr(x, :call), code) == 1 + count(joint, ps[2:end]) && all(x -> x isa Union{GlobalRef,Core.ReturnNode,Nothing} || Meta.isexpr(x, :call) || Meta.isexpr(x, :meta), code)
+end
+
 # a trait's own method: a default's method at the trait, which calls _fwd on its receiver, and a kept form's
-# forwarding method, marked `:kept_forwarding` (lowering §2); no other method is either
+# forwarding method (lowering §2); no other method is either
 const _IS_TRAIT_METHOD = IdDict{Method,Bool}()
 function _is_trait_method(m::Method)
     v = get(_IS_TRAIT_METHOD, m, nothing)
@@ -506,7 +529,7 @@ function _is_trait_method(m::Method)
             break
         end
     end
-    r = r || (!isdefined(m, :generator) && _has_meta(Base.uncompressed_ast(m), :kept_forwarding))
+    r = r || _is_kept_forwarding(m)
     _IS_TRAIT_METHOD[m] = r
     return r
 end
