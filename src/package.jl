@@ -211,7 +211,7 @@ function _boundary_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), 
     if isop || _has_declared(F)
         bad = _outside_declarations(f, wts, isop)
         bad === nothing && return
-        _add_use!(st, m, line, mi, sk, tt, 16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
+        (isop || !_declared_in_part(f)) && return _add_use!(st, m, line, mi, sk, tt, 16, :fault, string(_callform(bad), " lies in no declared signature of `", nameof(f), "`",
             isop && any(w -> w isa UnionAll, wts) ? ": its values may come from two values of a trait with an open parameter, each of a type of its own; a method at the trait with its parameter (`f(c::X{T}) where {T}`) opens one value" : "",
             ", in ", loc))
         return
@@ -301,7 +301,7 @@ function _boundary_abstract_at!(st::_BoundaryState, mi, m::Method, at, @nospecia
     owner = f isa Function ? parentmodule(F) : f isa Type ? _owner_module(f) : nothing
     owner === nothing && return
     _within_module(owner, st.root) && return
-    (_is_operation_fn(F) || _has_declared(_callee_type(f))) && return
+    (_is_operation_fn(F) || (_has_declared(_callee_type(f)) && !(_declared_in_part(f) && _outside_declarations(f, wts, false) !== nothing))) && return
     CC.is_owner_only(f isa Type ? Type{f} : F) && return
     line = _line_at(at, m)
     key = (m, line, f, wts, :abstract)

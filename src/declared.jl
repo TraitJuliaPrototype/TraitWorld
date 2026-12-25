@@ -58,6 +58,119 @@ function _entries_at(@nospecialize(F))
     return length(out) == length(es) ? es : Core.svec(out...)
 end
 _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
+# Julia declares a part of what its functions take, `copy(::Array)`: a declaration states that part, and what lies beside it, a
+# package's own method or a call, is an undeclared function's. (A package's declarations are the whole of its function, traits §6.8; `convert`
+# too: its missing method is Julia's failure signal, §10.6.)
+_declared_in_part(@nospecialize(f)) = f !== convert && owner(_callee_module(f)) === owner(Base)
+
+# What a method owes its callers beside the declared signatures: entries of the same form, whose third part is `:owed`.
+# - By what its function means: `convert(T, x)` is a `T`; a sum or a product of three or more values is that of two at a time, as its callers
+#   read it, so its declared result is what the calls of two return, inferred where it is judged (`_owed_at`).
+# - By another package's method at a trait of its own, `Base.copy(x::X)::Int`: a caller at a value known by `X` reads that one, whatever
+#   method a member's package adds for its type.
+_owes(@nospecialize(F)) = F === typeof(convert) || F === typeof(+) || F === typeof(*)
+const _CONVERT_OWED = let T = TypeVar(:T); Core.svec(UnionAll(T, Tuple{typeof(convert), Type{T}, Any}), T, :owed, Base, Symbol("essentials.jl"), 0); end
+function _owed_entry(@nospecialize(msig))
+    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+    F === typeof(convert) && return _CONVERT_OWED
+    (F === typeof(+) || F === typeof(*)) || return nothing
+    s = _at_three(msig)
+    return s === nothing ? nothing : Core.svec(s, Any, :owed, Base, Symbol("operators.jl"), 0)
+end
+# the methods of other packages at a trait of theirs that meet the method: each an entry, its result as written, else inferred at the meeting
+# (then the seventh part, the method)
+function _trait_entries(m::Method, @nospecialize(msig))
+    out = Any[]
+    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
+    f = _callee_object(F)
+    (f isa Function && Base.moduleroot(_callee_module(f)) in (Base, Core)) || return out
+    P = _package_root(m.module)
+    for x in methods(f)
+        x = x::Method
+        r = Base.moduleroot(x.module)
+        (r === Base || r === Core || r === @__MODULE__) && continue
+        (_within_module(x.module, P) || _is_trait_method(x) || !_at_trait(x.sig)) && continue
+        written = isdefined(x, :declared_result) && (x.declared_result isa Type || x.declared_result isa TypeVar)
+        push!(out, Core.svec(x.sig, written ? x.declared_result : Any, :owed, x.module, x.file, Int(x.line), x))
+    end
+    return out
+end
+function _at_trait(@nospecialize(sig))
+    for p in (Base.unwrap_unionall(sig)::DataType).parameters[2:end]
+        p isa Core.TypeofVararg && continue
+        p isa TypeVar && (p = p.ub)
+        p isa Type && istrait(p) && !(Base.moduleroot((Base.unwrap_unionall(p)::DataType).name.module) in (Base, Core)) && return true
+    end
+    return false
+end
+# the signature at three arguments, or at as many more as the method asks for
+function _at_three(@nospecialize(msig))
+    ps = Any[(Base.unwrap_unionall(msig)::DataType).parameters...]
+    if ps[end] isa Core.TypeofVararg
+        v = pop!(ps)
+        isdefined(v, :N) && return nothing
+        while length(ps) < 4; push!(ps, v.T); end
+    end
+    return length(ps) < 4 ? nothing : Base.rewrap_unionall(Tuple{ps...}, msig)
+end
+_chain(f, a, b) = f(a, b)
+_chain(f, a, b, c, ds...) = _chain(f, f(a, b), c, ds...)
+_chain_sig(@nospecialize(s)) = Base.rewrap_unionall(Tuple{typeof(_chain), (Base.unwrap_unionall(s)::DataType).parameters...}, s)
+# the entry with its result at `s`: what the trait's method returns there, or the calls of two (none: no caller reads a chain there)
+function _owed_at(e::Core.SimpleVector, @nospecialize(s), world::UInt)
+    (e[3] === :owed && e[2] === Any) || return e
+    rt = length(e) == 7 ? _infer_new_method(e[7]::Method, s, world) :
+         Base.infer_return_type(_chain, Tuple{(Base.unwrap_unionall(_chain_sig(s))::DataType).parameters[2:end]...}; world)
+    return Core.svec(e[1], rt === Union{} ? Any : rt, e[3], e[4], e[5], e[6])
+end
+
+# A signature at each type of the unions its variables are bounded by, `get(::IO, ::Any, ::T) where {T <: Union{Number, Symbol}}` at a number and at a symbol
+function _split_bounds(@nospecialize(s))
+    s isa UnionAll || return Any[s]
+    out = Any[]
+    for u in Base.uniontypes(s.var.ub)
+        v = u === s.var.ub ? s.var : TypeVar(s.var.name, u)
+        for p in _split_bounds(v === s.var ? s.body : s{v})
+            push!(out, UnionAll(v, p))
+        end
+    end
+    return out
+end
+
+# Whether a meeting of a method with a declared signature holds only types nobody has: an argument there is of a trait and of a type of
+# Julia's at once (a method at the package's own trait `X`, and `isempty(::AbstractArray)`), and no member of the trait is one.
+function _nobodys(@nospecialize(s))
+    for p in (Base.unwrap_unionall(s)::DataType).parameters[2:end]
+        p isa Core.TypeofVararg && continue
+        t = Base.rewrap_unionall(p isa TypeVar ? p.ub : p, s)
+        _is_meet(t) && !_has_type(t, 0) && return true
+    end
+    return false
+end
+_is_meet(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === _ALL_NAME)
+const _ALL_NAME = (Base.unwrap_unionall(All)::DataType).name
+function _has_type(@nospecialize(t), depth::Int)
+    t === Union{} && return false
+    depth > 8 && return true
+    u = Base.unwrap_unionall(t)
+    if u isa Union
+        return _has_type(Base.rewrap_unionall(u.a, t), depth + 1) || _has_type(Base.rewrap_unionall(u.b, t), depth + 1)
+    end
+    parts = _is_meet(t) ? Any[Base.rewrap_unionall(p, t) for p in Base.unwrap_unionall(u.parameters[1]).parameters] : Any[t]
+    k = 0
+    for i in 1:length(parts)
+        istrait(parts[i]) && (k = i; break)
+    end
+    k == 0 && return true
+    for c in members_of(parts[k])                       # (each beside the other parts)
+        x = c
+        for i in 1:length(parts)
+            i == k || (x = typeintersect(x, parts[i]))
+        end
+        _has_type(x, depth + 1) && return true
+    end
+    return false
+end
 # the callee type of a callable: a function's type, or `Type{X}` for a type called as a constructor
 _callee_type(@nospecialize(f)) = f isa Type ? Type{f} : typeof(f)
 # the module that owns a callable: a function's type's, or a type's own for a constructor (`typeof(IteratorSize)` is
@@ -355,7 +468,7 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
         esig = e[1]
         s = typeintersect(msig, esig)
         s === Union{} && continue
-        msig <: esig && (within_some = true)
+        msig <: esig ? (within_some = true) : _nobodys(s) && continue
         if !own && msig <: esig && !_method_names_open_position(m, msig, esig) && !(_runtime_site(_breaks_tie, m, _world_before(m))::Bool)
             # only the owner defines it, or who breaks a tie of two packages' methods there (§12.2); a plain module's method exists anyway (a pirate, §12.2), so its result is
             # judged too and a disjoint one reported where its author sees it (rule 18's exception reads it)
@@ -369,8 +482,18 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
         end
         push!(reqs, (e, s))
     end
-    if !within_some && !own && !isempty(es)
+    if !within_some && !own && !isempty(es) && owner(_callee_module(f)) !== owner(Base)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
+    end
+    if !iskw
+        owed = _trait_entries(m, msig)
+        e = _owed_entry(msig)
+        e === nothing || push!(owed, e)
+        for e in owed
+            e = e::Core.SimpleVector
+            s = typeintersect(msig, e[1])
+            s === Union{} || _nobodys(s) || push!(reqs, (e, s))
+        end
     end
     return out, reqs
 end
@@ -402,6 +525,7 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
     out = Vector{Any}(undef, length(reqs))
     walkreq = Tuple{Int,CheckSignature}[]
     for (i, (m, e, s)) in enumerate(reqs)
+        e = _owed_at(e, s, world)
         esig, ert = e[1], e[2]
         names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
         cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
@@ -586,7 +710,11 @@ function _verdict_message(v::DeclaredVerdict)
     e = v.entry
     F = (Base.unwrap_unionall(_positional_sig(m))::DataType).parameters[1]
     f = _callee_object(F)
-    decl = string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")")
+    decl = e[3] !== :owed ? string("`", _written_decl(f, e[1], e[2]), "` (", e[4], ", ", basename(string(e[5])), ":", e[6], ")") :
+           f === convert ? "`convert(T, x)`, a `T` (what a conversion means)" :
+           Base.moduleroot(e[4]::Module) !== Base ? string("`", _written_decl(f, e[1], e[2]), "`, the method of ", e[4], " at its trait, which the trait's callers read (",
+                                                           basename(string(e[5])), ":", e[6], ")") :
+           string("`", nameof(f), "` of three or more values, that of two at a time (as its callers read `a ", nameof(f), " b ", nameof(f), " c`)")
     where_ = string(_runtime_site(_written_of_form, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
@@ -615,7 +743,7 @@ function _check_declared_method(m::Method)
     msig = _positional_sig(m)
     msig === nothing && return nothing
     F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
-    _has_declared(F) || return nothing
+    (_has_declared(F) || _owes(F)) || return nothing
     # a plain module's method is reported only where its author sees it (`_act_on`): elsewhere nothing is inferred, so a
     # package loaded beside the library pays nothing for Base's declarations
     _method_mode(m) == 0 && !_author_sees(m) && return nothing
@@ -670,14 +798,17 @@ function _result_requests(ms::Vector{Method})
         msig = _positional_sig(m)
         msig === nothing && continue
         F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
-        _has_declared(F) || continue
+        (_has_declared(F) || _owes(F)) || continue
         _, rs = _declared_cheap(m, _entries_at(F))
         for (e, s) in rs
+            msig <: (e::Core.SimpleVector)[1] || !_served_by_another(m, s, Base.get_world_counter()) || continue
             push!(reqs, (m, e, s))
         end
     end
     return reqs
 end
+# whether all of a part of a method's signature is another method's to serve: `value(x::Real)` at the `Measurement` that has a method of its own
+_served_by_another(m::Method, @nospecialize(s), world::UInt) = (mm = CC._findsup(s, nothing, world)[1]; mm !== nothing && mm.method !== m)
 # the pending methods of a module that ends, still in the table
 function _take_pending!(M::Module)
     lock(_RULE10_LOCK)
@@ -696,10 +827,17 @@ function _rule10_at_end(M::Module)
     isempty(ms) && return nothing
     reqs = _result_requests(ms)
     isempty(reqs) && return nothing
-    for v in _judge_results(reqs; reach = _RULE10_REACH)
+    for v in _judge_plain(reqs)
         _act_on(v, v.method)
     end
     return nothing
+end
+# The methods of a plain module. What a method owes by its function's meaning (`convert`, `+`, `*`) is judged once, by its own definition: a later
+# method elsewhere judges none of them again. One that only raises at a stand-in, `S{V}(V(n))`, is plain Julia's idiom and no wrong result.
+function _judge_plain(reqs; world::UInt = Base.get_world_counter())
+    owed = filter(r -> r[2][3] === :owed, reqs)
+    vs = _judge_results(filter(r -> r[2][3] !== :owed, reqs); world, reach = _RULE10_REACH)
+    return append!(vs, filter(v -> v.kind !== :vacuous, _judge_results(owed; world)))
 end
 
 # the key a later method's function is noted under in the reach (`_reach_key` without the owner's filter)
@@ -722,7 +860,7 @@ end
 
 # whether a definition asks rule 10 after it: a method of a declared function whose result is judged now
 # (`_judged_after`), or of a function a judged method's result rested on
-_judged_after(m::Method, @nospecialize(F)) = !_module_open(m.module) && _has_declared(F) && (_method_mode(m) != 0 || _author_sees(m))
+_judged_after(m::Method, @nospecialize(F)) = !_module_open(m.module) && (_has_declared(F) || _owes(F)) && (_method_mode(m) != 0 || _author_sees(m))
 function _rule10_after_needed(m::Method)
     F = _function_type_of(m)
     F isa DataType || return false
@@ -747,7 +885,7 @@ function _rule10_after_definition(m::Method)
     if _judged_after(m, F)
         reqs = _result_requests(Method[m])
         if !isempty(reqs)
-            for v in _judge_results(reqs; world, reach = _RULE10_REACH)
+            for v in (_method_mode(m) == 0 ? _judge_plain(reqs; world) : _judge_results(reqs; world, reach = _RULE10_REACH))
                 v.kind === :within && continue
                 _method_mode(m) == 2 && refuse(_verdict_message(v))
                 _act_on(v, m)
@@ -913,7 +1051,7 @@ function check_declared(M::Module)
     ms = Method[]
     vbym = IdDict{Method,Vector{DeclaredVerdict}}()
     reqs = Tuple{Method,Core.SimpleVector,Any}[]
-    for f in _declared_functions()
+    for f in Any[_declared_functions()..., +, *]
         es = _entries(f)
         for m in methods(f)
             m = m::Method

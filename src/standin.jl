@@ -1114,11 +1114,11 @@ function _walk_instance(@nospecialize(T), mfix, root::Module, rd::_WalkReadings,
     return iw
 end
 
-# whether a callee is typed by its declarations (an operation, a declared function): rule 10 holds its methods
-function _typed_by_declaration(@nospecialize(FT))
+# whether the call `tt` is typed by its callee's declarations (an operation, a declared function): rule 10 holds its methods
+function _typed_by_declaration(@nospecialize(FT), @nospecialize(tt))
     FT isa DataType || return false
     _is_operation_fn(FT) && return true
-    _has_declared(FT) && return true
+    _has_declared(FT) && (f = _callee_object(FT); f === nothing || !_declared_in_part(f) || any(e -> tt <: (e::Core.SimpleVector)[1], _entries_at(FT))) && return true
     isdefined(FT, :instance) || return false
     return _trait_machinery(FT.instance)
 end
@@ -1185,7 +1185,7 @@ function _walk_one_call!(iw::_InstanceWalk, @nospecialize(tt), @nospecialize(rt)
     disp = Base.isdispatchtuple(tt)
     FT = (tt::DataType).parameters[1]
     push!(iw.called, FT)
-    if _typed_by_declaration(FT)
+    if _typed_by_declaration(FT, tt)
         # an operation's or a declared function's call is settled by its declaration (traits §14.3: rule 10 and the
         # membership's check hold its methods): followed where one method takes it at its types, else left to it
         got = disp ? (try Base._methods_by_ftype(tt, 1, world) catch; nothing end) : nothing
