@@ -898,7 +898,8 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     met = IdDict{Any,Any}()             # stand-in => its bound met with every place's type
     exact = IdDict{Any,Any}()           # stand-in => the one type a place binds it to (an invariant place)
     fixed = fixed_vars(st, ps, m)
-    for i in 2:length(ps)
+    # (the callee too, a constructor's type, `Tag{S}(x)`: a method of `Tag{Int}` runs where the stand-in is `Int`)
+    for i in 1:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
         if p isa Type && isstandin(st, p)
