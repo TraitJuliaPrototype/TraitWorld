@@ -279,7 +279,7 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     _PROGRAM_ENTRY[] === sig && return keep
     # what holds for every program is kept under an owner of its own: the rest was the other entry's
     _in_compiler(CC.closed_drop!, world, keep, world)
-    empty!(keep.opinsts); empty!(keep.results); empty!(keep.tables.members_read)
+    empty!(keep.opinsts); empty!(keep.tables.members_read)
     return keep
 end
 function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(key), whole::Bool)
