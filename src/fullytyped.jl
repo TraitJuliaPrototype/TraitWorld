@@ -310,6 +310,8 @@ const _BUILD_KINDS = (
     "unresolved call" => :dispatch,
 )
 
+_a_no_asks_again() = true                                 # (a function: a gate takes the rule out)
+
 """
 The calls a closed build from `sig` refuses (traits §14, §16; compiler §2.7): the build's own check,
 run in the session. Fully typed code is exactly the code with none. Each call is named as the build
@@ -335,6 +337,7 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     # and keeps the rest
     # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
     modular = package && _MODULAR[]
+    reused = !package && _PROGRAM_ENTRY[] === sig && haskey(_CHECKS_KEPT, base)
     keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular)) :
         _take_program_check!(sig, world, base)
     whole = false
@@ -353,6 +356,13 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
         package || _keep_program_check!(keep, sig, world, base, whole)
     end
     sites, used, refusals, nomethods, asserted, by_name, causes = read
+    # The program's own code, kept since the last question, may hold members that the program no longer makes: those that only an edited
+    # program made, or that the code which split over them makes itself. A yes that counts more members is still right, a no may not be. So a
+    # plain yes stands, and anything else is asked again with the members counted from nothing, now and at the next question
+    if _a_no_asks_again() && !(package || isempty(refusals) && all(isempty, nomethods[1:2]) && isempty(asserted) && isempty(raising))
+        _PROGRAM_ENTRY[] = nothing
+        reused && return _build_sites(sig, world, q; beside)
+    end
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes, raising
 end
 function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, codes, world::UInt)
