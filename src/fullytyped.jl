@@ -1364,13 +1364,13 @@ function _passed_by_check(mi::Core.MethodInstance, r::Union{Nothing,FullyTypedRe
         m = mi.def::Method
         (Bounds.use_bounds() && m.facts & 0x0c == 0) || return nothing
         P = _package_root(m.module)
-        Bounds.take_kept!(P)
+        Bounds.take_kept!()
         (Bounds.discharged(m) && _undeclared_binding(mi) === nothing) || return nothing
         others = Module[]
         _type_owners!(others, mi.specTypes)
         # (a trait's member, too, whose method leaves the call)
         r === nothing || foreach(x -> x.code isa Core.MethodInstance && _type_owners!(others, x.code.specTypes), r.sites)
-        filter!(Q -> Q !== P && !(Bounds.is_julias(Q)) && (Bounds.take_kept!(Q); !Bounds.passed(Q)), others)
+        filter!(Q -> Q !== P && !(Bounds.is_julias(Q)) && !Bounds.passed(Q), others)
         head = string("`", _callform(mi.specTypes), "` is an entry that the check of ", nameof(P), " passed, at types it is declared for, ",
                       "and the compiler leaves a call in it to run time. The call runs; a build refuses it. ")
         return isempty(others) ? string(head, "This is a fault of the check, not of the call (please report it):") :
