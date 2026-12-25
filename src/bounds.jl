@@ -75,7 +75,6 @@ struct BoundsVerdict
     read::Vector{Method}      # the module's own methods whose frames the entry's pass read (an obligation's discharge)
     rests::Vector{Any}        # what it rests on, for a kept verdict: its frames, by their instances (each frame's `reads`),
                               # and what was asked for it outside a frame (`Ask`)
-    sampled::Bool             # its check signature is read at a sampled count (`CheckSignature.sampled`)
 end
 "`check_bounds(M)`: the verdict of each entry (a method behind a function barrier is read at the box in its caller's pass)."
 struct BoundsReport
@@ -120,7 +119,7 @@ struct WorldTables
     verdicts::Dict{Tuple{Method,Any},BoundsVerdict}     # (method, signature) => its verdict
     bound::IdDict{Any,Any}                              # stand-in => its bound
     gmemo::IdDict{Any,Any}
-    generalized::IdDict{Any,Tuple{Any,Any,Bool}}        # a call's type => its generalization and the lookup's mode
+    generalized::IdDict{Any,Tuple{Any,Any}}             # a call's type => its generalization
     narrowed::IdDict{Any,Tuple{Any,Any,Vector{Any}}} # (call type, method) => the arms, or why it is not yet; its reads
     fresh::Dict{Tuple{Any,Any},Any}                     # (a variable's stand-in, the type it is narrowed to) => the fresh stand-in
     places::IdDict{Any,Bool}                            # an argument type => whether it has a place of an open parameter
@@ -136,7 +135,7 @@ struct WorldTables
     stated::IdDict{Any,Nothing}                         # and those whose code, read, calls nothing that some type has no method for
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
-                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,Any,Vector{Any}}}(),
+                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any}}(), IdDict{Any,Tuple{Any,Any,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}(),
                             IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Vector{Tuple{Any,Method}}}(), IdDict{Any,Bool}(), IdDict{Any,Nothing}())
 
@@ -161,7 +160,6 @@ mutable struct State
     cands::Vector{Any}              # the frames an operation's split in the pass names (its candidates' edges)
     sink::Union{Nothing,Vector{Any}}  # where the reads go: a memo's own list while it is made; else the frame's (`st.sv`)
     loose::Vector{Any}              # the reads of the entry made for no frame
-    sampled::Bool                   # the entry is read at a sampled count (`CheckSignature.sampled`)
     mod::Module                     # the module checked
     ms::IdSet{Any}                  # the entries this check reads
     limited::IdSet{Any}             # the frames whose call in progress is of types that grow, read at wider ones
@@ -174,7 +172,7 @@ mutable struct State
 end
 State(root, world, bound, memo, gmemo, notes, tabs, sv) =
     State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0,
-          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[], false, root, IdSet{Any}(), IdSet{Any}(), nothing, nothing, IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), nothing)
+          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[], root, IdSet{Any}(), IdSet{Any}(), nothing, nothing, IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), nothing)
 
 # What a verdict rests on is noted where it is asked, never read off the kinds of calls: each of the engine's own
 # questions goes through one of these (`ask_lookup`, `ask_below`, `ask_meet`, `julia_rtx`, `julia_known`, `raise_kind`, `asked!`), and each frame it
@@ -222,21 +220,29 @@ function ask_below(st::State, @nospecialize(a), @nospecialize(b))
 end
 function ask_meet(st::State, @nospecialize(a), @nospecialize(b))
     (has_open(a) || has_open(b)) && asked!(st, :meet, a, b)
-    return typeintersect(a, b)
+    return meet(a, b)
 end
+# **"None" said of a family is said of what may join, too.** `Wr{T} where T` meets no open set while no `Wr` is a member, and
+# `Wr{Int}` may be one tomorrow, which changes no answer about the family: a "none" there holds only where no declaration could
+# end it (Julia's own could-join question, compiler §4.7). A "none" at a type that is no family is asked again when it changes.
+meet(@nospecialize(a), @nospecialize(b)) = first(meet_env(a, b))
+function meet_env(@nospecialize(a), @nospecialize(b))
+    return could(() -> ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, b)::Core.SimpleVector,
+                 (has_open(a) || has_open(b)) && (is_family(a) || is_family(b)))
+end
+is_family(@nospecialize(T)) = T isa UnionAll && !TW._istrait_type(T)
 
 # The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in.
 # The check's code (its cache owner) and its frames' notes are kept per world and per package checked (finding 345's
 # reading): a frame's faults are noted where it is the checked package's own code (`own_frame`, by the root), so a frame
 # another package's check inferred in the same world (several packages' edits checked at one method's definition,
-# `check_edit`) holds no notes of this package's, and is inferred again under this package's owner. The entries read at a
-# sampled count (`CheckSignature.sampled`) have an owner and notes of their own: their frames know no constants.
+# `check_edit`) holds no notes of this package's, and is inferred again under this package's owner.
 const CACHE = Dict{UInt,WorldTables}()
-const OWNER = Dict{Tuple{UInt,Module,Bool},Any}()
-const NOTES = Dict{Tuple{UInt,Module,Bool},IdDict{Any,FrameNotes}}()
+const OWNER = Dict{Tuple{UInt,Module},Any}()
+const NOTES = Dict{Tuple{UInt,Module},IdDict{Any,FrameNotes}}()
 cache_of(world::UInt) = get!(WorldTables, CACHE, world)
-notes_of(world::UInt, root::Module, sampled::Bool) = get!(IdDict{Any,FrameNotes}, NOTES, (world, root, sampled))
-owner_of(world::UInt, root::Module, sampled::Bool) = get!(() -> Ref(world), OWNER, (world, root, sampled))
+notes_of(world::UInt, root::Module) = get!(IdDict{Any,FrameNotes}, NOTES, (world, root))
+owner_of(world::UInt, root::Module) = get!(() -> Ref(world), OWNER, (world, root))
 
 # a stand-in of the library's the world's tables do not hold yet (made by another check, or another world's): registered
 # with its bound, so that no stand-in is ever read as a type of its own
@@ -628,11 +634,11 @@ end
 # `lookup` keeps it)
 generalized(st::State, @nospecialize(sig)) = get!(st.tabs.generalized, sig) do
     gen, vars = generalize(st, sig)
-    (gen, vars, any(v -> has_open(v.ub), values(vars)))
+    (gen, vars)
 end
 function under_bound(st::State, @nospecialize(sig))
-    gen, vars, cm = generalized(st, sig)
-    G = ask_lookup(st, gen, 60; couldmode = cm)
+    gen, vars = generalized(st, sig)
+    G = ask_lookup(st, gen, 60; couldmode = true)
     # (a method that answers for itself is none of the call's; a plain module's, which nothing holds, is found here)
     if G isa Vector
         aside = Int[]
@@ -652,16 +658,15 @@ matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
 # narrowing would make the pass at a recursive call never end; one per type alone would make two variables one); else
 # nothing (not yet). The fresh stand-in's bound is `I`, registered in the world's tables.
 # An abstract type with variables (`AbstractVector`, `AbstractArray{T,1} where T`) is first made a type without them,
-# each variable a fresh stand-in under its bound, kept with the narrowing; so is a struct's family (`Wrap{T} where T`). A type
-# whose number of elements is open (`Tuple`, `NTuple{N,T}`) is read as an entry's is, at one element, in an entry read at a
-# sampled count (`AT_A_COUNT`).
+# each variable a fresh stand-in under its bound, kept with the narrowing; so is a struct's family (`Wrap{T} where T`). The
+# number of a tuple's elements stays open, as an entry's does.
 function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool = true)
     I === Union{} && return Union{}
     isconcretetype(I) && return I
     haskey(st.bound, S) && st.bound[S] === I && return S
     # (under an intersection with its own bound no stand-in stands, traits T-200: the stand-in itself, which is wider)
     haskey(st.bound, S) && is_all(I) && ask_below(st, I, bound_of(st, S)) && return S
-    isempty(counted(I)) || (st.sampled && family) || return nothing
+    isempty(counted(I)) || family || return nothing
     family || !(I isa UnionAll) || isabstracttype(Base.unwrap_unionall(I)) || return nothing
     return get!(st.tabs.fresh, (S, I)) do
         # (`f(x::Wrap) = f(x.x)` opens a type inside a type without end: from the fifth on, no answer)
@@ -670,7 +675,7 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
         unsigned = false
         while J isa UnionAll
             v = J.var
-            v in counted(J) && (J = J{1}; continue)
+            v in counted(J) && (J = J.body; continue)
             # (a variable written without the bound that the struct states, `Rec{U,C} where C`: it has that bound)
             stated = v.ub === Any ? TW._declared_bound(v, J.body) : nothing
             ub = stated === nothing ? v.ub : stated
@@ -678,24 +683,26 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
             # (a function kept before its signature is known, `f::Callable`: at a signature of its own, as an entry's is)
             ub === Tuple && TW._istrait_type(I) && (unsigned = true)
             X = ub === Any ? TW.Opaque{TW._fresh_number()} :
-                ub === Tuple && TW._istrait_type(I) ? Tuple{TW.Opaque{TW._fresh_number()}} : narrow_to!(st, (S, v), ub)
+                ub === Tuple && TW._istrait_type(I) ? TW.tuple_standin(TW._fresh_number()) : narrow_to!(st, (S, v), ub)
             X === nothing && return nothing
             X isa DataType && TW.is_standin(X) && !haskey(st.bound, X) && (st.bound[X] = ub)
             st.tabs.fresh[(X, :depth)] = d + 1
             J = try J{X} catch; return nothing end
         end
-        (J isa DataType && !Base.has_free_typevars(J)) || return nothing
+        (J isa DataType && (J <: Tuple || !Base.has_free_typevars(J))) || return nothing
         unsigned && (st.tabs.fresh[(J, :unsigned)] = true)
         if J <: Tuple
             ps = Any[]
             for (i, p) in enumerate(J.parameters)
-                p isa Core.TypeofVararg && (p = isdefined(p, :T) ? p.T : Any)
+                va = p isa Core.TypeofVararg
+                va && (p = isdefined(p, :T) ? p.T : Any)
+                Base.has_free_typevars(p) && return nothing
                 if p === Any || (p isa Type && !isconcretetype(p))
                     p = p === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, i), p)
                     p === nothing && return nothing
                     p isa DataType && TW.is_standin(p) && (get!(st.bound, p, J.parameters[i] === p ? p : Any); st.tabs.fresh[(p, :depth)] = d + 1)
                 end
-                push!(ps, p)
+                push!(ps, va ? Vararg{p} : p)
             end
             return Tuple{ps...}
         end
@@ -731,7 +738,6 @@ function counted(@nospecialize(I))
     J isa DataType && J <: Tuple && any(p -> p isa Core.TypeofVararg, J.parameters) && push!(vs, J)
     return vs
 end
-const AT_A_COUNT = "not yet: a value whose number of elements is open"
 const ALL_NAME = (Base.unwrap_unionall(Core.All)::DataType).name
 is_all(@nospecialize(I)) = (J = Base.unwrap_unionall(I); J isa DataType && J.name === ALL_NAME)
 # a type a fresh subtype can be made under: an abstract type, possibly with variables (else a tuple type, a union, a
@@ -818,7 +824,7 @@ end
 # stand-in at a nested place stays where the method takes every type under its bound there, else the arm is not yet. The
 # intersection's shape is never read: Julia simplifies a variable at one covariant place away. Kept in the world's tables.
 function narrowed_arm(st::State, @nospecialize(sig), m::Method)
-    key = (sig, st.sampled ? (m,) : m)           # (a tuple is read at one element in a sampled entry only)
+    key = (sig, m)
     hit = get(st.tabs.narrowed, key, nothing)
     if hit === nothing
         prev = st.sink
@@ -933,7 +939,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             ask_below(st, g, place_type(m, i)) && continue
             may_belong(st, place_type(m, i), g) || return nothing, ""
             (has_open(g) || has_open(place_type(m, i))) && asked!(st, :meet, place_type(m, i), g)
-            env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), place_type(m, i), g)::Core.SimpleVector
+            env = meet_env(place_type(m, i), g)
             env[1] === Union{} && return nothing, ""
             vs = TypeVar[]; t = g
             back = IdDict{Any,Any}(v => S for (S, v) in vars)
@@ -979,7 +985,6 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             end
         end
         # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
-        v === nothing && family && !st.sampled && !isempty(counted(I)) && return nothing, Msg(AT_A_COUNT, ", at ", I)
         v === nothing && return nothing, representable(I) || I isa Union ? Msg("not yet: narrowing to ", I) :
                                          Msg("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
         sub[S] = v
@@ -1297,7 +1302,7 @@ function julia_rtx(st::State, @nospecialize(sig), maxm::Int)
     hit = get(JRT, sig, nothing)
     if hit !== nothing && (hit[4] === nothing ? hit[3] == w : valid_in(hit[4]::Core.CodeInstance, hit[3], w)) &&
        all(ci -> valid_in(ci, (@atomic :acquire ci.min_world), w), hit[5])
-        return (at_count(st, hit[1]), hit[2])
+        return (hit[1], hit[2])
     end
     cis = Core.CodeInstance[]
     r, x, cached = _julia_rt(st, sig, cis)
@@ -1305,10 +1310,8 @@ function julia_rtx(st::State, @nospecialize(sig), maxm::Int)
     # kept across worlds while the lookup it rests on is valid and every result was Julia's cached code; else for
     # this world
     JRT[sig] = cached && lk !== nothing && valid_in(lk[3], lk[2], w) ? (r, x, lk[2], lk[3], cis) : (r, x, w, nothing, cis)
-    return (at_count(st, r), x)
+    return (r, x)
 end
-# (a constant result of an entry read at a sampled count may be the count's own: its type)
-at_count(st::State, @nospecialize(r)) = st.sampled ? widenconst(r) : r
 function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance})
     ms = matches(lookup(sig, 60, st.world))
     ms isa Vector || return Any, Any, false
@@ -1346,31 +1349,17 @@ end
 # types the call: at the types alone `t.names` is the union of every field's type, and `r.n = "one"` returns, by its other
 # fields. A constant is known at a point of a frame for every run that reaches the point; a frame inferred again at wider
 # arguments makes the call again, at what it knows then.
-# An entry of any number of arguments, or of elements of an argument, is read at one of them (`CheckSignature.sampled`), and
-# a tuple of it has that length: what the constants make of the length (`length((1, xs...)) > 2`) holds at that number
-# only. There no constant is known (`State.sampled`).
 # `nothing` where the types say all. A lattice element that is about the caller's slots (`Conditional`, `MustAlias`) means
 # nothing in the callee: it is the value it has there (`x isa Float64` that no run fulfils is `false`), or its type.
-# (but a name, a `Symbol`, which no count gives, at a call that is given no tuple: `x.n` of a struct is the field's type there too)
-function known_names(st::State, argtypes::Vector{Any})
-    out = Any[(a = value_of(a); a isa Core.TypeofVararg || a isa Const && a.val isa Symbol ? a : widenconst(a)) for a in argtypes]
-    any(a -> a isa Const, out) && !any(a -> a isa Core.TypeofVararg || holds_tuple(widenconst(a)), out) || return nothing
-    return out
-end
-# (a function's signature, `Callable{Tuple{A},R}`, and an intersection's list are no value's tuples)
-holds_tuple(@nospecialize(t)) = !(t isa DataType) || t <: Tuple ||
-    (!TW._is_callable(t) && any(p -> p isa Type && holds_tuple(p), is_all(t) ? t.parameters[1].parameters : t.parameters))
 informs(@nospecialize(a)) = a isa Core.PartialStruct || (a isa Const && !(a.val isa Type) && !Base.issingletontype(typeof(a.val)))
 value_of(@nospecialize(a)) = a isa Core.TypeofVararg ? a : CC.widenslotwrapper(CC.ignorelimited(a))
 as_known(@nospecialize(a)) = (a = value_of(a); a isa Core.TypeofVararg || informs(a) ? a : widenconst(a))
 function known_args(st::State, argtypes::Vector{Any})
-    st.sampled && return known_names(st, argtypes)
     out = Any[as_known(a) for a in argtypes]
     return any(informs, out) ? out : nothing
 end
 # the same at a generalization: an argument that holds a stand-in is its generalized type
 function known_args(st::State, @nospecialize(gen), argtypes::Vector{Any})
-    st.sampled && (argtypes = known_names(st, argtypes); argtypes === nothing && return nothing)
     argtypes = Any[value_of(a) for a in argtypes]
     any(informs, argtypes) || return nothing
     ps = (Base.unwrap_unionall(gen)::DataType).parameters
@@ -5438,13 +5427,13 @@ CC.bail_out_apply(interp::BoundsInterp, state::CC.InferenceLoopState, sv::CC.Inf
 # The module's own function is read at the constants its caller knows wherever it knows one, not only where Julia estimates
 # a gain in the result's type: its calls of other owners are typed at them.
 CC.force_const_prop(interp::BoundsInterp, @nospecialize(f), method::Method) =
-    (!interp.st.sampled && within(method.module, interp.st.root)) || @invoke CC.force_const_prop(interp::AbstractInterpreter, f, method)
+    within(method.module, interp.st.root) || @invoke CC.force_const_prop(interp::AbstractInterpreter, f, method)
 # Julia's code read at an open value too: it is read for what it returns there, and a constant (a place in a tuple, a length)
 # may say which of its branches runs.
 function CC.maybe_get_const_prop_profitable(interp::BoundsInterp, result::CC.MethodCallResult, @nospecialize(f), arginfo::CC.ArgInfo,
                                             si::CC.StmtInfo, match::Core.MethodMatch, sv::AbsIntState)
     st = interp.st
-    if !st.sampled && result.edge !== nothing && is_julias(match.method.module) && holds_standin(st, match.spec_types) &&
+    if result.edge !== nothing && is_julias(match.method.module) && holds_standin(st, match.spec_types) &&
        any(informs, arginfo.argtypes) && !(result.rt isa CC.LimitedAccuracy) && result.rt !== Union{}
         return CC.specialize_method(match)
     end
@@ -5652,7 +5641,8 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
     take && take_kept!(root)
     world = Base.get_world_counter()
     C = cache_of(world)
-    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root, false), C, nothing)
+    st = State(root, world, C.bound, IdDict{Any,Bool}(), C.gmemo, notes_of(world, root), C, nothing)
+    owner = owner_of(world, root)
     st.mod = M; st.ms = IdSet{Any}(ms)
     out = BoundsVerdict[]
     checked = IdSet{Method}()
@@ -5662,13 +5652,12 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
         for m in ms
             m in checked && continue
             push!(checked, m)
-            css = collect(TW.CheckSignature, check_signatures_of(m))
-            for cs in css                       # (it may grow: an entry whose value may be a tuple, read again at a sampled count)
+            for cs in check_signatures_of(m)
                 sig = cs.sig
                 if sig === nothing
                     push!(out, BoundsVerdict(m, nothing, :notyet,
                         [BoundsFault(:notyet, Msg("not yet: a check signature (", join(cs.unhandled, "; "), ")"), m.module, m.file, Int(m.line))],
-                        BoundsFault[], Obligation[], CallRow[], nothing, Method[], Any[], cs.sampled))
+                        BoundsFault[], Obligation[], CallRow[], nothing, Method[], Any[]))
                     continue
                 end
                 hit = get(C.verdicts, (m, sig), nothing)
@@ -5685,9 +5674,6 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 end
                 # one owner per world: the module's own frames are kept across entries, as Julia keeps its code; what each
                 # frame noted is kept with it (the world's notes), and an entry's verdict is read from the frames it reaches
-                st.sampled = cs.sampled
-                st.notes = notes_of(world, root, st.sampled)
-                owner = owner_of(world, root, st.sampled)
                 native = NativeInterpreter(world; inf_params = CC.InferenceParams(; force_enable_inference = true), closed = cc)
                 # (Julia's lookups, kept per world as an inference session keeps them: one cached method table for every
                 # entry of the world, whose mode, the package check's with the build's replacements of Base, is the same)
@@ -5732,12 +5718,8 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                                                 m.module, m.file, Int(m.line)))
                     Any[]
                 end
-                if isdefined(m, :generator) && holds_standin(st, sig)
-                    push!(n.faults, BoundsFault(:generated, Msg("a generated function at an open value: its generator reads the type, ", m.name), m.module, m.file, Int(m.line)))
-                end
-                if !cs.sampled && any(f -> says(f.what, AT_A_COUNT), n.faults)
-                    push!(css, TW.CheckSignature(m, sig, cs.vars, cs.unhandled, true))
-                    continue
+                if isdefined(m, :generator) && !(Base.isdispatchtuple(sig) && !holds_standin(st, sig))
+                    push!(n.faults, BoundsFault(:generated, Msg("a generated function at an open value, or at any number of them: its generator reads the type, ", m.name), m.module, m.file, Int(m.line)))
                 end
                 held!(st, n, m, sig, rt)
                 for drt in drts
@@ -5750,7 +5732,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                     push!(n.faults, BoundsFault(:notyet, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at a part the method has of a declared signature"), m.module, m.file, Int(m.line)))
                 end
                 v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
-                                  append!(rests, st.loose), cs.sampled)
+                                  append!(rests, st.loose))
                 C.verdicts[(m, sig)] = v
                 push!(out, v)
             end
@@ -6020,7 +6002,7 @@ function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt
     kind === :code && return (@atomic :acquire (a::Core.CodeInstance).max_world) == typemax(UInt)
     kind === :global && return global_answer(a::Core.Binding, world)
     kind === :subtype && return a <: b
-    kind === :meet && return typeintersect(a, b)
+    kind === :meet && return meet(a, b)
     kind === :signature && return check_signature_of(a::Method).sig
     kind === :nobodys && return TW._nobodys(a)
     kind === :passed && return passed(a::Module)
@@ -6040,7 +6022,7 @@ function same_answer(@nospecialize(a), @nospecialize(b))
     return true
 end
 function check_signature_of(m::Method)
-    cs = TW._served_check_signature(m, TW.check_signature(m))
+    cs = TW._served_check_signature(m, TW.check_signature(m; counts = true))
     (cs.sig isa DataType && is_default(m)) || return cs
     # an operation's default body runs at a member, never at the box: read at a stand-in under the trait, and an argument
     # it states no type of at the operation's
@@ -6071,7 +6053,7 @@ function check_signature_of(m::Method)
         push!(cs.vars, TW.StandInVar(k, "", :member, ps[i].parameters[1], T))
         ps[i] = T
     end
-    return TW.CheckSignature(m, Tuple{ps...}, cs.vars, cs.unhandled, cs.sampled)
+    return TW.CheckSignature(m, Tuple{ps...}, cs.vars, cs.unhandled)
 end
 # an operation's default body (the method `@trait` makes of it)
 is_default(m::Method) = TW._is_trait_method(m) && !is_kept_forwarding(m) && !startswith(string(m.name), "#")
@@ -6152,12 +6134,12 @@ function check_signatures_of(m::Method)
     u = Base.unwrap_unionall(k.sig)::DataType
     for skip in 0:n
         ix = Int[i for i in 1:n if i != skip]
-        cs = TW.check_signature(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
+        cs = TW.check_signature(m; counts = true, sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
         cs.sig === nothing && return TW.CheckSignature[cs]
         qs = (cs.sig::DataType).parameters
         l = length(ix)
         sig = Tuple{typeof(Core.kwcall), NamedTuple{(k.names[ix]...,), Tuple{qs[2:1+l]...}}, qs[1], qs[2+l:end]...}
-        push!(out, TW.CheckSignature(m, sig, cs.vars, cs.unhandled, cs.sampled))
+        push!(out, TW.CheckSignature(m, sig, cs.vars, cs.unhandled))
     end
     return out
 end
@@ -6269,7 +6251,7 @@ function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::B
     sig === Union{} && return nothing       # (a call of no value, in code of Julia's that no run reaches)
     if holds_standin(st, sig)
         at_standin_set(st, sig) && return nothing
-        sig, _, could = generalized(st, sig)
+        sig, _ = generalized(st, sig); could = true
         holds_standin(st, sig) && return unsure!(R, :standin, sig)
     end
     membership(sig) && return (keep_ask!(K, R, st.world, :member, sig); nothing)
@@ -6413,9 +6395,8 @@ end
 
 function keep_entry!(K::Kept, st::State, v::BoundsVerdict)
     R = Rests()
-    st.sampled = v.sampled
-    st.notes = notes_of(st.world, st.root, st.sampled)
-    owner = owner_of(st.world, st.root, st.sampled)
+    st.notes = notes_of(st.world, st.root)
+    owner = owner_of(st.world, st.root)
     seen = IdSet{Any}()
     work = copy(v.rests)
     while !isempty(work)
