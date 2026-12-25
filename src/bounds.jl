@@ -4309,22 +4309,30 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
     mark!(st, sv, :callable)
     row!(st, sv, :library, atype)
     st.marking = false
-    call = CC.Future(CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo()))
-    for (A, S) in sigs
-        sig = Any[A, S]
-        c = CC.abstract_call(interp, CC.ArgInfo(nothing, Any[f, A.parameters...]), CC.StmtInfo(true, false), sv, max_methods)::CC.Future
-        n = length(frame_notes(st, sv).consts)
-        call = CC.Future{CC.CallMeta}(c, interp, sv) do c, interp, sv
+    # (a callable struct whose type does not declare `Callable` is no value of the box)
+    ask_below(st, widenconst(f), Core.Callable) || fault!(st, sv, :nomethod, nothing, Msg("a value whose type is no member of `Callable` (`@implement Callable …` declares it) kept as one: ", widenconst(f)))
+    # (one signature after the other, as Julia asks the matches of a call: the frame of a call in progress reads as a recursion to the next)
+    call = CC.Future{CC.CallMeta}()
+    asked = CC.Future{CC.CallMeta}[]
+    ask(interp, sv) = while true
+        if !isempty(asked)
+            isready(asked[end]) || return false
+            c = asked[end][]; (A, S) = sigs[length(asked)]
             st.sv = sv
             es = Any[]
             CC.add_edges!(es, c.info)
             isempty(es) || link!(st, sv, es)
             t = widenconst(c.rt)
             # (at `Callable{A, Nothing}` the function is called for its effect, and its result is dropped)
-            sig[2] === Nothing || ask_below(st, t, sig[2]) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", sig[1], ", ", sig[2], "}` returns ", t, " there: ", widenconst(f)))
-            return CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo())
+            S === Nothing || ask_below(st, t, S) || fault!(st, sv, :result, nothing, Msg("a function given at `Callable{", A, ", ", S, "}` returns ", t, " there: ", widenconst(f)))
         end
+        if length(asked) == length(sigs)
+            call[] = CC.CallMeta(rt, Any, CC.Effects(), CC.NoCallInfo())
+            return true
+        end
+        push!(asked, CC.abstract_call(interp, CC.ArgInfo(nothing, Any[f, sigs[length(asked)+1][1].parameters...]), CC.StmtInfo(true, false), sv, max_methods)::CC.Future)
     end
+    ask(interp, sv) || push!(sv.tasks, ask)
     return call
 end
 
