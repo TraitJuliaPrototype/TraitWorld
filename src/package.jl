@@ -1116,19 +1116,49 @@ const _SETTLED_PROBE = Any[]
 
 # The check's own code, compiled while a package is precompiled, is the library's, not the package's: it is not recorded
 # for the package's image (traits §14.1, the check leaves nothing in the world), as Julia records none of the code it
-# compiles for a load's validation (`Base.include_package_for_output`)
+# compiles for a load's validation (`Base.include_package_for_output`). Julia's own code at the package's types that is
+# inferred there (`push!(::Vector{Axis}, ::Axis)`) is ended with it: left in Julia's caches, the package's workload would
+# find it there, and the image, which holds what is inferred while it is recorded, would hold none.
 const _OUTSIDE_DEPTH = Ref(0)
+const _INFERRED_OUTSIDE = Any[]
 function _outside_the_image(f)
     ccall(:jl_generating_output, Cint, ()) == 0 && return f()
     # (nested: only the outermost turns the record off and on again)
     _OUTSIDE_DEPTH[] += 1
-    _OUTSIDE_DEPTH[] == 1 && ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+    _OUTSIDE_DEPTH[] == 1 && ccall(:jl_set_newly_inferred, Cvoid, (Any,), _INFERRED_OUTSIDE)
     try
         return f()
     finally
         _OUTSIDE_DEPTH[] -= 1
-        _OUTSIDE_DEPTH[] == 0 && ccall(:jl_set_newly_inferred, Cvoid, (Any,), Base.newly_inferred)
+        if _OUTSIDE_DEPTH[] == 0
+            ccall(:jl_set_newly_inferred, Cvoid, (Any,), nothing)
+            _runtime_site(_end_inferred_outside!)
+            ccall(:jl_set_newly_inferred, Cvoid, (Any,), Base.newly_inferred)
+        end
     end
+end
+function _end_inferred_outside!()
+    world = Base.get_world_counter()
+    for ci in _INFERRED_OUTSIDE
+        ci isa Core.CodeInstance && ci.owner === nothing || continue
+        _names_unwritten(CC.get_ci_mi(ci).specTypes) && (CC.closed_end_code!(ci, world); CC.closed_unlink_code!(ci))
+    end
+    empty!(_INFERRED_OUTSIDE)
+    return nothing
+end
+# whether a type names a module of the package whose image is being written (one that no image holds)
+function _names_unwritten(@nospecialize(p), depth::Int = 0)
+    depth > 8 && return false
+    p isa TypeVar && return _names_unwritten(p.lb, depth + 1) || _names_unwritten(p.ub, depth + 1)
+    p isa Union && return _names_unwritten(p.a, depth + 1) || _names_unwritten(p.b, depth + 1)
+    p isa UnionAll && return _names_unwritten(p.var, depth + 1) || _names_unwritten(p.body, depth + 1)
+    Base.isvarargtype(p) && return isdefined(p, :T) && _names_unwritten(Base.unwrapva(p), depth + 1)
+    p isa DataType || return false
+    ccall(:jl_object_in_image, Cuchar, (Any,), p.name.module) == 0 && return true
+    for x in p.parameters
+        _names_unwritten(x, depth + 1) && return true
+    end
+    return false
 end
 
 # the functions each entry's check reached, by the module checked at its end (`_reach_key`): a method added to one later

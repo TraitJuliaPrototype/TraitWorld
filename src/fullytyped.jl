@@ -628,6 +628,7 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
             continue
         end
         warn && continue                       # a call that only raises: the build accepts it
+        e isa V.CallMissing && _in_replaced(e, parents) && continue     # (where an image is written: a session answers)
         push!(refusals, e isa V.CallMissing ?
               string(e.desc, " from statement ", sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))) :
               sprint(show, e))
@@ -1635,56 +1636,13 @@ function _ft_error(mi::Core.MethodInstance)
     return r !== nothing && _resolved(r) && isempty(r.nomethods_reported) ? nothing : NotFullyTypedError(mi.specTypes, r)
 end
 
-# **An entry its package's check passed, at declared types, does not stop a program:** what the compiler still leaves to run
-# time there is no fault of the call's. It warns once, names whose fault it is, and the call runs; a build refuses it. (The
-# raise stays for a method's own mode, at a type that is no declared type, which the program answers for, traits §14, and
-# wherever the bounds check is not in use: only its verdict is a claim about each instance.) The warning's text, or nothing.
-const _FT_PASSED = IdDict{Core.MethodInstance,Bool}()
-function _passed_by_check(mi::Core.MethodInstance, r::Union{Nothing,FullyTypedReport})
-    @static if _BOUNDS_COMPILED
-        m = mi.def::Method
-        (Bounds.use_bounds() && m.facts & 0x0c == 0) || return nothing
-        P = _package_root(m.module)
-        Bounds.take_kept!()
-        (Bounds.discharged(m) && _undeclared_binding(mi) === nothing) || return nothing
-        others = Module[]
-        _type_owners!(others, mi.specTypes)
-        # (a trait's member, too, whose method leaves the call)
-        r === nothing || foreach(x -> x.code isa Core.MethodInstance && _type_owners!(others, x.code.specTypes), r.sites)
-        filter!(Q -> Q !== P && !(Bounds.is_julias(Q)) && !Bounds.passed(Q), others)
-        head = string("`", _callform(mi.specTypes), "` is an entry that the check of ", nameof(P), " passed, at types it is declared for, ",
-                      "and the compiler leaves a call in it to run time. The call runs; a build refuses it. ")
-        return isempty(others) ? string(head, "This is a fault of the check, not of the call (please report it):") :
-            string(head, "The fault is not the call's: ", join(nameof.(others), ", "), ", whose types it runs at, ", length(others) == 1 ? "has" : "have", " no check that passed:")
-    end
-    return nothing
-end
-# (the runtime asks at each run of code in this mode: the answer is kept, and said once)
-function _warned_instead(mi::Core.MethodInstance, err::NotFullyTypedError)
-    haskey(_FT_PASSED, mi) && return _FT_PASSED[mi]
-    why = _passed_by_check(mi, err.report)
-    _FT_PASSED[mi] = why !== nothing
-    why === nothing || @warn string(why, "\n", sprint(showerror, err))
-    return why !== nothing
-end
-# the packages whose types a type names
-function _type_owners!(out::Vector{Module}, @nospecialize(t), depth::Int = 0)
-    depth > 8 && return out
-    t isa Union && return _type_owners!(_type_owners!(out, t.a, depth + 1), t.b, depth + 1)
-    t isa UnionAll && return _type_owners!(out, t.body, depth + 1)
-    t isa Core.TypeofVararg && return isdefined(t, :T) ? _type_owners!(out, t.T, depth + 1) : out
-    t isa DataType || return out
-    P = _package_root(t.name.module)
-    any(x -> x === P, out) || push!(out, P)
-    foreach(q -> _type_owners!(out, q, depth + 1), t.parameters)
-    return out
-end
-
 # the compiler's check calls this with svec(mi, level, warned, kind, rt) (compiler §2.7)
 const _FT_ERRORS = IdDict{Core.MethodInstance,Any}()
 function _fully_typed_hook(site::Core.SimpleVector)
     mi = site[1]::Core.MethodInstance
     level = site[2]::Int
+    # (code compiled before its module's check passed: settled since)
+    ccall(:jl_method_asks_at_run, Cint, (Any,), mi.def) == 0 && return nothing
     # the compiled code found a call it leaves to run time. The fault is the closed build's refusal
     # (traits §14): where the build's check resolves every call (by the members), there is none. The check is the
     # library's tool over any code: a run-time site, compiled where it first runs (W-167)
@@ -1695,8 +1653,7 @@ function _fully_typed_hook(site::Core.SimpleVector)
     end
     err === nothing && return nothing
     if level == 2 && (err.report === nothing || !isfullytyped(err.report))
-        _runtime_site(_warned_instead, mi, err)::Bool || throw(err)
-        return nothing
+        throw(err)
     end
     _runtime_site(_warn_report, err)
     return nothing
@@ -1711,9 +1668,10 @@ Fully typed mode with errors (traits §14): the method (or every method of the m
 facts; where its code at a signature has a call it cannot resolve when compiled, in it or in what it
 calls, the code raises `NotFullyTypedError`. The result's type is no fault: a type is a fault where it
 is used (`@enforce_concrete_only result` asks for a concrete result). Fully typed code pays nothing.
-With the bounds check in use, an entry of a module whose check passed, called at types it is declared
-for, warns once and runs: the call the compiler leaves there is no fault of the caller's. A build
-refuses it.
+A module that passed the bounds check is settled: its code asks nothing when it runs, at any types. A
+session calls it at a type that is no declared type and it runs; a build refuses the call it cannot
+resolve there. A method defined in the module later is settled by its own check, where it is defined; one
+that no entry reaches is not checked, and asks.
 """
 macro enforce_fully_typed(ex)
     esc(_fully_typed_mode(__module__, ex, :enforce))

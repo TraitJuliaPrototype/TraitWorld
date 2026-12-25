@@ -390,6 +390,8 @@ function _ambiguous_at(m::Method, m2::Method, @nospecialize(s), world::UInt)
     return true
 end
 
+# (a loop: a closure over a type, and a set of types, are compiled again for each type, here at a load)
+_among(xs, @nospecialize(S), n::Int = length(xs)) = (for i in 1:n; xs[i] === S && return true; end; false)
 """
     method_ambiguities(m::Method; skip = ()) -> Vector{Tuple{Method, Method, Any}}
 
@@ -420,9 +422,10 @@ function method_ambiguities(m::Method; skip = (), world::UInt = Base.get_world_c
             for i in 2:min(length(u.parameters), length(u2.parameters), length(uI.parameters))
                 found && break
                 Xs = _sets_at(u.parameters[i]); _sets_at(u2.parameters[i], Xs)
-                for X in unique(Xs), S in members_of(X)
+                for (j, X) in enumerate(Xs), S in members_of(X)
+                    _among(Xs, X, j - 1) && continue
                     (S isa DataType && isconcretetype(S)) || continue
-                    any(y -> y === S, skip) && continue
+                    _among(skip, S) && continue
                     ps = Any[uI.parameters...]
                     ps[i] = S
                     s = try Base.rewrap_unionall(Tuple{ps...}, I) catch; continue end

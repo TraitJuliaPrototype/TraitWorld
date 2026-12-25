@@ -324,12 +324,38 @@ function _rebinding(mod::Module, @nospecialize(ex))
     return (name, other)
 end
 
+# The functions of Julia's the library's two files replace methods of, by name. A process that writes an image does not read
+# the build's Base (`_build_base`): the closed check there meets the session's methods of them, whose calls left to run time
+# (`show` of a type) are none in a build. So it has no answer for a call below one that prints or reads (it takes an `IO`),
+# and refuses none (`_read_refusals`).
+const _REPLACED_NAMES = Set{Symbol}()
+function _note_replaced!(@nospecialize(st))
+    st isa Expr && _is_overlay_definition(st) || return nothing
+    name = _definition_name(st)
+    name isa Expr && Meta.isexpr(name, :.) && (name = (name.args[2]::QuoteNode).value)
+    name isa Symbol && push!(_REPLACED_NAMES, name)
+    return nothing
+end
+# whether the refused call `e` is in Julia's code below a method of one of them (no code of a package's between)
+function _in_replaced(e, parents)
+    ccall(:jl_generating_output, Cint, ()) != 0 || return false
+    for (mi, _) in _chain_places(e, parents)
+        m = mi isa Core.MethodInstance ? mi.def : nothing
+        (m isa Method && (Base.moduleroot(m.module) in (Base, Core) || _is_stdlib(m.module))) || return false
+        m.name in _REPLACED_NAMES && any(p -> p isa Type && p <: IO, (Base.unwrap_unionall(mi.specTypes)::DataType).parameters) && return true
+    end
+    return false
+end
+
 # The library's own files hold only `@eval Mod begin … end`
 function _read_build_errors(file::String)
     for ex in Meta.parseall(read(file, String); filename = file).args
         Meta.isexpr(ex, :macrocall) || continue
         mod = Core.eval(@__MODULE__, ex.args[3])::Module
-        foreach(st -> _overlay_eval(mod, st), (Core.eval(@__MODULE__, Expr(:quote, ex.args[4]))::Expr).args)
+        for st in (Core.eval(@__MODULE__, Expr(:quote, ex.args[4]))::Expr).args
+            _overlay_eval(mod, st)
+            _note_replaced!(st)
+        end
     end
     return nothing
 end

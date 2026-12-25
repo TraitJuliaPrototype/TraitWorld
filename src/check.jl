@@ -493,8 +493,58 @@ function _first_serving(@nospecialize(T), world::UInt, covers::Bool = true)
     return nothing
 end
 
+# A kept form's forwarding method: marked by the definition that makes it, or a joint method that does the same, `-(a::Dynamic{<:All{X, Y}},
+# b::Float64) = unwrap(a) - b`: what a reader writes where two traits state one operation (traits §6.3) forwards to the member as each of the
+# two does. A joint method that does anything else is a method like any other
+_is_kept_forwarding(m::Method) = !isdefined(m, :generator) && (_has_meta(Base.uncompressed_ast(m), :kept_forwarding) || _is_joint_forwarding(m))
+function _is_joint_forwarding(m::Method)
+    ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
+    f = ps[1]
+    (f isa DataType && isdefined(f, :instance) && !m.isva) || return false
+    joints = 0
+    for i in 2:length(ps)
+        _is_joint(ps[i]) && (joints += 1)
+    end
+    joints == 0 && return false
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    ret = code[end]
+    c = ret isa Core.ReturnNode && isdefined(ret, :val) ? _code_at(code, ret.val) : nothing
+    (c isa Expr && c.head === :call && length(c.args) == length(ps) && _code_value(code, c.args[1]) === f.instance) || return false
+    for i in 2:length(ps)
+        x = _code_at(code, c.args[i])
+        if _is_joint(ps[i])
+            x isa Expr && x.head === :call && length(x.args) == 2 && _code_value(code, x.args[1]) === unwrap || return false
+            x = x.args[2]
+        end
+        x === Core.SlotNumber(i) || x === Core.Argument(i) || return false
+    end
+    # (nothing else runs)
+    calls = 0
+    for x in code
+        if x isa Expr
+            x.head === :call ? (calls += 1) : x.head === :meta || return false
+        else
+            x isa GlobalRef || x isa Core.ReturnNode || x === nothing || return false
+        end
+    end
+    return calls == 1 + joints
+end
+# a kept form at an intersection of traits, `Dynamic{<:All{X, Y}}`
+function _is_joint(@nospecialize(p))
+    u = Base.unwrap_unionall(p)
+    (u isa DataType && (u.name === _KEPT_NAMES[1] || u.name === _KEPT_NAMES[2])) || return false
+    v = u.parameters[1]
+    return v isa TypeVar && _is_meet(v.ub)
+end
+# the statement that makes a value of lowered code, and the constant that it is
+_code_at(code::Vector{Any}, @nospecialize(x)) = (while x isa Core.SSAValue; x = code[x.id]; end; x)
+function _code_value(code::Vector{Any}, @nospecialize(x))
+    y = _code_at(code, x)
+    return y isa GlobalRef ? (isconst(y.mod, y.name) ? getglobal(y.mod, y.name) : nothing) : y
+end
+
 # a trait's own method: a default's method at the trait, which calls _fwd on its receiver, and a kept form's
-# forwarding method, marked `:kept_forwarding` (lowering §2); no other method is either
+# forwarding method (lowering §2); no other method is either
 const _IS_TRAIT_METHOD = IdDict{Method,Bool}()
 function _is_trait_method(m::Method)
     v = get(_IS_TRAIT_METHOD, m, nothing)
@@ -506,7 +556,7 @@ function _is_trait_method(m::Method)
             break
         end
     end
-    r = r || (!isdefined(m, :generator) && _has_meta(Base.uncompressed_ast(m), :kept_forwarding))
+    r = r || _is_kept_forwarding(m)
     _IS_TRAIT_METHOD[m] = r
     return r
 end

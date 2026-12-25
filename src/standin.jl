@@ -118,6 +118,8 @@ Rule 6: whether `T` is built from concrete types, traits, types with a contract 
 what the contract declares) and `where` variables, each parameter bound at every depth: `Vector{Any}`,
 `Vector{Real}` and `AbstractVector{T}` are not. A trait with an open parameter (`Vector{Column}`) counts: its parameter
 is an existential variable, which rule 7 checks at fresh stand-ins. A union of at most four such types counts.
+A struct's parameter that none of its fields mentions may be `Any` (a `Table{Any}` whose schema is not stated): the type
+is concrete, and no value read from it is of an unknown type.
 `top`: an argument's own type, where `Any` is an implicit variable (an untyped argument).
 """
 function is_declared_type(@nospecialize(T); top::Bool = false, depth::Int = 0)
@@ -139,7 +141,15 @@ function is_declared_type(@nospecialize(T); top::Bool = false, depth::Int = 0)
     (_istrait_type(T) || _has_contract(T) || T <: Core.Dynamic || is_standin(T)) && return true
     T <: Type && return all(p -> is_declared_type(p; depth = depth + 1), T.parameters)
     isabstracttype(T) && return false
-    return all(p -> is_declared_type(p; depth = depth + 1), T.parameters)
+    return all(i -> is_declared_type(T.parameters[i]; depth = depth + 1) || (T.parameters[i] === Any && _in_no_field(T, i)), eachindex(T.parameters))
+end
+# whether no field of the struct `T` mentions its parameter `i` (a type of Core's holds more than its fields say: `Memory{Any}`)
+function _in_no_field(T::DataType, i::Int)
+    (isstructtype(T) && T.name.module !== Core) || return false
+    u = Base.unwrap_unionall(T.name.wrapper)::DataType
+    v = u.parameters[i]
+    v isa TypeVar || return false
+    return !any(F -> Base.has_typevar(F, v), fieldtypes(u)) && !any(p -> p isa TypeVar && p !== v && Base.has_typevar(p.ub, v), u.parameters)
 end
 
 # --- the check signature ---------------------------------------------------------------------------------------------
@@ -213,6 +223,12 @@ function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
             return vv.standin = S
         end
     end
+    # (an intersection's members too are traits at some parameters: `All{Src, Named{Symbol}}` is read at `All{Src{U}, Named{Symbol}}`,
+    # whose box is a member of it)
+    if Xc isa DataType && Xc.name === Base.unwrap_unionall(Core.All).name && any(c -> c isa UnionAll, _components(Xc))
+        cs = Any[_close_trait!(b, c, vv.name) for c in _components(Xc)]
+        any(isnothing, cs) || (Xc = Core.All{Tuple{cs...}})
+    end
     return vv.standin = Core.Dynamic{Xc}
 end
 
@@ -245,6 +261,11 @@ function _close_trait!(b::_SigBuild, @nospecialize(X), label)
             _newvar!(b, "$(v.name) of $label", :under, ub).standin
         elseif ub isa Type && Base.isdispatchelem(ub)
             ub
+        elseif ub === Tuple
+            # (`f::Callable`, a function kept before its signature is known: at a signature of its own, of one argument, as an
+            # argument at `Tuple` is read; no call the code makes of it is at that one)
+            b.sampled = true
+            Tuple{_newvar!(b, "$(v.name) of $label", :open, Any).standin}
         else
             push!(b.unhandled, "parameter $(v.name) of $label bounded by $ub"); nothing
         end
@@ -277,8 +298,13 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
         ub = v.ub
-        val = _istrait_type(ub) ? (Xc = _close_trait!(b, ub, label); Xc === nothing ? nothing : Core.Dynamic{Xc}) :
+        # (a value known by its trait, written `Dynamic{<:X}`, as a joint method's receiver is: at the box, as `x::X`)
+        p.body isa DataType && p.body.name === _KEPT_NAMES[1] && p.body.parameters[1] === v && _istrait_type(ub) && return _check_arg!(b, ub, label, depth + 1)
+        val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
+                                   Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)) :      # (as `Vector{T}` with `T <: X`)
               ub === Any ? _newvar!(b, "$(v.name) of $label", :open, Any).standin :
+              # (a family as a bound, `AbstractVector{<:AbstractVector{<:Integer}}`: an argument built from it, as in the `where`)
+              ub isa UnionAll && !_has_free(ub) ? _check_arg!(b, ub, "$(v.name) of $label", depth + 1) :
               (ub isa Type && isabstracttype(ub) && !_has_free(ub)) ? _newvar!(b, "$(v.name) of $label", :under, ub).standin :
               ub
         q = val === nothing ? nothing : try p{val} catch; nothing end
@@ -361,12 +387,11 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         end
         return nothing
     end
-    # The bound of `v`, with the variables it names at their values. Where `v` is bounded by a family written bare and is a
-    # parameter of a type whose own bound there says more, the part of the family under that bound: `W{T,A}` with `A<:Vector`
-    # is a type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
+    # The bound of `v`, with the variables it names at their values, and within what the types it is a parameter of state
+    # of it: `f(x::N{L}) where {L}` takes no `L` outside `struct N{L <: Shape}`'s bound, and `W{T,A}` with `A<:Vector` is a
+    # type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
     function implied(v::TypeVar)
         ub = substituted(_upper(v))
-        ub isa UnionAll || return ub
         for p in ps
             d = _declared_bound(v, p)
             d === nothing && continue
@@ -376,9 +401,9 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
                 failed && return ub
             end
             d = substituted(d)
-            _has_free(d) && continue
-            t = typeintersect(ub, d)
-            t === Union{} || return t
+            (_has_free(d) || ub <: d) && continue
+            t = d <: ub ? d : typeintersect(ub, d)
+            t === Union{} || (ub = t)
         end
         return ub
     end
