@@ -104,15 +104,19 @@ the argument is `@nospecialize` (a forwarder's).
 """
 function _compile_ahead!(@nospecialize(inst), @nospecialize(S), mod::Module)
     _ahead_on() || return 0
-    if _module_mode(mod) != 0
-        push!(get!(() -> Any[], _AHEAD_PENDING, mod), (inst, S))
-        return 0
-    end
-    return _compile_ahead_now!(inst, S)
+    _module_mode(mod) == 0 && return _compile_ahead_now!(inst, S)
+    push!(_AHEAD_AT, mod); push!(_AHEAD_PENDING, inst); push!(_AHEAD_PENDING, S)
+    return 0
 end
 # a module in a fully typed mode: at its end, after its check, for the code it compiles to depends on the verdict
-const _AHEAD_PENDING = IdDict{Module,Vector{Any}}()
-_ahead_at_end!(M::Module) = foreach(x -> _compile_ahead_now!(x[1], x[2]), pop!(_AHEAD_PENDING, M))
+const _AHEAD_AT = Module[]                      # the modules, and for each a trait's instance and a member
+const _AHEAD_PENDING = Any[]
+function _ahead_at_end!(M::Module)
+    for i in eachindex(_AHEAD_AT)
+        _AHEAD_AT[i] === M && _compile_ahead_now!(_AHEAD_PENDING[2i-1], _AHEAD_PENDING[2i])
+    end
+    return nothing
+end
 function _compile_ahead_now!(@nospecialize(inst), @nospecialize(S))
     n = 0
     world = Base.get_world_counter()

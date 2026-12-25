@@ -6189,9 +6189,12 @@ function end_asking_code!(M::Module)
         for mi in Base.specializations(m)
             ci = mi isa Core.MethodInstance && isdefined(mi, :cache) ? mi.cache : nothing
             while ci isa Core.CodeInstance
+                next = isdefined(ci, :next) ? ci.next : nothing
                 e = CC.decode_effects(ci.ipo_purity_bits)
-                ci.owner === nothing && ci.max_world == typemax(UInt) && !(CC.is_nortsite(e) && CC.is_nodyncall(e)) && CC.closed_end_code!(ci, world)
-                ci = isdefined(ci, :next) ? ci.next : nothing
+                if ci.owner === nothing && !(CC.is_nortsite(e) && CC.is_nodyncall(e))
+                    CC.closed_end_code!(ci, world); CC.closed_unlink_code!(ci)
+                end
+                ci = next
             end
         end
     end

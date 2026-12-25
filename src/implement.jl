@@ -782,7 +782,7 @@ function _module_end_hook(m::Module)
         # and any code at a stand-in the end's checks left in Julia's caches goes with them (traits §14.1; T-194)
         _runtime_site(_drop_standin_code!)
     end
-    haskey(_AHEAD_PENDING, m) && _runtime_site(_ahead_at_end!, m)
+    isempty(_AHEAD_AT) || _runtime_site(_ahead_at_end!, m)
     return nothing
 end
 
