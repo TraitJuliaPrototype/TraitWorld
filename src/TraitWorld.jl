@@ -110,6 +110,7 @@ precompile(_ambiguities_load_hook!, (Base.PkgId,))
 precompile(_named_parts_load_hook!, (Base.PkgId,))
 precompile(_named_parts_at_load!, ())
 precompile(_image_methods_seen!, (Vector{Any},))
+precompile(_hidden_recursion, (CC.ClosedCheck, IdSet{Any}, UInt))   # after each question of `fully_typed`
 precompile(_named_parts_after, (Method,))          # at a definition, and at a membership
 precompile(_named_parts_at_membership!, (Any, Any, Module, Any, UInt))
 precompile(_named_parts_at_end, (Module,))

@@ -11,7 +11,7 @@
 const _LEFT = Core.CodeInstance[]                    # what the session's checks left, in the order it was made
 const _LIST_LOADED = Ref{Any}(nothing)               # (the list's key, its packages, its image's size, whether that holds the whole list) of the last image loaded
 const _MODULES_SEEN = Ref(0)                         # how many modules were loaded when the lists were last looked at
-const _CHECKS_FORMAT = "checks 1"
+const _CHECKS_FORMAT = "checks 2"
 
 function _keeps_checks()
     o = Base.JLOptions()
@@ -54,7 +54,7 @@ function _load_left!()
     key, pkgs = best
     lock(Base.require_lock)
     try
-        whole = _Images.load_list(dir, key, pkgs)
+        whole = _Images.load_list(dir, key, pkgs, _take_frames!)
         # Julia's validation asks the session's table, and that of the replacements where the code rests on one of them: a replacement
         # that the image's writer did not have ends what it would have taken here, as it does where it is laid after the load
         foreach(_end_what_it_replaces!, _LAID_LATE)
@@ -68,6 +68,8 @@ function _load_left!()
     end
     return nothing
 end
+
+_take_frames!(@nospecialize(m)) = Base.invokelatest(isdefined, m, :__frames) && _add_frames!(Base.invokelatest(getglobal, m, :__frames))
 
 # ---- a session's end ---------------------------------------------------------------------------------
 
@@ -173,23 +175,26 @@ function _write_left((dir, key, pending)::Vector{String})
 end
 # the image's module: the signatures, then the one check of them all
 _left_source(name::String, pkgs::Vector{Base.PkgId}, sigs::Vector{String}) =
-    _Images.entry_source(name, pkgs, String[[string("TraitWorld._left_again(", s, ")") for s in sigs]; "TraitWorld._check_left()"])
+    _Images.entry_source(name, pkgs, String[[string("TraitWorld._left_again(", s, ")") for s in sigs]; "TraitWorld._check_left(@__MODULE__)"])
 const _LEFT_AGAIN = Any[]
 _left_again(@nospecialize(sig)) = (push!(_LEFT_AGAIN, sig); true)
 # A check of no program: the code of the signatures and what it reaches, beside the start of a program, by a program's rules. What
-# holds for every program goes to the image being written, the rest ends with the check
-function _check_left()
+# holds for every program goes to the image being written, with the frames that got no code (`__frames`); the rest ends with the check
+function _check_left(image::Module)
     world, base = Base.get_world_counter(), _laid_base()
     sigs = Any[_LEFT_AGAIN; _START]
     empty!(_LEFT_AGAIN)
-    keep = CC.ClosedCheck(base; kept = true)
-    _in_compiler(CC.closed_errors!, world, keep.tables)
+    keep = _empty_program_check(base, world; kept = true)
     try
         _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(sigs, world)), CC.closed_check, Any[], world))
+        _hidden_recursion(keep, IdSet{Any}(), world) && error("code kept in an image hid a recursion from what this one is to keep")
+        frames = _frames_of(keep, world)
+        Core.eval(image, :(const __frames = $frames))
+        _in_compiler(CC.closed_keep!, world, keep)
+        println(stderr, length(sigs), " signatures checked, ", length(keep.made), " instances kept, ", length(frames), " frames without code")
     finally
         _in_compiler(CC.closed_drop!, world, keep, world)
     end
-    println(stderr, length(sigs), " signatures checked, ", length(keep.made), " instances kept")
     return true
 end
 

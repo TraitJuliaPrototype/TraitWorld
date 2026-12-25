@@ -64,7 +64,7 @@ function ask_build(@nospecialize(sig), world::UInt, base)
     mm === nothing && return Answer(:unbacked, "no one method takes it")      # (the check's own fault where none does)
     ASKED[] += 1
     # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
-    keep = CC.ClosedCheck(base; kept = TW._KEEP_CHECKS[])
+    keep = CC.ClosedCheck(base)
     CC.closed_errors!(keep.tables)
     errors, parents, members, _ = try
         TW._with_build_settings(() -> CC.closed_check(Any[CC.specialize_method(mm::Core.MethodMatch)], world, base; keep))
@@ -72,7 +72,6 @@ function ask_build(@nospecialize(sig), world::UInt, base)
         return Answer(:fails, string("the closed check raised ", first(sprint(showerror, e), 200)))
     finally
         CC.closed_drop!(keep, world)
-        TW._note_left!(keep)
     end
     filter!(p -> !(p.first in (Exception, AbstractString, CC.ClosedRaised)), members)      # no trait's: any program's errors print
     V = CC.TrimVerifier
@@ -240,7 +239,7 @@ function program_report(@nospecialize(main), @nospecialize(argtypes::Tuple); mod
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || throw(ArgumentError(string(TW._callform(sig), " selects no one method")))
     reached = IdSet{Method}()
-    for ci in TW._reached_codes(TW._CHECKS_KEPT[TW._build_base()]::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
+    for ci in TW._reached_codes(TW._LAST_ANSWER[]::CC.ClosedCheck, CC.specialize_method(ms[1]::Core.MethodMatch), world)
         m = CC.get_ci_mi(ci).def
         m isa Method && push!(reached, m)
     end

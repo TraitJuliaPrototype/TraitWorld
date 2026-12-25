@@ -10,7 +10,10 @@
 
 @eval Base begin
     # a type's name as a session writes it: `Vector{Int64}`, not `Array{Int64, 1}`
-    function _built_type(io::IO, @nospecialize(T))
+    # (this printer and `_built_show` print their parts to a stream that says what it shows: they start with one, or their
+    # recursion is at another stream's type than its start and inference limits it, compiler §7.6)
+    _built_type(io::IO, @nospecialize(T)) = _built_type(IOContext(io), T)
+    function _built_type(io::IOContext, @nospecialize(T))
         if T isa DataType
             ps = T.parameters
             n = length(ps)
@@ -126,7 +129,8 @@
     end
 
     # as `show` for a value whose type the build may not know
-    function _built_show(io::IO, @nospecialize(x))
+    _built_show(io::IO, @nospecialize(x)) = _built_show(IOContext(io), x)
+    function _built_show(io::IOContext, @nospecialize(x))
         if x isa String; show(io, x)
         elseif x isa Symbol; show(io, x)
         elseif x isa Char; show(io, x)
