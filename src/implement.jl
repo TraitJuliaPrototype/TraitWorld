@@ -1098,7 +1098,7 @@ function check_first_use(@nospecialize(T), @nospecialize(X))
         u === nothing || (_checked_delete!(key); throw(u))
         world = Base.get_world_counter()
         r = try
-            _check_pattern_member(T, X)
+            nothing    # TEST (E-995, not merged): a member of a pattern is not checked at its first use
         catch err
             _checked_delete!(key)
             rethrow()
