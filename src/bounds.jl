@@ -2029,6 +2029,15 @@ const SPECIAL_BUILTINS = Any[Core._apply_iterate, invoke, applicable, Core._hasm
 # Julia's functions whose answer is a value's type, the same at every type under the bound (as `typeof`)
 const TYPEOF_FNS = Any[Core._typeof_captured_variable, Core.Typeof]
 
+# What Julia's `return_type` gives in its own code at an open value (`[Float64(x) for x in v]` makes its array by it): where Julia types the
+# call, read at every type under the bound, with one concrete type, that type, or none at a member where the call always raises.
+function reflected(st::State, argtypes::Vector{Any}, max_methods::Int)
+    t = argtypes[end]
+    T = t isa Const ? t.val : CC.isType(t) ? t.parameters[1] : nothing
+    (length(argtypes) == 3 && T isa DataType && T <: Tuple) || return Type
+    rt = julia_rt(st, first(generalized(st, Tuple{widenconst(argtypes[2]), T.parameters...})), max_methods)
+    return rt === Union{} ? Const(rt) : isconcretetype(rt) && !CC.iskindtype(rt) ? Union{Type{Union{}}, Type{rt}} : Type
+end
 function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                          sv::AbsIntState, max_methods::Int)
     argtypes = arginfo.argtypes
@@ -2046,7 +2055,7 @@ function call_at_standin(interp::BoundsInterp, st::State, @nospecialize(f), argi
     if CC.is_return_type(f)
         # (the review of ne4, A3: inference reflected at the stand-in's identity, then folded)
         mark!(st, sv, :deny)
-        julia_frame(st, sv) && return done(Type)
+        julia_frame(st, sv) && return done(reflected(st, argtypes, max_methods))
         fault!(st, sv, :builtin, Core, Msg("return_type at ", CC.argtypes_to_type(argtypes), ": inference reflected at a stand-in, not the same at every type under the bound (default deny)"))
         return done(Any)
     end
@@ -2127,9 +2136,12 @@ end
 # the number of a call's arguments, the function among them; 0 where it is open
 nargs(argtypes::Vector{Any}) = any(a -> a isa Core.TypeofVararg, argtypes) ? 0 : length(argtypes)
 names_a_type(@nospecialize(T)) = T isa DataType && T.name === Type.body.name && !(T.parameters[1] isa TypeVar) && !Base.has_free_typevars(T.parameters[1])
+# A place in another: one type at any depth. (A tuple of tuples is a type per depth: code compiled for each, and at a depth that `TW._at_standin`
+# does not read a signature is taken for one at a stand-in, whose code `drop_code!` ends with its callers.)
+struct Inside; of::Any; at::Any; end
 # any number of elements, two of them of two types
 function abstract_rest(st::State, p::Core.TypeofVararg, key)
-    X, Y = abstract_place(st, p.T, key), abstract_place(st, p.T, (key, :other))
+    X, Y = abstract_place(st, p.T, key), abstract_place(st, p.T, Inside(key, :other))
     return X === nothing ? nothing : X === p.T ? p : Vararg{Union{X, Y}}
 end
 # An own call at an argument neither open nor concrete, settled (open issue 325; the review of ne4, A5): each abstract
@@ -2138,14 +2150,14 @@ end
 function abstract_place(st::State, @nospecialize(T), key)
     (T === Union{} || isconcretetype(T) || names_a_type(T)) && return T
     if T isa Union
-        a = abstract_place(st, T.a, (key, 1)); a === nothing && return nothing
-        b = abstract_place(st, T.b, (key, 2)); b === nothing && return nothing
+        a = abstract_place(st, T.a, Inside(key, 1)); a === nothing && return nothing
+        b = abstract_place(st, T.b, Inside(key, 2)); b === nothing && return nothing
         return Union{a, b}
     end
     if T isa DataType && T.name === Tuple.name
         ps = Any[]
         for (i, p) in enumerate(T.parameters)
-            q = p isa Core.TypeofVararg ? abstract_rest(st, p, (key, i)) : abstract_place(st, p, (key, i)); q === nothing && return nothing
+            q = p isa Core.TypeofVararg ? abstract_rest(st, p, Inside(key, i)) : abstract_place(st, p, Inside(key, i)); q === nothing && return nothing
             push!(ps, q)
         end
         return Tuple{ps...}
@@ -2179,7 +2191,7 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         T = va ? Base.unwrapva(a) : widenconst(a)
         (isconcretetype(T) || names_a_type(T)) && continue
         (known_by_set(st, T) || is_box_type(T)) && continue
-        X = va ? abstract_rest(st, a, (atype, i)) : abstract_place(st, T, (atype, i))
+        X = va ? abstract_rest(st, a, Inside(atype, i)) : abstract_place(st, T, Inside(atype, i))
         X === nothing && return nothing, T
         (X === T || X === a) && continue
         out[i] = X
@@ -2239,7 +2251,7 @@ function settled_args(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @
             fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the module's own function: ", atype, " (a method takes a part of ", T, ")"))
             return nothing
         end
-        X = abstract_place(st, T, (atype, i))
+        X = abstract_place(st, T, Inside(atype, i))
         X === nothing && (fault!(st, sv, :notyet, fm, Msg("not yet: an own call at an abstract argument no stand-in stands under: ", T)); return nothing)
         X === T && continue
         out === argtypes && (out = copy(argtypes))
@@ -5992,14 +6004,19 @@ end
 # a method that leaves it to dispatch
 function net_residuals(r::BoundsReport)
     out = Any[]
+    seen = IdDict{Any,Method}()          # (a call read many times)
     for v in r.verdicts, c in v.record
         (c.kind in (:residual, :obligation) && !is_kwcall(v.method)) || continue
         F = (Base.unwrap_unionall(c.sig)::DataType).parameters[1]
         c.kind === :residual || (!Base.isdispatchtuple(c.sig) && !TW._names_set(c.sig) &&
             F isa DataType && is_julias(F.name.module)) || continue
+        get(seen, c.sig, nothing) === v.method && continue
+        seen[c.sig] = v.method
         pat = F isa DataType && isdefined(F, :instance) && F <: Function ? TW._generalize(c.sig) : nothing
-        pat === nothing || any(x -> x[1] === v.method && x[2] === F.instance && x[3] == pat, out) ||
-            push!(out, (v.method, F.instance, pat, string("Julia's `", F.instance, "` at ", TW._callform(c.sig))))
+        pat === nothing && continue
+        new = true          # (a loop: a closure that holds a type is a type of its own)
+        for x in out; x[1] === v.method && x[2] === F.instance && x[3] == pat && (new = false; break); end
+        new && push!(out, (v.method, F.instance, pat, string("Julia's `", F.instance, "` at ", TW._callform(c.sig))))
     end
     return out
 end
