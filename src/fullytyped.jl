@@ -238,8 +238,9 @@ struct _Calls
     callers::IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}
     calls::IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}
     methods::IdDict{Any,IdSet{Any}}
+    limited::IdSet{Any}                              # the instances named that got no code, a recursion above them limited
 end
-_Calls() = _Calls(IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}(), IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}(), IdDict{Any,IdSet{Any}}())
+_Calls() = _Calls(IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}(), IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}(), IdDict{Any,IdSet{Any}}(), IdSet{Any}())
 # those in the code that checks left for every program, and in the frames they inferred without giving them code: the session's first, then
 # those of each image loaded (`kept_store.jl`)
 const _KEPT_CALLS = _Calls[]
@@ -300,32 +301,35 @@ function _check_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt
     return out
 end
 # The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
-# callees it calls and those it inlined. An instance named that has no code (a caller read its answer at constants, and its code has ended
-# since) is inferred, with the check's `interp`: what is reached is what a check from nothing reaches
+# callees it calls and those it inlined. What is reached is what a check from nothing reaches: an instance whose answer such code took, and
+# whose own code has ended since or was another program's, is inferred again, with the check's `interp`. Whose answer was taken is named by
+# a code instance; an instance named alone gave none, and has no code from nothing either, nor has one that a recursion above it limited.
+# So this ends: what it infers names no answer without its code but a limited one's
 function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt, interp = nothing)
-    out, seen, work = Any[], IdSet{Any}(), Any[(mi, false)]
+    out, seen, work, gave = Any[], IdSet{Any}(), Any[(mi, false)], IdSet{Any}()
     while !isempty(work)
         (m, done) = pop!(work)::Tuple{Core.MethodInstance,Bool}
         cis = _check_codes(keep, m, world)
-        if isempty(cis) && interp !== nothing && !(m in seen) && m.def isa Method && !_is_membership_method(m.def)
+        if isempty(cis) && interp !== nothing && m in gave && !(m in seen) && !_limited_there(keep, m) && m.def isa Method && !_is_membership_method(m.def)
             cc(f, xs...) = Base.invoke_in_typeinf_world(f, xs...)
             cc(CC.typeinf_ext, cc(CC.interp_for_policy, interp, cc(CC.mi_policy_facts_at, m, true)), m, CC.SOURCE_MODE_NOT_REQUIRED)
             cis = _check_codes(keep, m, world)
         end
-        isempty(cis) && (push!(seen, m); continue)
+        isempty(cis) && (m in gave && push!(seen, m); continue)      # (one named alone may still be named by an answer)
         done && (append!(out, cis); continue)
         m in seen && continue
         push!(seen, m); push!(work, (m, true))
         for ci in Iterators.reverse(cis)
             isdefined(ci, :edges) || continue
             for e in Iterators.reverse((ci::Core.CodeInstance).edges)
-                e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+                e isa Core.CodeInstance && (e = CC.get_ci_mi(e); push!(gave, e))
                 e isa Core.MethodInstance && !(e in seen) && push!(work, (e, false))
             end
         end
     end
     return out
 end
+_limited_there(keep::CC.ClosedCheck, mi::Core.MethodInstance) = mi in keep.limited || any(c -> mi in c.limited, _KEPT_CALLS)
 # Whether code that was there hid a recursion whose types grow from the last question. Inference judges a call by the nearest frame
 # above it that is a recursion of the same method (compiler, `edge_matches_sv`), and limits the call where its types are more complex
 # than inference allows. Where the caller has its code already, inference does not meet the call. If the frame is the question's own,
@@ -485,7 +489,9 @@ function _leave!(calls::_Calls, keep::CC.ClosedCheck, world::UInt)
         mi = pop!(named)
         mi isa Core.CodeInstance && (mi = CC.get_ci_mi(mi))
         for edges in something(pop!(frames, mi, nothing), ())
-            isempty(_check_codes(keep, mi::Core.MethodInstance, world)) && (_add_calls!(calls, mi, edges::Vector{Any}); append!(named, edges))
+            isempty(_check_codes(keep, mi::Core.MethodInstance, world)) || continue
+            _add_calls!(calls, mi, edges::Vector{Any}); append!(named, edges)
+            mi in keep.limited && push!(calls.limited, mi)
         end
     end
     return nothing
