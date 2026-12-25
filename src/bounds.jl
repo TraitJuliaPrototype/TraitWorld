@@ -6180,6 +6180,24 @@ function record_reach!(M::Module, r::BoundsReport)
     return nothing
 end
 
+# The code of `M`'s methods made before its check passed (a member's check, the check's own questions of Julia's inference) holds the mode's question where
+# it leaves a call to run time (`fully_typed_fault`): it is ended, and made without it where it is next asked for.
+function end_asking_code!(M::Module)
+    world = Base.get_world_counter()
+    Base.visit(Core.methodtable) do m
+        (m isa Method && m.module === M && ccall(:jl_method_asks_at_run, Cint, (Any,), m) == 0) || return
+        for mi in Base.specializations(m)
+            ci = mi isa Core.MethodInstance && isdefined(mi, :cache) ? mi.cache : nothing
+            while ci isa Core.CodeInstance
+                e = CC.decode_effects(ci.ipo_purity_bits)
+                ci.owner === nothing && ci.max_world == typemax(UInt) && !(CC.is_nortsite(e) && CC.is_nodyncall(e)) && CC.closed_end_code!(ci, world)
+                ci = isdefined(ci, :next) ? ci.next : nothing
+            end
+        end
+    end
+    return nothing
+end
+
 # (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
 # in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
@@ -6219,6 +6237,9 @@ function check_at_end(M::Module, mode::Int)
     idle = last(assumed_places(r))
     isempty(idle) || @warn string(M, ": assumptions the check does not need (it settles the call): ", join(assumed_text.(idle), "; "))
     if passes(r)
+        # full typing is settled here: the code of the module's methods asks nothing when it runs (compiler §2.7)
+        ccall(:jl_set_module_checked, Cvoid, (Any,), M)
+        end_asking_code!(M)
         own, carried = given_of(r)
         all(iszero, own .+ carried) || @info string(M, ": fully typed; ", given_text(own, carried))
         return nothing
@@ -6237,7 +6258,10 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     r = TW._outside_the_image(() -> check_bounds(M; ms = again, root = TW._package_root(M), keep = K))
     K === nothing || kept_of(TW._package_root(M)) === nothing ||
         TW._outside_the_image(() -> mark_kept!(TW._package_root(M), K, r))
-    passes(r) && return nothing
+    if passes(r)
+        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any,), m)       # settled by this check, as the module's others by its own
+        return nothing
+    end
     record_refused!(M)
     (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || TW._mark_check!(M, false)
     if m.module !== M

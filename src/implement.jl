@@ -284,7 +284,7 @@ function _implement_one!(mod::Module, @nospecialize(X), @nospecialize(member), h
     _is_pattern(member) && _pending!(member, inst, how)
     _is_pattern(member) || _record_checks!(X, member, _records_at(X, member, X, how)...)
     push!(_IMPLEMENTED, (Base.unwrap_unionall(member).name, Base.unwrap_unionall(bare(X)).name))
-    _is_pattern(member) || Base.invokelatest(_compile_ahead!, inst, member)   # compiling ahead (traits §16)
+    _is_pattern(member) || Base.invokelatest(_compile_ahead!, inst, member, mod)   # compiling ahead (traits §16)
     _is_pattern(member) || _net_membership!(mod, inst, member)                # the second net (rule 19)
     return added
 end
@@ -782,6 +782,7 @@ function _module_end_hook(m::Module)
         # and any code at a stand-in the end's checks left in Julia's caches goes with them (traits §14.1; T-194)
         _runtime_site(_drop_standin_code!)
     end
+    haskey(_AHEAD_PENDING, m) && _runtime_site(_ahead_at_end!, m)
     return nothing
 end
 

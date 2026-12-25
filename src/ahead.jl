@@ -102,8 +102,18 @@ Compile ahead for a membership, while a package image is written (lowering §12)
 set, the instance a static call at `S` runs (compiler §6.2): compiled for `S`, or once at the set where
 the argument is `@nospecialize` (a forwarder's).
 """
-function _compile_ahead!(@nospecialize(inst), @nospecialize(S))
+function _compile_ahead!(@nospecialize(inst), @nospecialize(S), mod::Module)
     _ahead_on() || return 0
+    if _module_mode(mod) != 0
+        push!(get!(() -> Any[], _AHEAD_PENDING, mod), (inst, S))
+        return 0
+    end
+    return _compile_ahead_now!(inst, S)
+end
+# a module in a fully typed mode: at its end, after its check, for the code it compiles to depends on the verdict
+const _AHEAD_PENDING = IdDict{Module,Vector{Any}}()
+_ahead_at_end!(M::Module) = foreach(x -> _compile_ahead_now!(x[1], x[2]), pop!(_AHEAD_PENDING, M))
+function _compile_ahead_now!(@nospecialize(inst), @nospecialize(S))
     n = 0
     world = Base.get_world_counter()
     for (T, bit) in ahead_requests(inst, S)
