@@ -4690,7 +4690,8 @@ function note_frame!(me::CC.InferenceState, st::State)
     n = frame_notes(st, me)
     extra = nothing
     if at_forwarding(st, CC.frame_instance(me))
-        for info in me.stmt_info; CC.add_edges!(st.cands, info); end
+        # (its call at the box is the operation's, split over its members)
+        for info in me.stmt_info; CC.add_edges!(st.cands, info isa CC.SplitCallInfo ? info.info : info); end
         foreach(c -> push!(st.cands, c[2]), n.consts)
         empty!(n.consts)
         return nothing
