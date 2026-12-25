@@ -1031,6 +1031,8 @@ end
 
 "the kept answers per (member type, trait): `nothing` for a member that passed, else the error; `InProgress(task)` while a task checks it"
 const _CHECKED = IdDict{Any,Any}()
+"the world a failed check was made in: the failure answers for that world alone, since a later method or declaration can make the check pass (compiler §10.4)"
+const _FAILED_IN = IdDict{Any,UInt}()
 # Checks run on several threads at once (compiler §10.4: a check is the task's state): the table is read and written
 # under a lock held only for that, never across a check
 const _CHECKED_LOCK = ReentrantLock()
@@ -1042,10 +1044,11 @@ function _checked_get(@nospecialize(key))
         unlock(_CHECKED_LOCK)
     end
 end
-function _checked_set!(@nospecialize(key), @nospecialize(v))
+function _checked_set!(@nospecialize(key), @nospecialize(v), world::UInt)
     lock(_CHECKED_LOCK)
     try
         _CHECKED[key] = v
+        v === nothing || (_FAILED_IN[key] = world)
     finally
         unlock(_CHECKED_LOCK)
     end
@@ -1075,6 +1078,7 @@ function check_first_use(@nospecialize(T), @nospecialize(X))
     lock(_CHECKED_LOCK)
     r = try
         r0 = get(_CHECKED, key, missing)
+        r0 isa ImplementError && get(_FAILED_IN, key, UInt(0)) != Base.get_world_counter() && (r0 = missing)
         r0 === missing && (_CHECKED[key] = InProgress(me))    # this task checks it
         r0
     finally
@@ -1092,13 +1096,14 @@ function check_first_use(@nospecialize(T), @nospecialize(X))
         # and not kept, since the declaration may follow
         u = _undeclared_by_definition(T)
         u === nothing || (_checked_delete!(key); throw(u))
+        world = Base.get_world_counter()
         r = try
             _check_pattern_member(T, X)
         catch err
             _checked_delete!(key)
             rethrow()
         end
-        _checked_set!(key, r)
+        _checked_set!(key, r, world)
         # a checked member of a pattern joins its trait's candidates for the split (compiler §7.2)
         r === nothing && isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
     elseif r isa InProgress
@@ -1190,7 +1195,7 @@ function _restore_checked!(@nospecialize(T), @nospecialize(X))
     Tinst, how = r.inst, r.how
     _forget_records!(X, T)
     _record_checks!(X, T, _records_at(X, T, Tinst, how)...)
-    _checked_set!(key, nothing)
+    _checked_set!(key, nothing, UInt(0))
     isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
     return nothing
 end
