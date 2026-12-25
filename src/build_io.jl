@@ -28,13 +28,6 @@ end
     _built_property(key, @nospecialize(v), ::T) where {T} = v isa T ? v : _built_no_property(key, v, T)
     @noinline _built_no_property(key, @nospecialize(v), @nospecialize(T)) =
         throw(TypeError(:get, key isa Symbol ? string("property :", key) : "a property", T, v))
-    # The same where only `IO` is known of the stream: Base's two operations there, by declared signatures (traits §10.4)
-    _built_declared(f) = isdefined(typeof(f).name, :declared) ? getfield(typeof(f).name, :declared, :monotonic) : Core.svec()
-    setfield!(typeof(haskey).name, :declared, Core.svec(_built_declared(haskey)..., Core.svec(Tuple{typeof(haskey),IO,Any}, Bool, nothing, Base, :build_io, 0)), :release)
-    setfield!(typeof(get).name, :declared, Core.svec(_built_declared(get)..., Core.svec(Tuple{typeof(get),IO,Any,Type}, Type, nothing, Base, :build_io, 0),
-        $(let T = TypeVar(:T, Union{Number,AbstractString,AbstractChar,Symbol,Module,Tuple,NamedTuple})
-            Core.svec(UnionAll(T, Tuple{typeof(get),IO,Any,T}), T, nothing, Base, :build_io, 0)
-        end)), :release)
     # `io` with `:typeinfo => T`
     _built_typeinfo(io::IO, @nospecialize(T::Type)) = IOContext(io, ImmutableDict{Symbol,Any}(ioproperties(io), :typeinfo, T))
 
