@@ -759,8 +759,10 @@ function fixed_vars(st::State, ps, m::Method)
     end
     isempty(named) && return out
     call = Tuple{Any[i > 1 && isstandin(st, p) ? Any : p for (i, p) in enumerate(ps)]...}
-    ask_meet(st, call, m.sig) === Union{} && return out
+    # (the question is asked at the types under the bounds: one that names a stand-in is no question of another session)
+    ask_meet(st, holds_standin(st, call) ? first(generalize(st, call)) : call, m.sig) === Union{} && return out
     env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), call, m.sig)::Core.SimpleVector
+    env[1] === Union{} && return out
     for x in env[2]
         t isa UnionAll || break
         x isa Type && !Base.has_free_typevars(x) && t.var in named && push!(out, t.var => x)
@@ -4309,8 +4311,9 @@ function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @
     mark!(st, sv, :callable)
     row!(st, sv, :library, atype)
     st.marking = false
-    # (a callable struct whose type does not declare `Callable` is no value of the box)
-    ask_below(st, widenconst(f), Core.Callable) || fault!(st, sv, :nomethod, nothing, Msg("a value whose type is no member of `Callable` (`@implement Callable …` declares it) kept as one: ", widenconst(f)))
+    # (a callable struct whose type does not declare `Callable` is no value of the box; asked at the types under the bounds, as in `fixed_vars`)
+    F = widenconst(f)
+    ask_below(st, holds_standin(st, F) ? first(generalize(st, F)) : F, Core.Callable) || fault!(st, sv, :nomethod, nothing, Msg("a value whose type is no member of `Callable` (`@implement Callable …` declares it) kept as one: ", widenconst(f)))
     # (one signature after the other, as Julia asks the matches of a call: the frame of a call in progress reads as a recursion to the next)
     call = CC.Future{CC.CallMeta}()
     asked = CC.Future{CC.CallMeta}[]
