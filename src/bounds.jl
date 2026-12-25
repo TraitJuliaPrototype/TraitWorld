@@ -81,8 +81,9 @@ struct BoundsReport
     mod::Module
     verdicts::Vector{BoundsVerdict}
     seconds::Float64
+    surface::Vector{Any}        # at a module's end, the faults of its surface (rules 6, 8 and 12: `TraitWorld._surface_faults`)
 end
-passes(r::BoundsReport) = all(v -> v.verdict === :pass, r.verdicts)
+passes(r::BoundsReport) = isempty(r.surface) && all(v -> v.verdict === :pass, r.verdicts)
 
 # ------------------------------------------------------------------------------------------------------ the state
 
@@ -540,7 +541,22 @@ const LOOKUPS = Dict{Tuple{Int,Bool},IdDict{Any,Tuple{Any,UInt,Core.CodeInstance
 _anchor() = nothing
 const ANCHOR = Ref{Any}(nothing)
 anchor_mi() = (a = ANCHOR[]; a === nothing ? (ANCHOR[] = CC.specialize_method(only(methods(_anchor)), Tuple{typeof(_anchor)}, Core.svec())) : a)::Core.MethodInstance
+# A lookup's edge where its signature names an open set: an insertion looks for the edges it meets by the members there are
+# now, and a type may join later (`Vector{H}` before `H` is a member). So the edge is at each open set as any type.
+function sets_widened(@nospecialize(T))
+    has_open(T) || return T
+    T isa Union && return Union{Any[sets_widened(x) for x in Base.uniontypes(T)]...}
+    T isa Core.TypeofVararg && return isdefined(T, :N) ? Vararg{sets_widened(T.T), T.N} : Vararg{sets_widened(T.T)}
+    if T isa UnionAll
+        v = TypeVar(T.var.name, sets_widened(T.var.ub))
+        return UnionAll(v, sets_widened(T{v}))
+    end
+    T isa DataType || return T
+    T.name === Tuple.name && return Tuple{Any[sets_widened(x) for x in T.parameters]...}
+    return TW.istrait(T) ? Any : T
+end
 function validity(@nospecialize(sig), ms, world::UInt)
+    sig = sets_widened(sig)
     ci = Core.CodeInstance(anchor_mi(), LOOKUP_OWNER, Any, Any, nothing, nothing, Int32(0), world, typemax(UInt),
                            UInt32(0), nothing, nothing, Core.svec())
     ccall(:jl_method_table_add_backedge, Cvoid, (Any, Any), sig, ci)
@@ -1172,7 +1188,7 @@ end
 const COUNTS = 8
 function at_counts(st::State, @nospecialize(sig))
     u = Base.unwrap_unionall(sig)
-    u isa DataType || return Any[sig]
+    (u isa DataType && any_open_tuple(u)) || return Any[sig]      # (asked at every call: nearly none has one)
     ps = Any[u.parameters...]
     at(qs) = Base.rewrap_unionall(Tuple{qs...}, sig)
     # the call's own arguments, and an argument that is a tuple of an open number of elements
@@ -1187,6 +1203,13 @@ function at_counts(st::State, @nospecialize(sig))
 end
 open_tuple(@nospecialize(q)) = (u = Base.unwrap_unionall(q); u isa DataType && u.name === Tuple.name && !isempty(u.parameters) &&
     (v = u.parameters[end]; v isa Core.TypeofVararg && (!isdefined(v, :N) || v.N isa TypeVar)))
+function any_open_tuple(u::DataType)
+    open_tuple(u) && return true
+    for p in u.parameters
+        open_tuple(p) && return true
+    end
+    return false
+end
 tuple_of(@nospecialize(p)) = (p isa TypeVar && (p = p.ub); u = Base.unwrap_unionall(p); u isa DataType && u.name === Tuple.name ? u : nothing)
 # the elements of the open tuple `u` at each number the methods of the call `sig` tell apart; `part(m)`: where a method's signature states them
 function counts_apart(st::State, @nospecialize(sig), u::DataType, part)
@@ -5674,7 +5697,7 @@ passes, what each verdict rests on is added to it (`Kept`). `take`: the loaded p
 (`take_kept!`).
 """
 function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::Module = TW._package_root(M),
-                      keep = nothing, take::Bool = true)
+                      keep = nothing, take::Bool = true, at::Union{Nothing,TW.CheckSignature} = nothing)
     t0 = time()
     PROGRESS[] = get(ENV, "FTA2_PROGRESS", "") == "1"; TRACE[] = get(ENV, "FTA2_TRACE", "") == "1"
     # (the build's replacements of Base defined before the world is taken, as the present check reads them: the review
@@ -5695,7 +5718,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
         for m in ms
             m in checked && continue
             push!(checked, m)
-            for cs in check_signatures_of(m)
+            for cs in (at === nothing ? check_signatures_of(m) : (at,))
                 sig = cs.sig
                 if sig === nothing
                     push!(out, BoundsVerdict(m, nothing, :notyet,
@@ -5786,7 +5809,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
         empty!(st.marks); empty!(st.views); empty!(st.pass); empty!(st.cands)
         ccall(:jl_set_membership_query_world, UInt, (UInt,), mq)
     end
-    return BoundsReport(M, out, time() - t0)
+    return BoundsReport(M, out, time() - t0, Any[])
 end
 # **A method of a trait's operation at a type that is a member is held to the trait's contract where it is defined** (traits §5.10, §14.4; finding
 # 711), whoever declared the membership, one type's or a family's (`Vector{T}`, `Ring{T}`): the callers rest on the contract alone. The entry's
@@ -5956,9 +5979,9 @@ end
 function net_residuals(r::BoundsReport)
     out = Any[]
     for v in r.verdicts, c in v.record
+        (c.kind in (:residual, :obligation) && !is_kwcall(v.method)) || continue
         F = (Base.unwrap_unionall(c.sig)::DataType).parameters[1]
-        is_kwcall(v.method) && continue
-        c.kind === :residual || (c.kind === :obligation && !Base.isdispatchtuple(c.sig) && !TW._names_set(c.sig) &&
+        c.kind === :residual || (!Base.isdispatchtuple(c.sig) && !TW._names_set(c.sig) &&
             F isa DataType && is_julias(F.name.module)) || continue
         pat = F isa DataType && isdefined(F, :instance) && F <: Function ? TW._generalize(c.sig) : nothing
         pat === nothing || any(x -> x[1] === v.method && x[2] === F.instance && x[3] == pat, out) ||
@@ -5966,6 +5989,8 @@ function net_residuals(r::BoundsReport)
     end
     return out
 end
+# the faults of the entry `m` at the signature `cs`, which another package's types give it (the second net, rule 19)
+faults_at(m::Method, cs::TW.CheckSignature) = BoundsFault[f for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts for f in v.faults]
 const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
 read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
 discharged(m::Method) = passed(m.module) && read_by_check(m)
@@ -6641,7 +6666,8 @@ use_bounds() = ENGINE[] || ccall(:jl_generating_output, Cint, ()) != 0
 const BoundsCheckError = TW.BoundsCheckError
 function show_bounds_error(io::IO, r::BoundsReport)
     print(io, "BoundsCheckError: the bounds check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
-          " of ", length(r.verdicts), " methods")
+          " of ", length(r.verdicts), " methods", isempty(r.surface) ? "" : string(", and ", length(r.surface), " of its surface's declarations"))
+    foreach(f -> TW._show_surface_fault(io, f), r.surface)
     for v in r.verdicts, f in v.faults
         print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
     end
@@ -6792,7 +6818,11 @@ function check_at_end(M::Module, mode::Int)
     end
     K = Kept()
     r = try
-        TW._outside_the_image(() -> check_bounds(M; ms, keep = K))
+        TW._outside_the_image() do
+            r = check_bounds(M; ms, keep = K)
+            append!(r.surface, first(TW._surface_faults(_ -> nothing, M; own = true, rule5 = false)))
+            r
+        end
     finally
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end

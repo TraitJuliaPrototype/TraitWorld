@@ -218,19 +218,19 @@ struct DeclarationProposal
 end
 
 """
-    propose_declaration(m::Method; check = nothing) -> DeclarationProposal
+    propose_declaration(m::Method; found = nothing) -> DeclarationProposal
 
-The fix-it for rule 5: the result inferred at `m`'s check signature (or the one `check`, a `MethodCheck`, found), its
+The fix-it for rule 5: the result inferred at `m`'s check signature (or `found`, a check signature and the result there), its
 stand-ins mapped back to the method's variables and its boxes to their traits, written as the implicit declaration
 `f(…)::R` on the method. It proposes no result that is `Any`, an abstract type that is no trait, a union wider than
 four concrete parts or with an abstract one, or `Union{}` (the method only throws at its check signature: a symptom,
 not a declaration). It never applies the proposal.
 """
-function propose_declaration(m::Method; check::Union{Nothing,MethodCheck} = nothing)
-    cs = check_signature(m)
+function propose_declaration(m::Method; found = nothing)
+    cs = found === nothing ? check_signature(m) : found[1]::CheckSignature
     cs.sig === nothing && return DeclarationProposal(m, "", string("no check signature (", join(cs.unhandled, "; "), ")"), "")
-    rt = if check !== nothing && check.sig !== nothing
-        check.result
+    rt = if found !== nothing
+        found[2]
     else
         ct = try Base.code_typed_by_type(cs.sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
         length(ct) == 1 ? ct[1].second : Any
@@ -395,52 +395,14 @@ end
 
 # --- the report ----------------------------------------------------------------------------------------------------------
 
-"""
-    check_fully_typed(M::Module; methods = true) -> FullyTypedModuleReport
-
-The rules of a fully typed module, as a report: it refuses nothing. For any module, a plain one too.
-- **Rule 5:** each method of a function or type the package owns and exports or declares `public` lies in a declared
-  signature: by `@declare`, a trait's contract, its struct's definition (the typed default constructor), or the
-  implicit form (a written result over a rule 6 signature). Julia's untyped default constructor is exempt, and checked
-  at its callers. The fix-it proposes a declaration for each that has none (`propose_declaration`).
-- **Rule 6:** each declared signature of the package's functions, and each public method with a written result, is
-  built from concrete types, traits, types with a contract and `where` variables (`is_declared_type`).
-- **Rule 7** (`methods = true`): each entry (the public methods, the methods of other packages' functions) checked at
-  its check signature (`check_method`).
-- **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
-- **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
-"""
-function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false,
-                           residuals::Union{Nothing,Vector{Any}} = nothing, rule10::Union{Nothing,Vector{Method}} = nothing,
-                           reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
+# The faults of a module's surface (rules 5, 6, 8 and 12), and the methods exempt from rule 5. `found(m)`: what the check of the
+# entries found at `m`, its check signature and the result there, for the proposal (`nothing`: it was not checked).
+# (`rule5 = false`: the bounds engine's, which does not ask for a declared signature yet, finding 584)
+function _surface_faults(found, M::Module; own::Bool = false, rule5::Bool = true)
     faults = SurfaceFault[]
     exempt = String[]
-    haskey(_SURFACE, M) && (_SURFACE_CALLS[M] = Any[])   # the calls of this check (proposal 3)
-    mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
     public = _public_items(M)
-    pms = _package_methods(M)
-    # the entries, all in one closed check of a package (traits §14.3): the module's own and, unless `own`, its
-    # submodules'; each reading's result kept for rule 10 (traits §6.8)
-    entries = methods ? package_entries(M; own) : Method[]
-    rows = Any[]
-    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base, residuals,
-                                                               results = rows, tags = Any[m for m in entries], reach)
-    # rule 10 at the module's end (traits §6.8): the methods of declared functions defined in it, each judged against the
-    # declarations by the same walk; an entry's readings serve where it was checked at the meeting's check signature
-    if rule10 !== nothing && !isempty(rule10)
-        reqs = _result_requests(rule10)
-        prior = (IdDict{Method,Any}(m => m for m in entries), rows)
-        for v in _judge_results(reqs; prior, reach = _RULE10_REACH)
-            v.kind === :within && continue
-            m = v.method
-            msg = _verdict_message(v)
-            # once per definition: an erasing method's kept forms are one method as written
-            any(f -> f.rule == 10 && f.file === m.file && f.line == m.line && f.why == msg, faults) && continue
-            push!(faults, SurfaceFault(10, _callform(m.sig), msg, "", m.file, Int(m.line)))
-        end
-    end
-    bycheck = IdDict{Method,MethodCheck}(c.method => c for c in checks)
-    for (m, kind) in pms
+    for (m, kind) in _package_methods(M)
         own && m.module !== M && continue
         f = _function_of_method(m)
         if kind === :default
@@ -448,16 +410,16 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
             continue
         end
         kind === :public || continue
-        c = get(bycheck, m, nothing)
         by = _declared_by(m, f)
         # a written result over a signature that is not rule 6's declares nothing (refused at the definition in enforce
         # mode): a rule 6 fault, not a missing declaration
         by === nothing && _written_result(m) && !isempty(_signature_not_rule6(m.sig)) && (by = :implicit)
         if by === nothing
+            rule5 || continue
             why = String[]
             _written_result(m) || push!(why, "its result is not written")
             append!(why, _signature_not_rule6(m.sig))
-            p = propose_declaration(m; check = c)
+            p = propose_declaration(m; found = found(m))
             fix = isempty(p.text) ? string("no proposal: ", p.refused) :
                   string("write `", p.text, "` (proposed, not applied", isempty(p.note) ? "" : string("; ", p.note), ")")
             push!(faults, SurfaceFault(5, _callform(m.sig), string("no declared signature contains it: ", join(why, "; ")), fix, m.file, Int(m.line)))
@@ -484,24 +446,75 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
     # rule 8
     _field_faults!(faults, M, public)
     # rule 12
-    if mode !== :off && !_no_pirates(M)
+    if _module_mode(M) != 0 && !_no_pirates(M)
         push!(faults, SurfaceFault(12, string(M), "a module in a fully typed mode runs under `no_pirates`; this one declares `no_pirates = false`",
                                    "remove `no_pirates = false` from `@trait_module`", Symbol(""), 0))
     end
+    return faults, exempt
+end
+
+"""
+    check_fully_typed(M::Module; methods = true) -> FullyTypedModuleReport
+
+The rules of a fully typed module, as a report: it refuses nothing. For any module, a plain one too.
+- **Rule 5:** each method of a function or type the package owns and exports or declares `public` lies in a declared
+  signature: by `@declare`, a trait's contract, its struct's definition (the typed default constructor), or the
+  implicit form (a written result over a rule 6 signature). Julia's untyped default constructor is exempt, and checked
+  at its callers. The fix-it proposes a declaration for each that has none (`propose_declaration`).
+- **Rule 6:** each declared signature of the package's functions, and each public method with a written result, is
+  built from concrete types, traits, types with a contract and `where` variables (`is_declared_type`).
+- **Rule 7** (`methods = true`): each entry (the public methods, the methods of other packages' functions) checked at
+  its check signature (`check_method`).
+- **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
+- **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
+"""
+function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false,
+                           residuals::Union{Nothing,Vector{Any}} = nothing, rule10::Union{Nothing,Vector{Method}} = nothing,
+                           reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
+    faults = SurfaceFault[]
+    haskey(_SURFACE, M) && (_SURFACE_CALLS[M] = Any[])   # the calls of this check (proposal 3)
+    mode = (:off, :warn, :enforce)[_module_mode(M) + 1]
+    # the entries, all in one closed check of a package (traits §14.3): the module's own and, unless `own`, its
+    # submodules'; each reading's result kept for rule 10 (traits §6.8)
+    entries = methods ? package_entries(M; own) : Method[]
+    rows = Any[]
+    checks = isempty(entries) ? MethodCheck[] : _check_methods(entries; root = _package_root(M), strict_base, residuals,
+                                                               results = rows, tags = Any[m for m in entries], reach)
+    # rule 10 at the module's end (traits §6.8): the methods of declared functions defined in it, each judged against the
+    # declarations by the same walk; an entry's readings serve where it was checked at the meeting's check signature
+    if rule10 !== nothing && !isempty(rule10)
+        reqs = _result_requests(rule10)
+        prior = (IdDict{Method,Any}(m => m for m in entries), rows)
+        for v in _judge_results(reqs; prior, reach = _RULE10_REACH)
+            v.kind === :within && continue
+            m = v.method
+            msg = _verdict_message(v)
+            # once per definition: an erasing method's kept forms are one method as written
+            any(f -> f.rule == 10 && f.file === m.file && f.line == m.line && f.why == msg, faults) && continue
+            push!(faults, SurfaceFault(10, _callform(m.sig), msg, "", m.file, Int(m.line)))
+        end
+    end
+    bycheck = IdDict{Method,MethodCheck}(c.method => c for c in checks)
+    fs, exempt = _surface_faults(M; own) do m
+        c = get(bycheck, m, nothing)
+        c === nothing || c.sig === nothing ? nothing : (check_signature(m), c.result)
+    end
+    append!(faults, fs)
     _WALK_INTERP[] = nothing      # the walk's code at the stand-ins goes with the check
     methods && _drop_standin_code!()   # and any code at a stand-in a reading left in Julia's caches (traits §14.1; T-194)
     return FullyTypedModuleReport(M, mode, faults, checks, exempt)
 end
 
+function _show_surface_fault(io::IO, f::SurfaceFault)
+    print(io, "\n  rule ", f.rule, ": ", f.what, f.line > 0 ? string(" (", basename(string(f.file)), ":", f.line, ")") : "", ": ", f.why)
+    isempty(f.fix) || print(io, "\n      ", f.fix)
+end
 function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedModuleReport)
     nm = count(c -> !isfullytyped(c), r.methods)
     print(io, "check_fully_typed(", r.mod, "), mode ", r.mode, ": ", length(r.faults), " surface fault",
           length(r.faults) == 1 ? "" : "s", "; ", length(r.methods), " entr", length(r.methods) == 1 ? "y" : "ies",
           " checked at their check signatures, ", nm, " not fully typed there")
-    for f in r.faults
-        print(io, "\n  rule ", f.rule, ": ", f.what, f.line > 0 ? string(" (", basename(string(f.file)), ":", f.line, ")") : "", ": ", f.why)
-        isempty(f.fix) || print(io, "\n      ", f.fix)
-    end
+    foreach(f -> _show_surface_fault(io, f), r.faults)
     for c in r.methods
         isfullytyped(c) && isempty(c.rests_on) && continue
         print(io, "\n  rule 7: ", _callform(c.method.sig), c.sig === nothing ? string(": no check signature (", c.unhandled, ")") : "")

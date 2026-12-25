@@ -255,6 +255,14 @@ function check_added_behaviour(M::Module; memberships::Vector{Any} = Any[])
     # module is the program's own code there, so a "no method" its owner answers for is refused or reported
     for it in items
         sig = it[3].sig
+        # (a variable the package's types leave open is at its stand-in, whose memberships only the bounds check assumes)
+        @static if _BOUNDS_COMPILED
+            if Bounds.use_bounds() && ccall(:jl_has_standin_type, Cint, (Any, Cint), sig, 0) != 0
+                fs = StandInFault[StandInFault(0, x.kind, string(x.what, " (", basename(string(x.file)), ":", x.line, ")"), "") for x in Bounds.faults_at(it[2], it[3])]
+                isempty(fs) || push!(out, AddedBehaviour(it[1], it[5], it[2], sig, it[4], fs))
+                continue
+            end
+        end
         r = try fully_typed_by_type(sig; package = true) catch err
             push!(out, AddedBehaviour(it[1], it[5], it[2], sig, it[4], [StandInFault(0, :note, string("the check failed: ", first(sprint(showerror, err), 300)), "")]))
             continue
