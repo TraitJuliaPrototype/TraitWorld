@@ -208,6 +208,26 @@ function _lowered_statements(file::String)
 end
 const _LOWERED = Dict{String,Vector{Tuple{Module,Any,Any}}}(_BUILD_ERRORS => _lowered_statements(_BUILD_ERRORS), _BUILD_IO => _lowered_statements(_BUILD_IO))
 foreach(include_dependency, (_BUILD_ERRORS, _BUILD_IO))
+# The functions of Julia's these two files replace methods of, by name. A process that writes an image does not read the
+# build's Base (`_build_base`): the closed check there meets the session's methods of them, whose calls left to run time
+# (`show` of a type) are none in a build. So it has no answer for such a call, and refuses none (`_read_refusals`).
+const _REPLACED_NAMES = Set{Symbol}()
+for (_, ex, form) in Iterators.flatten(values(_LOWERED))
+    form === nothing && continue
+    name = Meta.isexpr(Base.unwrap_macrocalls(ex), :struct) ? nothing : _definition_name(ex)
+    name isa Expr && Meta.isexpr(name, :.) && (name = (name.args[2]::QuoteNode).value)
+    name isa Symbol && push!(_REPLACED_NAMES, name)
+end
+# whether the refused call `e` is in Julia's code below a method of one of them (no code of a package's between)
+function _in_replaced(e, parents)
+    ccall(:jl_generating_output, Cint, ()) != 0 || return false
+    for (mi, _) in _chain_places(e, parents)
+        m = mi isa Core.MethodInstance ? mi.def : nothing
+        (m isa Method && (Base.moduleroot(m.module) in (Base, Core) || _is_stdlib(m.module))) || return false
+        m.name in _REPLACED_NAMES && return true
+    end
+    return false
+end
 function _read_build_errors(file::String)
     st = _BUILD_BASE_STATE
     for (mod, ex, form) in _LOWERED[file]

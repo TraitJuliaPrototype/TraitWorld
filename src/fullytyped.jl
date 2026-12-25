@@ -346,6 +346,7 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
             continue
         end
         warn && continue                       # a call that only raises: the build accepts it
+        e isa V.CallMissing && _in_replaced(e, parents) && continue     # (where an image is written: a session answers)
         push!(refusals, e isa V.CallMissing ?
               string(e.desc, " from statement ", sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))) :
               sprint(show, e))

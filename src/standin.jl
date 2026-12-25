@@ -118,6 +118,8 @@ Rule 6: whether `T` is built from concrete types, traits, types with a contract 
 what the contract declares) and `where` variables, each parameter bound at every depth: `Vector{Any}`,
 `Vector{Real}` and `AbstractVector{T}` are not. A trait with an open parameter (`Vector{Column}`) counts: its parameter
 is an existential variable, which rule 7 checks at fresh stand-ins. A union of at most four such types counts.
+A struct's parameter that none of its fields mentions may be `Any` (a `Table{Any}` whose schema is not stated): the type
+is concrete, and no value read from it is of an unknown type.
 `top`: an argument's own type, where `Any` is an implicit variable (an untyped argument).
 """
 function is_declared_type(@nospecialize(T); top::Bool = false, depth::Int = 0)
@@ -139,7 +141,15 @@ function is_declared_type(@nospecialize(T); top::Bool = false, depth::Int = 0)
     (_istrait_type(T) || _has_contract(T) || T <: Core.Dynamic || is_standin(T)) && return true
     T <: Type && return all(p -> is_declared_type(p; depth = depth + 1), T.parameters)
     isabstracttype(T) && return false
-    return all(p -> is_declared_type(p; depth = depth + 1), T.parameters)
+    return all(i -> is_declared_type(T.parameters[i]; depth = depth + 1) || (T.parameters[i] === Any && _in_no_field(T, i)), eachindex(T.parameters))
+end
+# whether no field of the struct `T` mentions its parameter `i` (a type of Core's holds more than its fields say: `Memory{Any}`)
+function _in_no_field(T::DataType, i::Int)
+    (isstructtype(T) && T.name.module !== Core) || return false
+    u = Base.unwrap_unionall(T.name.wrapper)::DataType
+    v = u.parameters[i]
+    v isa TypeVar || return false
+    return !any(F -> Base.has_typevar(F, v), fieldtypes(u)) && !any(p -> p isa TypeVar && p !== v && Base.has_typevar(p.ub, v), u.parameters)
 end
 
 # --- the check signature ---------------------------------------------------------------------------------------------
