@@ -3,31 +3,11 @@
 # bounds_workload.jl). A workload asks for the report of `sum(::Vector{Any})`, a function of Base's that leaves calls to run
 # time in a session and in a build, and prints it (more reports made the image larger and a first report no faster). It
 # leaves nothing in the image but compiled code: the checks kept are dropped, and the table it fills restored.
+
+# the least program: its check compiles the check's own code (a larger one lengthens the library's precompilation and no session's first check
+# gains by it)
 module _CheckedProgram
-struct Entry
-    name::String
-    x::Base.FloatLike
-    f::Core.Callable
-end
-apply(f::Core.Callable{Tuple{Float64},Float64}, x::Float64) = f(x)
-label(x::Base.FloatLike) = string(x + x, " ", isnan(x))
-known(xs, i) = xs[i]
-function main(args::Vector{String})
-    es = Entry[]
-    for a in args
-        v = parse(Float64, a)
-        push!(es, Entry(a, v > 1 ? v : Float32(v), v > 2 ? sin : cos))
-    end
-    d = Dict{String,Vector{Float64}}()
-    for e in es
-        println(e.name, ": ", label(e.x), " ", (e.name, 1))
-        push!(get!(() -> Float64[], d, e.name), apply(e.f, 1.0))
-    end
-    for (k, v) in sort!(collect(d); by = first)
-        println(k, " ", v, " ", known(Any[v, 1], length(v)))
-    end
-    return try known([1, 2], length(args)) catch e; e isa BoundsError ? 0 : rethrow() end
-end
+main(args::Vector{String}) = length(args)
 end
 function _report_workload()
     saved = copy(_WRITTEN_SRC)
