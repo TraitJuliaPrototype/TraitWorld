@@ -670,10 +670,15 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
         while J isa UnionAll
             v = J.var
             v in counted(J) && (J = J{1}; continue)
-            (v.lb === Union{} && !Base.has_free_typevars(v.ub)) || return nothing
-            X = v.ub === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, v), v.ub)
+            # (a variable written without the bound that the struct states, `Rec{U,C} where C`: it has that bound)
+            stated = v.ub === Any ? TW._declared_bound(v, J.body) : nothing
+            ub = stated === nothing ? v.ub : stated
+            (v.lb === Union{} && !Base.has_free_typevars(ub)) || return nothing
+            # (a function kept before its signature is known, `f::Callable`: at a signature of its own, as an entry's is)
+            X = ub === Any ? TW.Opaque{TW._fresh_number()} :
+                ub === Tuple && TW._istrait_type(I) ? Tuple{TW.Opaque{TW._fresh_number()}} : narrow_to!(st, (S, v), ub)
             X === nothing && return nothing
-            X isa DataType && TW.is_standin(X) && !haskey(st.bound, X) && (st.bound[X] = v.ub)
+            X isa DataType && TW.is_standin(X) && !haskey(st.bound, X) && (st.bound[X] = ub)
             st.tabs.fresh[(X, :depth)] = d + 1
             J = try J{X} catch; return nothing end
         end
@@ -760,11 +765,17 @@ function place_type(m::Method, i::Int, fixed::Vector{Pair{TypeVar,Any}})
     p isa Core.TypeofVararg && return T
     return Base.rewrap_unionall(at_vars(p, fixed), m.sig)
 end
+# (a type replaced by some type under `bound`, one for each place it has)
+struct EachOne
+    bound::Any
+    vars::Vector{TypeVar}
+end
+one_of!(x::EachOne) = (v = TypeVar(:T, x.bound); push!(x.vars, v); v)
 # the type `T` with each stand-in replaced as `sub` says, at any depth
 # (no cut-off that keeps a stand-in: past `CUT`, or a part it cannot rewrite, it raises, and the arm is not yet)
 function substitute(@nospecialize(T), sub::IdDict{Any,Any}, depth::Int = 0)
     depth > CUT && error("a type past the substitution's limit")
-    T isa Type && haskey(sub, T) && return sub[T]
+    T isa Type && haskey(sub, T) && return (x = sub[T]; x isa EachOne ? one_of!(x) : x)
     if T isa Union
         return Union{Any[substitute(x, sub, depth + 1) for x in Base.uniontypes(T)]...}
     elseif T isa UnionAll
@@ -1111,6 +1122,9 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
     length(G) > 1 && row!(st, sv, :own_split, sig)
     read && foreach(mm -> read_arm!(st, mm), ms)
     isempty(ms) && return res
+    # (each arm is read at the part of the call its method takes, and together they take all of it: to Julia's inference, which else asks
+    # for a record of what a method leaves out and reads none, each covers its own)
+    covers_bound(G) && (ms = Any[Core.MethodMatch(x.spec_types, x.sparams, x.method, true) for x in ms])
     return MethodLookupResult(ms, res === nothing ? CC.WorldRange() : res.valid_worlds, false, nothing)
 end
 
@@ -1313,17 +1327,24 @@ end
 # only. There no constant is known (`State.sampled`).
 # `nothing` where the types say all. A lattice element that is about the caller's slots (`Conditional`, `MustAlias`) means
 # nothing in the callee: it is the value it has there (`x isa Float64` that no run fulfils is `false`), or its type.
+# (but a name, a `Symbol`, which no count gives, at a call that is given no tuple: `x.n` of a struct is the field's type there too)
+function known_names(st::State, argtypes::Vector{Any})
+    out = Any[(a = value_of(a); a isa Core.TypeofVararg || a isa Const && a.val isa Symbol ? a : widenconst(a)) for a in argtypes]
+    any(a -> a isa Const, out) && !any(a -> a isa Core.TypeofVararg || holds_tuple(widenconst(a)), out) || return nothing
+    return out
+end
+holds_tuple(@nospecialize(t)) = !(t isa DataType) || t <: Tuple || any(p -> p isa Type && holds_tuple(p), t.parameters)
 informs(@nospecialize(a)) = a isa Core.PartialStruct || (a isa Const && !(a.val isa Type) && !Base.issingletontype(typeof(a.val)))
 value_of(@nospecialize(a)) = a isa Core.TypeofVararg ? a : CC.widenslotwrapper(CC.ignorelimited(a))
 as_known(@nospecialize(a)) = (a = value_of(a); a isa Core.TypeofVararg || informs(a) ? a : widenconst(a))
 function known_args(st::State, argtypes::Vector{Any})
-    st.sampled && return nothing
+    st.sampled && return known_names(st, argtypes)
     out = Any[as_known(a) for a in argtypes]
     return any(informs, out) ? out : nothing
 end
 # the same at a generalization: an argument that holds a stand-in is its generalized type
 function known_args(st::State, @nospecialize(gen), argtypes::Vector{Any})
-    st.sampled && return nothing
+    st.sampled && (argtypes = known_names(st, argtypes); argtypes === nothing && return nothing)
     argtypes = Any[value_of(a) for a in argtypes]
     any(informs, argtypes) || return nothing
     ps = (Base.unwrap_unionall(gen)::DataType).parameters
@@ -1798,6 +1819,13 @@ function CC.abstract_apply(interp::BoundsInterp, argtypes::Vector{Any}, si::CC.S
     end
     return @invoke CC.abstract_apply(interp::AbstractInterpreter, argtypes, si, sv)
 end
+# A call of the module's own function that Julia's inference gave up on names no method: nothing of it was read.
+was_read(call::CC.Future, interp::BoundsInterp, st::State, sv, fm, @nospecialize(at)) = CC.Future{CC.CallMeta}(call, interp, sv) do call, interp, sv
+    call.info isa CC.NoCallInfo && call.rt === Any || return call
+    st.sv = sv
+    fault!(st, sv, :notyet, fm, Msg("not yet: a call of the module's own that inference did not read: ", at))
+    return call
+end
 # The module's own function is read wherever it is called: a call whose result is not used is read as one whose result is
 # (Julia's inference passes over a call whose types grow where nothing uses its result), and a method that inference gave no
 # frame (a generator that raised), or read at wider types than the call's (a recursion whose types grow, which it stops
@@ -2048,6 +2076,36 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     return changed ? out : argtypes, nothing
 end
 
+# Whether every method that may take the call takes its argument `i` in a kept form alone (a definition with a trait argument: its
+# methods at the box and the wrapper, and the forwarder that boxes any other member): then the value is read at the box
+function at_kept(st::State, @nospecialize(atype), i::Int)
+    ms = matches(ask_lookup(st, atype, 60))
+    ms isa Vector && !isempty(ms) || return false
+    return all(ms) do mm
+        m = (mm::Core.MethodMatch).method
+        is_forwarder(m) && return true
+        ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
+        p = i <= length(ps) ? Base.unwrapva(ps[i]) : Any
+        p isa Union && all(x -> (u = Base.unwrap_unionall(x); u isa DataType && (u.name === DYNAMIC || u.name === COMPILED)), Base.uniontypes(p))
+    end
+end
+# A value known by a trait at the code's variables (`x::Tr{U}`, an item of a `Vector{Tr{U}}`) at a call of the module's own: some member,
+# read at a fresh stand-in under the trait, one for each place (two such values are of two types)
+function members_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
+    out = argtypes
+    for i in 2:length(argtypes)
+        a = argtypes[i]
+        (a isa Const || a isa Core.TypeofVararg) && continue
+        T = widenconst(a)
+        (T isa DataType && isabstracttype(T) && TW._istrait_type(T) && holds_standin(st, T)) || continue
+        X = at_kept(st, atype, i) ? Core.Dynamic{T} : narrow_to!(st, (:place, (atype, i)), T)
+        X === nothing && continue
+        out === argtypes && (out = copy(argtypes))
+        out[i] = X
+    end
+    return out
+end
+
 # ------------------------------------------------------------------------- what a call asks (one rule for every way)
 
 # **What a checked package runs is either read by its check or asks an obligation of its owner; nothing runs that is
@@ -2184,10 +2242,14 @@ function _given!(out::Vector{Any}, st::State, @nospecialize(t), d::Int)
         return
     end
     isstandin(st, t) && !isempty(TW._signatures_of(Base.unwrap_unionall(st.bound[t]))) && (push!(out, t); return)
-    if !is_julias(t.name.module) && (t <: Function || (isconcretetype(t) && !isstandin(st, t) && callable(st, t)))
-        push!(out, t)
+    code = !is_julias(t.name.module) && (t <: Function || (isconcretetype(t) && !isstandin(st, t) && callable(st, t)))
+    code && push!(out, t)
+    # (a package's struct that is not callable, `Event{F <: Callable{A,R}}`, gives none that it keeps under a trait: only the package's
+    # own methods call it, each read at the trait; `Dynamic{Callable{A,R}}` in that place gives none either)
+    keeps = !code && !is_julias(t.name.module) && isconcretetype(t) && !isstandin(st, t)
+    for q in t.parameters
+        keeps && isstandin(st, q) || _given!(out, st, q, d + 1)
     end
-    for q in t.parameters; _given!(out, st, q, d + 1); end
     return
 end
 callable(st::State, @nospecialize(t)) = (ms = matches(ask_lookup(st, Tuple{t, Vararg{Any}}, 60)); !(ms isa Vector && isempty(ms)))
@@ -2624,6 +2686,10 @@ function closed_over(call::CC.Future, interp::BoundsInterp, st::State, sv, given
             return nothing
         end
         foreach(var!, mine)
+        # (a value known by its trait, read at the box: what it is in the result is some type under the trait)
+        for (a, b) in zip(given, opened)
+            a === b || !is_box(b) || (sub[b] = EachOne(widenconst(a), vs))
+        end
         t = widenconst(call.rt)
         T = substitute(t, sub)
         T === t && return call
@@ -2811,7 +2877,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :own)
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
-        open && return dflt(arginfo, atype, read_si(si))
+        own_read(ai, @nospecialize(at)) = was_read(dflt(ai, at, read_si(si)), interp, st, sv, fm, at)
+        if open
+            newargs = members_args(st, argtypes, atype)
+            newargs === argtypes && return own_read(arginfo, atype)
+            foreach(t -> trip_collect!(st, t, st.tabs.placed), newargs)
+            return closed_over(own_read(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs)), interp, st, sv, argtypes, newargs)
+        end
         # a call left to dispatch at the module's own function (the review of the new engine, B): at an argument that is
         # neither open nor concrete (and no value known by its set, which a program's build branches over), Julia
         # dispatches at run time among the methods that may take it; the call is settled only where each split of its
@@ -2821,21 +2893,21 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             if !settled(st, atype)
                 fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the module's own function: ", atype,
                                                   " (one method that covers each split of its unions settles it)"))
-                return dflt(arginfo, atype, read_si(si))
+                return own_read(arginfo, atype)
             end
             # settled: each abstract place read at a fresh stand-in under its type (open issue 325)
             any(a -> a isa Core.TypeofVararg, argtypes) &&
-                (fault!(st, sv, :notyet, fm, Msg("not yet: an own call at a vararg of an abstract type: ", atype)); return dflt(arginfo, atype, read_si(si)))
+                (fault!(st, sv, :notyet, fm, Msg("not yet: an own call at a vararg of an abstract type: ", atype)); return own_read(arginfo, atype))
             newargs, why = abstract_args(st, argtypes, atype)
             if newargs === nothing
                 fault!(st, sv, :notyet, fm, Msg("not yet: an own call at an abstract argument no stand-in stands under: ", why))
-                return dflt(arginfo, atype, read_si(si))
+                return own_read(arginfo, atype)
             end
-            newargs === argtypes && return dflt(arginfo, atype, read_si(si))
+            newargs === argtypes && return own_read(arginfo, atype)
             # (the stand-ins this rule makes, kept: a result at no stand-in may hold them, and the tripwire reads past them)
             # (and what it returns names them no more: two such calls are at two types)
             foreach(t -> trip_collect!(st, t, st.tabs.placed), newargs)
-            return closed_over(dflt(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs), read_si(si)), interp, st, sv, argtypes, newargs)
+            return closed_over(own_read(CC.ArgInfo(nothing, newargs), CC.argtypes_to_type(newargs)), interp, st, sv, argtypes, newargs)
         end
         # at concrete types a call no method takes raises
         if any(a -> !(a isa Core.TypeofVararg) && (known_by_set(st, a) || is_box(a)), argtypes[2:end])
@@ -2843,7 +2915,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         else
             some_method(st, atype) || fault!(st, sv, :nomethod, fm, Msg("no method takes the call: ", atype))
         end
-        return dflt(arginfo, atype, read_si(si))
+        return own_read(arginfo, atype)
     end
     # another package's function given code its signature states the calls of
     stated = other_package(st, fm) && !isop ? stated_code(st, kft, ft, atype, argtypes, open) : nothing
