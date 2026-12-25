@@ -759,8 +759,8 @@ function fixed_vars(st::State, ps, m::Method)
     end
     isempty(named) && return out
     call = Tuple{Any[i > 1 && isstandin(st, p) ? Any : p for (i, p) in enumerate(ps)]...}
+    ask_meet(st, call, m.sig) === Union{} && return out
     env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), call, m.sig)::Core.SimpleVector
-    env[1] === Union{} && return out
     for x in env[2]
         t isa UnionAll || break
         x isa Type && !Base.has_free_typevars(x) && t.var in named && push!(out, t.var => x)
@@ -2263,7 +2263,7 @@ function member_test(st::State, sv, @nospecialize(f), argtypes::Vector{Any}, far
         return c === nothing ? Bool : c
     elseif f === (<:)
         (a isa Const && b isa Const && a.val isa Type && b.val isa Type && (names_box(a.val) || names_box(b.val))) || return nothing
-        return !names_box(b.val) && (a.val <: b.val || ask_below(st, as_member(st, a.val), b.val)) ? Const(true) : Bool
+        return !names_box(b.val) && (ask_below(st, a.val, b.val) || ask_below(st, as_member(st, a.val), b.val)) ? Const(true) : Bool
     end
     return nothing
 end
