@@ -10,8 +10,9 @@
 
 const _LEFT = Core.CodeInstance[]                    # what the session's checks left, in the order it was made
 const _LIST_LOADED = Ref{Any}(nothing)               # (the list's key, its packages, its image's size, whether that holds the whole list) of the last image loaded
+const _NONE_WRITTEN = IdSet{Any}()                   # those of `_KEPT_FOR_NONE` that the images loaded name
 const _MODULES_SEEN = Ref(0)                         # how many modules were loaded when the lists were last looked at
-const _CHECKS_FORMAT = "checks 2"
+const _CHECKS_FORMAT = "checks 3"
 
 function _keeps_checks()
     o = Base.JLOptions()
@@ -72,6 +73,8 @@ end
 function _take_calls!(@nospecialize(m))
     isempty(_KEPT_CALLS) && push!(_KEPT_CALLS, _Calls())
     Base.invokelatest(isdefined, m, :__calls) && push!(_KEPT_CALLS, Base.invokelatest(getglobal, m, :__calls)::_Calls)
+    Base.invokelatest(isdefined, m, :__none) && union!(_NONE_WRITTEN, Base.invokelatest(getglobal, m, :__none)::Vector{Any})
+    union!(_KEPT_FOR_NONE, _NONE_WRITTEN)
     return nothing
 end
 
@@ -117,7 +120,7 @@ function _save_left()
         _keeps_checks() || return nothing
         roots, mods = _left_roots(_LEFT)
         loaded = _LIST_LOADED[]
-        isempty(roots) && (loaded === nothing || loaded[4]) && return nothing
+        isempty(roots) && (loaded === nothing || loaded[4] && issubset(_KEPT_FOR_NONE, _NONE_WRITTEN)) && return nothing
         if loaded !== nothing
             union!(mods, Module[Base.loaded_modules[id] for id in loaded[2]])
         end
@@ -136,6 +139,12 @@ function _save_left()
         for ci in roots
             text = _typetext(CC.get_ci_mi(ci).specTypes, texts)
             text in have || push!(lines, string(1000 * Float64(reinterpret(Float16, ci.time_infer_total)), "\t", text))
+        end
+        # (what is kept for none is never cut from the list)
+        for mi in _KEPT_FOR_NONE
+            m = copy(mods); (_named_modules!(m, mi) && length(m) == length(mods)) || continue
+            text = string("none ", _typetext(mi.specTypes, texts))
+            text in have || push!(lines, string("Inf\t", text))
         end
         written = loaded !== nothing && loaded[1] == key ? loaded[4] : isfile(joinpath(dir, string(_Images.buildsname(key, pkgs), ".ji")))
         isempty(lines) && written && return nothing
@@ -179,9 +188,10 @@ function _write_left((dir, key, pending)::Vector{String})
 end
 # the image's module: the signatures, then the one check of them all
 _left_source(name::String, pkgs::Vector{Base.PkgId}, sigs::Vector{String}) =
-    _Images.entry_source(name, pkgs, String[[string("TraitWorld._left_again(", s, ")") for s in sigs]; "TraitWorld._check_left(@__MODULE__)"])
+    _Images.entry_source(name, pkgs, String[[startswith(s, "none ") ? string("TraitWorld._left_none(", chopprefix(s, "none "), ")") : string("TraitWorld._left_again(", s, ")") for s in sigs]; "TraitWorld._check_left(@__MODULE__)"])
 const _LEFT_AGAIN = Any[]
 _left_again(@nospecialize(sig)) = (push!(_LEFT_AGAIN, sig); true)
+_left_none(@nospecialize(sig)) = (union!(_KEPT_FOR_NONE, _instances(Any[sig], Base.get_world_counter())); true)
 # A check of no program: the code of the signatures and what it reaches, beside the start of a program, by a program's rules. What
 # holds for every program goes to the image being written, with its calls (`__calls`); the rest ends with the check
 function _check_left(image::Module)
@@ -194,7 +204,7 @@ function _check_left(image::Module)
         _hidden_recursion(keep, IdSet{Any}(), world) && error("code kept in an image hid a recursion from what this one is to keep")
         calls = _Calls()
         _leave!(calls, keep, world)
-        Core.eval(image, :(const __calls = $calls))
+        Core.eval(image, :(const __calls = $calls; const __none = $(collect(Any, _KEPT_FOR_NONE))))
         println(stderr, length(sigs), " signatures checked, ", length(keep.made), " instances kept")
     finally
         _in_compiler(CC.closed_drop!, world, keep, world)
