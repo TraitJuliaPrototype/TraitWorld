@@ -213,6 +213,12 @@ function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
             return vv.standin = S
         end
     end
+    # (an intersection's members too are traits at some parameters: `All{Src, Named{Symbol}}` is read at `All{Src{U}, Named{Symbol}}`,
+    # whose box is a member of it)
+    if Xc isa DataType && Xc.name === Base.unwrap_unionall(Core.All).name && any(c -> c isa UnionAll, _components(Xc))
+        cs = Any[_close_trait!(b, c, vv.name) for c in _components(Xc)]
+        any(isnothing, cs) || (Xc = Core.All{Tuple{cs...}})
+    end
     return vv.standin = Core.Dynamic{Xc}
 end
 
@@ -285,6 +291,8 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
                                    Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)) :      # (as `Vector{T}` with `T <: X`)
               ub === Any ? _newvar!(b, "$(v.name) of $label", :open, Any).standin :
+              # (a family as a bound, `AbstractVector{<:AbstractVector{<:Integer}}`: an argument built from it, as in the `where`)
+              ub isa UnionAll && !_has_free(ub) ? _check_arg!(b, ub, "$(v.name) of $label", depth + 1) :
               (ub isa Type && isabstracttype(ub) && !_has_free(ub)) ? _newvar!(b, "$(v.name) of $label", :under, ub).standin :
               ub
         q = val === nothing ? nothing : try p{val} catch; nothing end

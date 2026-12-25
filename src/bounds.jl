@@ -2593,7 +2593,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         foreach(q -> append!(given, given_code(st, q)), kft.parameters)     # (`(f ∘ g)(x)`)
     end
     # (a field's read by Julia's own `getproperty` gives what the value holds, in a box too, and keeps nothing)
-    (isempty(given) || (kft === typeof(getproperty) && all(julias_code, ms))) && return nothing
+    (isempty(given) || names_only(kft) || (kft === typeof(getproperty) && all(julias_code, ms))) && return nothing
     if !julias
         # another package's function given code: its own check read it at its declared types, which say how it calls what it
         # is given, not whose code that is
@@ -4202,7 +4202,11 @@ function julias_own(st::State, sv, @nospecialize(kft), argtypes::Vector{Any})
     return !any(a -> hides_code(widenconst(a isa Core.TypeofVararg ? Base.unwrapva(a) : a), types), argtypes)
 end
 # the first of the functions, types and callable values a call gives its callee, or `nothing`
+# (an exception of Julia's keeps a function to name it, `throw(MethodError(f, args))`: no code of Julia's calls it, and a call the
+# module makes of what it reads there is left to dispatch)
+names_only(@nospecialize(kft)) = kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && X <: Exception && is_julias(X.name.module))
 function first_given(st::State, @nospecialize(kft), argtypes::Vector{Any})
+    names_only(kft) && return nothing
     for a in argtypes[2:end]
         a isa Core.TypeofVararg && (a = Base.unwrapva(a))
         g = given_code(st, widenconst(a))
@@ -5121,7 +5125,7 @@ tested(slot, @nospecialize(then), @nospecialize(other)) =
 function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c), field_only::Bool = false)
     T = c isa Const ? c.val : (t = widenconst(c); t isa DataType && t.name === Type.body.name ? t.parameters[1] : nothing)
     T isa Type || return nothing
-    holds_standin(st, T) && return own_branch(st, sv, farg, x, T, field_only)
+    holds_standin(st, T) && return TW._istrait_type(T) ? member_branch(st, sv, farg, x, T) : own_branch(st, sv, farg, x, T, field_only)
     return c isa Const ? test_branch(st, sv, farg, x, T, field_only) : nothing
 end
 # A test against a variable's own type, `x isa T ? x : convert(T, x)`, which each store of Julia's makes: what passes is a `T`, though the
@@ -5138,6 +5142,13 @@ function own_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     end
     other === Union{} && return nothing
     return tested(slot, T, other)
+end
+# A test of an open value against a trait at a variable of the method, `cb isa Callback{U}`: what passes is a member, as after the assertion
+function member_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(T))
+    slot, xt = CC.ssa_def_slot(farg, sv), widenconst(x)
+    (slot isa Core.SlotNumber && isstandin(st, xt)) || return nothing
+    S = asserted(st, xt, T)
+    return S === T ? nothing : tested(slot, S, xt)
 end
 egal_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospecialize(c), field_only::Bool = false) =
     singleton_const(c) && !holds_standin(st, typeof(c.val)) ? test_branch(st, sv, farg, x, typeof(c.val), field_only) : nothing
