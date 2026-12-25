@@ -2686,6 +2686,27 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             v isa TW.NoEquation || (mark!(st, sv, :machinery); row!(st, sv, :library, atype); return done(Const(v), Union{}))
         end
     end
+    # a declared field of a box, by its name (`x.u` at `x::View{U,T}`): read and written as the trait declares it, in the
+    # trait's parameters, whatever they are (the box's own methods ask the declaration of them, `_field_type_at`). A name the
+    # trait does not declare, and a write to a constant field, raise at the box, and a member may take them: no raise on purpose
+    if (kft === typeof(getproperty) && length(argtypes) == 3 || kft === typeof(setproperty!) && length(argtypes) == 4) &&
+       argtypes[3] isa Const && argtypes[3].val isa Symbol && is_box_type(widenconst(argtypes[2]))
+        X, s = widenconst(argtypes[2]).parameters[1], argtypes[3].val
+        T = TW._field_type_at(X, s)
+        isconst = T !== nothing && kft === typeof(setproperty!) && TW._const_at(X, s)
+        if (T === nothing || isconst) && own_frame(st, sv)
+            mark!(st, sv, :declared)
+            fault!(st, sv, :nomethod, fm, Msg("the field `", s, "` is ", isconst ? "declared @const by " : "no declared field of ", X))
+            row!(st, sv, :fault, atype)
+            return done(Union{})
+        elseif T !== nothing && !isconst && open
+            mark!(st, sv, :declared)
+            row!(st, sv, :declared, atype)
+            (kft === typeof(getproperty) || ask_below(st, widenconst(argtypes[4]), T)) && return done(kft === typeof(getproperty) ? T : argtypes[4])
+            return CC.abstract_call_gf_by_type(interp, convert, CC.ArgInfo(nothing, Any[Const(convert), Const(T), argtypes[4]]), si,
+                                               Tuple{typeof(convert), Type{T}, widenconst(argtypes[4])}, sv, max_methods)
+        end
+    end
     # an operation's call at a value typed by its set is typed by the contract (the box forwards it, lowering §2; a
     # stand-in under the trait is a member): asked before the box's forwarder, which is never read for it, and before the
     # module's own methods, each of which is an entry (or a member's method, held to the contract) where the trait is the module's
@@ -3182,9 +3203,12 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
         if A !== nothing
             A === p || (at = substitute(atype, IdDict{Any,Any}(p => A)); p = A)
         else
-            (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && other_package(st, p.name.module)) || continue
-            asked!(st, :passed, TW._package_root(p.name.module))
-            passed(p.name.module) || continue
+            (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && !is_julias(p.name.module)) || continue
+            # (a member's operations are held to the contract by its owner's check: another package's that has passed, or this one)
+            if !within(p.name.module, st.root)
+                asked!(st, :passed, TW._package_root(p.name.module))
+                passed(p.name.module) || continue
+            end
         end
         fr = fn_module(kft)
         for (X, m) in memberships(st, p)
@@ -5532,16 +5556,23 @@ function check_signature_of(m::Method)
     F, ms = ps[1], (Base.unwrap_unionall(m.sig)::DataType).parameters
     r = findfirst(is_box_type, ps)
     es = Any[]
+    given = Int[]                       # (the places the operation itself types by a box)
     r === nothing || CC.operation_entries!(es, F, ps[r].parameters[1], 0)
     for e in es
         S = Base.unwrap_unionall((e::Core.SimpleVector)[2])
         S isa DataType && length(S.parameters) == length(ps) || continue
+        # (the operation's types in the trait's parameters, `u::Vector{T}` of `X{T}`: at the member's)
+        X, Y = S.parameters[r], ps[r].parameters[1]
+        named = X isa DataType && Y isa DataType && X.name === Y.name && length(X.parameters) == length(Y.parameters) ?
+            Pair{TypeVar,Any}[v => y for (v, y) in zip(X.parameters, Y.parameters) if v isa TypeVar] : Pair{TypeVar,Any}[]
         for i in 2:length(ps)
-            i != r && ms[i] === Any && S.parameters[i] isa Type && !Base.has_free_typevars(S.parameters[i]) && (ps[i] = S.parameters[i])
+            i != r && ms[i] === Any && S.parameters[i] isa Type || continue
+            t = at_vars(S.parameters[i], named)
+            t isa Type && !Base.has_free_typevars(t) && (ps[i] = t; is_box_type(t) && push!(given, i))
         end
     end
     for i in 2:length(ps)
-        is_box_type(ps[i]) || continue
+        is_box_type(ps[i]) && !(i in given) || continue
         k = length(cs.vars) + 1
         T = TW.opaque_under(ps[i].parameters[1], k)
         T === nothing && continue

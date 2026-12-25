@@ -361,12 +361,11 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
         end
         return nothing
     end
-    # The bound of `v`, with the variables it names at their values. Where `v` is bounded by a family written bare and is a
-    # parameter of a type whose own bound there says more, the part of the family under that bound: `W{T,A}` with `A<:Vector`
-    # is a type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
+    # The bound of `v`, with the variables it names at their values, and within what the types it is a parameter of state
+    # of it: `f(x::N{L}) where {L}` takes no `L` outside `struct N{L <: Shape}`'s bound, and `W{T,A}` with `A<:Vector` is a
+    # type only where `A<:Vector{T}`, as `struct W{T, A<:AbstractVector{T}}` says
     function implied(v::TypeVar)
         ub = substituted(_upper(v))
-        ub isa UnionAll || return ub
         for p in ps
             d = _declared_bound(v, p)
             d === nothing && continue
@@ -376,9 +375,9 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
                 failed && return ub
             end
             d = substituted(d)
-            _has_free(d) && continue
-            t = typeintersect(ub, d)
-            t === Union{} || return t
+            (_has_free(d) || ub <: d) && continue
+            t = d <: ub ? d : typeintersect(ub, d)
+            t === Union{} || (ub = t)
         end
         return ub
     end
