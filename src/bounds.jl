@@ -650,7 +650,8 @@ matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
 # narrowing would make the pass at a recursive call never end; one per type alone would make two variables one); else
 # nothing (not yet). The fresh stand-in's bound is `I`, registered in the world's tables.
 # An abstract type with variables (`AbstractVector`, `AbstractArray{T,1} where T`) is first made a type without them,
-# each variable a fresh stand-in under its bound, kept with the narrowing.
+# each variable a fresh stand-in under its bound, kept with the narrowing; so is a struct's family (`Wrap{T} where T`). (Not one
+# with a variable that counts, `NTuple{N,T}`: no stand-in is a number.)
 function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
     I === Union{} && return Union{}
     isconcretetype(I) && return I
@@ -658,18 +659,27 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
     # (under an intersection with its own bound no stand-in stands, traits T-200: the stand-in itself, which is wider)
     haskey(st.bound, S) && (J = Base.unwrap_unionall(I); J isa DataType && J.name === ALL_NAME) && ask_below(st, I, bound_of(st, S)) && return S
     return get!(st.tabs.fresh, (S, I)) do
-        J = I
+        # (`f(x::Wrap) = f(x.x)` opens a type inside a type without end: from the fifth on, no answer)
+        J, d = I, get(st.tabs.fresh, (S, :depth), 0)::Int
+        d > 4 && J isa UnionAll && return nothing
+        counts = Set{TypeVar}()
+        J isa UnionAll && TW._countvars!(counts, J)
         while J isa UnionAll
             v = J.var
+            v in counts && return nothing
             (v.lb === Union{} && !Base.has_free_typevars(v.ub)) || return nothing
             X = v.ub === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, v), v.ub)
             X === nothing && return nothing
             X isa DataType && TW.is_standin(X) && !haskey(st.bound, X) && (st.bound[X] = v.ub)
+            st.tabs.fresh[(X, :depth)] = d + 1
             J = try J{X} catch; return nothing end
         end
-        (J isa DataType && isabstracttype(J) && !Base.has_free_typevars(J)) || return nothing
+        (J isa DataType && !Base.has_free_typevars(J)) || return nothing
+        # (a family of a struct, `Dual{T,V,N}`: the struct at its variables' fresh stand-ins)
+        isconcretetype(J) && I isa UnionAll && return J
+        isabstracttype(J) || return nothing
         T = TW.opaque_under(J, TW._fresh_number())
-        T === nothing || (st.bound[T] = I)
+        T === nothing || (st.bound[T] = I; st.tabs.fresh[(T, :depth)] = d)
         T
     end
 end
@@ -686,6 +696,41 @@ function place_type(m::Method, i::Int)
     p = ps[i]
     p isa Core.TypeofVararg && (p = Base.unwrapva(p))
     return Base.rewrap_unionall(p, m.sig)
+end
+# The variables of a method that the call's other arguments fix: `e::Entered{U}` at an `Entered{S}` fixes `U`, and so what
+# `cb::Recorded{U}` takes at an open value beside it. (An invariant place of an argument that is no stand-in itself: `x::U` fixes none.)
+function fixed_vars(st::State, ps, m::Method)
+    u, t = Base.unwrap_unionall(m.sig)::DataType, m.sig
+    out = Pair{TypeVar,Any}[]
+    qs = u.parameters
+    named = TypeVar[]
+    for i in 2:min(length(ps), length(qs))
+        (qs[i] isa Type && !isstandin(st, ps[i])) && _named_inside!(named, qs[i], false)
+    end
+    isempty(named) && return out
+    call = Tuple{Any[i > 1 && isstandin(st, p) ? Any : p for (i, p) in enumerate(ps)]...}
+    env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), call, m.sig)::Core.SimpleVector
+    env[1] === Union{} && return out
+    for x in env[2]
+        t isa UnionAll || break
+        x isa Type && !Base.has_free_typevars(x) && t.var in named && push!(out, t.var => x)
+        t = t.body
+    end
+    return out
+end
+function _named_inside!(out::Vector{TypeVar}, @nospecialize(q), inside::Bool, d::Int = 0)
+    d > 8 && return
+    q isa TypeVar && return (inside && !(q in out) && push!(out, q); nothing)
+    q isa DataType || return
+    foreach(p -> _named_inside!(out, p, inside || q.name !== Tuple.name, d + 1), q.parameters)
+end
+function place_type(m::Method, i::Int, fixed::Vector{Pair{TypeVar,Any}})
+    T = place_type(m, i)
+    isempty(fixed) && return T
+    u = Base.unwrap_unionall(m.sig)::DataType
+    p = i <= length(u.parameters) ? u.parameters[i] : u.parameters[end]
+    p isa Core.TypeofVararg && return T
+    return Base.rewrap_unionall(at_vars(p, fixed), m.sig)
 end
 # the type `T` with each stand-in replaced as `sub` says, at any depth
 # (no cut-off that keeps a stand-in: past `CUT`, or a part it cannot rewrite, it raises, and the arm is not yet)
@@ -811,11 +856,12 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     ps = u.parameters
     met = IdDict{Any,Any}()             # stand-in => its bound met with every place's type
     exact = IdDict{Any,Any}()           # stand-in => the one type a place binds it to (an invariant place)
+    fixed = fixed_vars(st, ps, m)
     for i in 2:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
         if p isa Type && isstandin(st, p)
-            I = ask_meet(st, haskey(met, p) ? met[p] : bound_of(st, p), place_type(m, i))
+            I = ask_meet(st, haskey(met, p) ? met[p] : bound_of(st, p), place_type(m, i, fixed))
             met[p] = I
         elseif holds_standin(st, p)
             # a stand-in at a nested place: the method's type at the place met with the place's generalization; each
