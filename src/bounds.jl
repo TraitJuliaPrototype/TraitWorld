@@ -48,6 +48,8 @@ Base.print(io::IO, m::Msg) = foreach(x -> print(io, x), m.parts)
 Base.:(==)(a::Msg, b::Msg) = a.parts == b.parts
 starts(m::Msg, s::String) = startswith(first(m.parts), s)
 starts(m::String, s::String) = startswith(m, s)
+says(m::Msg, s::String) = any(p -> p isa Msg ? says(p, s) : p === s, m.parts)
+says(m::String, s::String) = m === s
 "An obligation on another owner's code: the call's signature, at concrete types, and the method that makes it."
 struct Obligation
     sig::Any
@@ -650,23 +652,24 @@ matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
 # narrowing would make the pass at a recursive call never end; one per type alone would make two variables one); else
 # nothing (not yet). The fresh stand-in's bound is `I`, registered in the world's tables.
 # An abstract type with variables (`AbstractVector`, `AbstractArray{T,1} where T`) is first made a type without them,
-# each variable a fresh stand-in under its bound, kept with the narrowing; so is a struct's family (`Wrap{T} where T`). (Not one
-# with a variable that counts, `NTuple{N,T}`: no stand-in is a number.)
-function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
+# each variable a fresh stand-in under its bound, kept with the narrowing; so is a struct's family (`Wrap{T} where T`). A type
+# whose number of elements is open (`Tuple`, `NTuple{N,T}`) is read as an entry's is, at one element, in an entry read at a
+# sampled count (`AT_A_COUNT`).
+function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool = true)
     I === Union{} && return Union{}
     isconcretetype(I) && return I
     haskey(st.bound, S) && st.bound[S] === I && return S
     # (under an intersection with its own bound no stand-in stands, traits T-200: the stand-in itself, which is wider)
     haskey(st.bound, S) && (J = Base.unwrap_unionall(I); J isa DataType && J.name === ALL_NAME) && ask_below(st, I, bound_of(st, S)) && return S
+    isempty(counted(I)) || (st.sampled && family) || return nothing
+    family || !(I isa UnionAll) || isabstracttype(Base.unwrap_unionall(I)) || return nothing
     return get!(st.tabs.fresh, (S, I)) do
         # (`f(x::Wrap) = f(x.x)` opens a type inside a type without end: from the fifth on, no answer)
         J, d = I, get(st.tabs.fresh, (S, :depth), 0)::Int
         d > 4 && J isa UnionAll && return nothing
-        counts = Set{TypeVar}()
-        J isa UnionAll && TW._countvars!(counts, J)
         while J isa UnionAll
             v = J.var
-            v in counts && return nothing
+            v in counted(J) && (J = J{1}; continue)
             (v.lb === Union{} && !Base.has_free_typevars(v.ub)) || return nothing
             X = v.ub === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, v), v.ub)
             X === nothing && return nothing
@@ -675,14 +678,39 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I))
             J = try J{X} catch; return nothing end
         end
         (J isa DataType && !Base.has_free_typevars(J)) || return nothing
+        if J <: Tuple
+            ps = Any[]
+            for (i, p) in enumerate(J.parameters)
+                p isa Core.TypeofVararg && (p = isdefined(p, :T) ? p.T : Any)
+                if p === Any || (p isa Type && !isconcretetype(p))
+                    p = p === Any ? TW.Opaque{TW._fresh_number()} : narrow_to!(st, (S, i), p)
+                    p === nothing && return nothing
+                    p isa DataType && TW.is_standin(p) && (get!(st.bound, p, J.parameters[i] === p ? p : Any); st.tabs.fresh[(p, :depth)] = d + 1)
+                end
+                push!(ps, p)
+            end
+            return Tuple{ps...}
+        end
         # (a family of a struct, `Dual{T,V,N}`: the struct at its variables' fresh stand-ins)
         isconcretetype(J) && I isa UnionAll && return J
         isabstracttype(J) || return nothing
         T = TW.opaque_under(J, TW._fresh_number())
-        T === nothing || (st.bound[T] = I; st.tabs.fresh[(T, :depth)] = d)
+        T === nothing || (st.bound[T] = J; st.tabs.fresh[(T, :depth)] = d)
         T
     end
 end
+# the variables of a type that count its elements, or the type itself where its elements are any number (`Tuple`)
+function counted(@nospecialize(I))
+    I isa Union && return union(counted(I.a), counted(I.b))
+    vs = Set{Any}()
+    if I isa UnionAll
+        ws = Set{TypeVar}(); TW._countvars!(ws, I); union!(vs, ws)
+    end
+    J = Base.unwrap_unionall(I)
+    J isa DataType && J <: Tuple && any(p -> p isa Core.TypeofVararg, J.parameters) && push!(vs, J)
+    return vs
+end
+const AT_A_COUNT = "not yet: a value whose number of elements is open"
 const ALL_NAME = (Base.unwrap_unionall(Core.All)::DataType).name
 # a type a fresh subtype can be made under: an abstract type, possibly with variables (else a tuple type, a union, a
 # type of types: no stand-in stands under it)
@@ -760,12 +788,13 @@ end
 # stand-in at a nested place stays where the method takes every type under its bound there, else the arm is not yet. The
 # intersection's shape is never read: Julia simplifies a variable at one covariant place away. Kept in the world's tables.
 function narrowed_arm(st::State, @nospecialize(sig), m::Method)
-    hit = get(st.tabs.narrowed, (sig, m), nothing)
+    key = (sig, st.sampled ? (m,) : m)           # (a tuple is read at one element in a sampled entry only)
+    hit = get(st.tabs.narrowed, key, nothing)
     if hit === nothing
         prev = st.sink
         R = st.sink = Any[]
         spec, why = try narrowed_spec(st, sig, m) finally st.sink = prev end
-        hit = st.tabs.narrowed[(sig, m)] = Tuple{Any,Any,Vector{Any}}((spec, why, R))
+        hit = st.tabs.narrowed[key] = Tuple{Any,Any,Vector{Any}}((spec, why, R))
     end
     push!(reads_of(st), hit[3])
     return hit[1], hit[2]
@@ -904,15 +933,18 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         haskey(exact, S) && continue
         I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
         ask_below(st, bound_of(st, S), I) && continue                # the method takes every type under the bound: the stand-in itself
-        v = narrow_to!(st, S, I)
+        # (Julia's code is read at an abstract type, not at each struct a method of it names: its reading would open a type for each)
+        family = within(m.module, st.root)
+        v = narrow_to!(st, S, I; family)
         if v === nothing && I isa Union
-            vs = Any[narrow_to!(st, S, X) for X in Base.uniontypes(I)]
+            vs = Any[narrow_to!(st, S, X; family) for X in Base.uniontypes(I)]
             if !any(isnothing, vs) && length(vs) * prod(a -> length(a[2]), alts; init = 1) <= READ_ARMS
                 push!(alts, (S, vs))
                 continue
             end
         end
         # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
+        v === nothing && family && !st.sampled && !isempty(counted(I)) && return nothing, Msg(AT_A_COUNT, ", at ", I)
         v === nothing && return nothing, representable(I) || I isa Union ? Msg("not yet: narrowing to ", I) :
                                          Msg("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
         sub[S] = v
@@ -2763,9 +2795,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     own_op = within(fm, st.root) && !quiet_union(argtypes) && has_contract_fn(kft)
     if open && !isop && ft === kft && (is_julias(fm) || own_op) && (chain = is_chain(kft, argtypes); chain || !quiet_union(argtypes))
         d = (chain ? stated_chain : stated_splits)(interp, st, sv, kft, atype, max_methods)
-        if d !== nothing
-            own_op && for s in _splits_of(atype)
-                holds_standin(st, s) || foreach(mm -> read_own!(st, sv, CC.specialize_method(mm::Core.MethodMatch)), matches(ask_lookup(st, s, 1)))
+        own = d === nothing || !own_op ? Any[] : Any[matches(ask_lookup(st, s, 4)) for s in _splits_of(atype) if !holds_standin(st, s)]
+        if d !== nothing && all(ms -> ms isa Vector, own)
+            own_op && for ms in own
+                foreach(mm -> read_own!(st, sv, CC.specialize_method(mm::Core.MethodMatch)), ms)
             end
             chain && fault!(st, sv, :residual, fm, Msg("rests on ", kft, " of several values being that of two, at ", atype); residual = true)
             mark!(st, sv, :declared)
@@ -3512,7 +3545,7 @@ const READ_DEPTH = 32           # Julia's frames in progress, one read inside an
 readable_method(st::State, m::Method) = (is_forwarder(m) || julias_code(m) || within(m.module, st.root)) && !isdefined(m, :generator) && !CC.is_nospecializeinfer(m)
 function readable(st::State, sv, ms)
     (reads_here(st, sv) && ms isa Vector && 0 < length(ms) <= READ_ARMS) || return false
-    return all(mm -> readable_method(st, (mm::Core.MethodMatch).method), ms)
+    return all(mm -> mm isa Core.MethodMatch && readable_method(st, mm.method), ms)      # (an ambiguity is marked in the list)
 end
 reads_here(st::State, sv) = sv isa CC.InferenceState && engine_frame(st, sv) &&
     count(x -> x isa CC.InferenceState && julia_frame(st, x), sv.callstack::Vector{AbsIntState}) < READ_DEPTH
@@ -3783,6 +3816,7 @@ end
 # entry that Julia's rules read (`_operation_entry`, trait.jl). The contract's own words are read: `Self` is the stand-in under the
 # trait, and at a value known by the trait alone, or its box, some type under it.
 function beside_result(st::State, @nospecialize(atype))
+    atype === Union{} && return nothing
     ps = (Base.unwrap_unionall(atype)::DataType).parameters
     f = length(ps) >= 2 && ps[1] isa DataType && isdefined(ps[1], :instance) ? ps[1].instance : return nothing
     d = nothing
@@ -5256,7 +5290,8 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
         for m in ms
             m in checked && continue
             push!(checked, m)
-            for cs in check_signatures_of(m)
+            css = collect(TW.CheckSignature, check_signatures_of(m))
+            for cs in css                       # (it may grow: an entry whose value may be a tuple, read again at a sampled count)
                 sig = cs.sig
                 if sig === nothing
                     push!(out, BoundsVerdict(m, nothing, :notyet,
@@ -5327,6 +5362,10 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 end
                 if isdefined(m, :generator) && holds_standin(st, sig)
                     push!(n.faults, BoundsFault(:generated, Msg("a generated function at an open value: its generator reads the type, ", m.name), m.module, m.file, Int(m.line)))
+                end
+                if !cs.sampled && any(f -> says(f.what, AT_A_COUNT), n.faults)
+                    push!(css, TW.CheckSignature(m, sig, cs.vars, cs.unhandled, true))
+                    continue
                 end
                 held!(st, n, m, sig, rt)
                 for drt in drts
@@ -5439,6 +5478,7 @@ function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospeci
         qs = Any[]
         for x in ps; push!(qs, x === a ? (a isa DataType && a.name === Type.body.name ? a : p) : x); end
         s = Tuple{qs...}
+        familys = missing                   # (asked once: a listing of the function's methods, of `+` 0.05 s)
         for (X, d) in memberships(st, p)
             es = Any[]
             CC.operation_entries!(es, kft, X, 0)
@@ -5448,7 +5488,9 @@ function held!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospeci
                 r === nothing || ask_within(st, rt, r) || push!(why, Msg("returns ", rt, ", outside the contract's ", r))
             end
             append!(why, function_problems(X, p, kft))
-            if isempty(why) && !isempty(es) && (r = familys_result(st, m, s, p)) !== nothing && !ask_below(st, rt, r)
+            isempty(why) && !isempty(es) && familys === missing && (familys = familys_result(st, m, s, p))
+            r = familys
+            if isempty(why) && !isempty(es) && r !== nothing && !ask_below(st, rt, r)
                 push!(why, Msg("returns ", rt, ", outside ", r, ", what the family's own method returns and its callers know"))
             end
             for w in why

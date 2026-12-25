@@ -245,6 +245,11 @@ function _close_trait!(b::_SigBuild, @nospecialize(X), label)
             _newvar!(b, "$(v.name) of $label", :under, ub).standin
         elseif ub isa Type && Base.isdispatchelem(ub)
             ub
+        elseif ub === Tuple
+            # (`f::Callable`, a function kept before its signature is known: at a signature of its own, of one argument, as an
+            # argument at `Tuple` is read; no call the code makes of it is at that one)
+            b.sampled = true
+            Tuple{_newvar!(b, "$(v.name) of $label", :open, Any).standin}
         else
             push!(b.unhandled, "parameter $(v.name) of $label bounded by $ub"); nothing
         end
@@ -277,7 +282,8 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
         ub = v.ub
-        val = _istrait_type(ub) ? (Xc = _close_trait!(b, ub, label); Xc === nothing ? nothing : Core.Dynamic{Xc}) :
+        val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
+                                   Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)) :      # (as `Vector{T}` with `T <: X`)
               ub === Any ? _newvar!(b, "$(v.name) of $label", :open, Any).standin :
               (ub isa Type && isabstracttype(ub) && !_has_free(ub)) ? _newvar!(b, "$(v.name) of $label", :under, ub).standin :
               ub
