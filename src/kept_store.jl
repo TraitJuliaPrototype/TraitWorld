@@ -54,7 +54,7 @@ function _load_left!()
     key, pkgs = best
     lock(Base.require_lock)
     try
-        whole = _Images.load_list(dir, key, pkgs, _take_frames!)
+        whole = _Images.load_list(dir, key, pkgs, _take_calls!)
         # Julia's validation asks the session's table, and that of the replacements where the code rests on one of them: a replacement
         # that the image's writer did not have ends what it would have taken here, as it does where it is laid after the load
         foreach(_end_what_it_replaces!, _LAID_LATE)
@@ -69,7 +69,11 @@ function _load_left!()
     return nothing
 end
 
-_take_frames!(@nospecialize(m)) = Base.invokelatest(isdefined, m, :__frames) && _add_frames!(Base.invokelatest(getglobal, m, :__frames))
+function _take_calls!(@nospecialize(m))
+    isempty(_KEPT_CALLS) && push!(_KEPT_CALLS, _Calls())
+    Base.invokelatest(isdefined, m, :__calls) && push!(_KEPT_CALLS, Base.invokelatest(getglobal, m, :__calls)::_Calls)
+    return nothing
+end
 
 # ---- a session's end ---------------------------------------------------------------------------------
 
@@ -179,7 +183,7 @@ _left_source(name::String, pkgs::Vector{Base.PkgId}, sigs::Vector{String}) =
 const _LEFT_AGAIN = Any[]
 _left_again(@nospecialize(sig)) = (push!(_LEFT_AGAIN, sig); true)
 # A check of no program: the code of the signatures and what it reaches, beside the start of a program, by a program's rules. What
-# holds for every program goes to the image being written, with the frames that got no code (`__frames`); the rest ends with the check
+# holds for every program goes to the image being written, with its calls (`__calls`); the rest ends with the check
 function _check_left(image::Module)
     world, base = Base.get_world_counter(), _laid_base()
     sigs = Any[_LEFT_AGAIN; _START]
@@ -188,10 +192,10 @@ function _check_left(image::Module)
     try
         _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(sigs, world)), CC.closed_check, Any[], world))
         _hidden_recursion(keep, IdSet{Any}(), world) && error("code kept in an image hid a recursion from what this one is to keep")
-        frames = _frames_of(keep, world)
-        Core.eval(image, :(const __frames = $frames))
-        _in_compiler(CC.closed_keep!, world, keep)
-        println(stderr, length(sigs), " signatures checked, ", length(keep.made), " instances kept, ", length(frames), " frames without code")
+        calls = _Calls()
+        _leave!(calls, keep, world)
+        Core.eval(image, :(const __calls = $calls))
+        println(stderr, length(sigs), " signatures checked, ", length(keep.made), " instances kept")
     finally
         _in_compiler(CC.closed_drop!, world, keep, world)
     end

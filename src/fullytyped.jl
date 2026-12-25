@@ -232,7 +232,35 @@ end
 const _PROGRAM_ENTRY = Ref{Any}(nothing)
 const _EMPTY_ENTRY = Ref{Any}(nothing)               # the entry, and the world, that the check begun with nothing answered last
 const _LAST_ANSWER = Ref{Any}(nothing)               # the program's check that answered last
-const _FRAMES_KEPT = IdDict{Core.MethodInstance,Vector{Any}}()    # what the programs' checks inferred without giving it code, an instance with its edges: as long as the code they left
+# The calls in code, for the test after each question (`_hidden_recursion`): an instance's callers; by method, each call of one of its
+# instances that a recursion can limit (caller, callee, whether one of several matches) and the methods that call it
+struct _Calls
+    callers::IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}
+    calls::IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}
+    methods::IdDict{Any,IdSet{Any}}
+end
+_Calls() = _Calls(IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}(), IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}(), IdDict{Any,IdSet{Any}}())
+# those in the code that checks left for every program, and in the frames they inferred without giving them code: the session's first, then
+# those of each image loaded (`kept_store.jl`)
+const _KEPT_CALLS = _Calls[]
+# (a type without parameters is never more complex than another, compiler `type_more_complex`: no recursion limits a call at such types)
+_never_limited(mi::Core.MethodInstance) = !(mi.def::Method).isva && mi.specTypes isa DataType && all(@nospecialize(T) -> T isa DataType && isempty(T.parameters), mi.specTypes.parameters)
+function _add_calls!(c::_Calls, mi::Core.MethodInstance, edges)
+    several, seen = 0, IdSet{Any}()
+    for e in edges
+        e isa Int && (several = abs(e) > 1 ? abs(e) : 0)
+        e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+        (e isa Core.MethodInstance && e.def isa Method) || continue
+        one = several > 0
+        one && (several -= 1)
+        e in seen && !one && continue
+        push!(seen, e)
+        push!(get!(() -> Core.MethodInstance[], c.callers, e), mi)
+        push!(get!(() -> IdSet{Any}(), c.methods, e.def), mi.def)
+        _never_limited(e) || push!(get!(() -> Tuple{Core.MethodInstance,Core.MethodInstance,Bool}[], c.calls, e.def), (mi, e, one))
+    end
+    return nothing
+end
 # (`kept`: it reads what the checks before it left for every program, and leaves such code itself)
 function _empty_program_check(@nospecialize(base), world::UInt; kept::Bool = false)
     keep = CC.ClosedCheck(base; package = false, modular = false, kept)
@@ -305,79 +333,65 @@ end
 # (Where the call and the frame are both in kept code, the question that made the frame's was asked this.)
 # `held`: the check's own code that a question before this one made
 function _hidden_recursion(keep::CC.ClosedCheck, held::IdSet{Any}, world::UInt)
-    made(ci::Core.CodeInstance) = ci.owner === keep && !(ci in held)
-    work = Core.MethodInstance[]
+    own, old, mine = _Calls(), _Calls(), IdSet{Any}()      # the question's calls, those of `held`, the instances inferred for the question
     for ci in keep.codes
         ci = ci::Core.CodeInstance
-        made(ci) && ci.min_world <= world <= ci.max_world && push!(work, CC.get_ci_mi(ci))
+        (ci.min_world <= world <= ci.max_world && isdefined(ci, :edges)) || continue
+        mi = CC.get_ci_mi(ci)
+        ci in held ? _add_calls!(old, mi, ci.edges) : (push!(mine, mi); _add_calls!(own, mi, ci.edges))
     end
-    isempty(work) && return false
-    frames = IdDict{Core.MethodInstance,Vector{Any}}()   # the question's frames without code
-    for f in keep.uncached
+    isempty(mine) && return false
+    for f in keep.uncached                               # (the question's frames without code)
         mi = (f::Core.SimpleVector)[1]::Core.MethodInstance
-        push!(work, mi); push!(get!(() -> Any[], frames, mi), f[2])
+        push!(mine, mi); _add_calls!(own, mi, f[2]::Vector{Any})
     end
-    mine = IdSet{Any}(work)                              # the instances inferred for the question
-    callers = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()
-    calls = Tuple{Core.MethodInstance,Core.MethodInstance,Bool,Bool}[]   # caller, callee, whether one of several matches, whether in kept code
-    methods_ = IdDict{Any,IdSet{Any}}()                  # a method, with the methods it calls
-    function read!(mi::Core.MethodInstance, edges, kept::Bool)
-        several = 0
-        for e in edges
-            e isa Int && (several = abs(e) > 1 ? abs(e) : 0)
-            e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
-            (e isa Core.MethodInstance && e.def isa Method) || continue
-            push!(get!(() -> Core.MethodInstance[], callers, e), mi); push!(methods_[mi.def], e.def); push!(work, e)
-            push!(calls, (mi, e, several > 0, kept))
-            several > 0 && (several -= 1)
-        end
-    end
-    seen = IdSet{Any}()
-    while !isempty(work)
-        mi = pop!(work)
-        mi in seen && continue
-        push!(seen, mi); get!(() -> IdSet{Any}(), methods_, mi.def)
-        for ci in _check_codes(keep, mi, world)
-            isdefined(ci, :edges) && read!(mi, (ci::Core.CodeInstance).edges, !made(ci))
-        end
-        for edges in get(frames, mi, ())
-            read!(mi, edges, false)
-        end
-        read!(mi, get(_FRAMES_KEPT, mi, ()), true)
-    end
-    cycle = _method_cycles(methods_)
+    all = _Calls[own; old; _KEPT_CALLS]
+    cycle = _method_cycles(all)
     above = IdDict{Any,Vector{Core.MethodInstance}}()    # the instances of a method in a cycle that the question made, or calls
-    for mi in seen
-        haskey(cycle, mi.def) && (mi in mine || any(p -> p in mine, get(callers, mi, ()))) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
+    for mi in mine
+        haskey(cycle, mi.def) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
     end
+    for mi in keys(own.callers)
+        mi in mine || haskey(cycle, mi.def) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
+    end
+    callers(mi) = Iterators.flatten(get(c.callers, mi, ()) for c in all)
     limiting = IdSet{Any}()                              # the question's frames that would have limited a call of its own code
-    for (caller, callee, several, kept) in calls
-        as = get(above, callee.def, nothing)
-        (as === nothing || cycle[callee.def] !== get(cycle, caller.def, 0)) && continue
-        any(a -> _limited(callee, a, caller, several), as) && _meets!(limiting, callers, mine, cycle, caller, callee, several) && kept && return true
+    may = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()        # a callee, with the frames that limit it whatever its caller holds
+    under = IdSet{Any}()                                 # the instances with no frame of the method above them
+    for (m, as) in above, c in all, (caller, callee, several) in get(c.calls, m, ())
+        c === own && empty!(under)                       # (the first of `all`: another method)
+        (cycle[m] === get(cycle, caller.def, 0) && !(caller in under)) || continue
+        those = as
+        if !(several || caller.def === m)
+            those = get(may, callee, nothing)
+            those === nothing && (those = may[callee] = Core.MethodInstance[a for a in as if _limited(callee, a, a, false)])
+        end
+        any(a -> _limited(callee, a, caller, several), those) && _meets!(limiting, under, callers, mine, cycle, caller, callee, several) && c !== own && return true
     end
     work = collect(Any, limiting)
     while !isempty(work)
         mi = pop!(work)
         mi in keep.reads && continue
-        push!(keep.reads, mi); append!(work, get(callers, mi, ()))
+        push!(keep.reads, mi)
+        # (what rests on its code goes with it, `closed_keep!`; one without code is in its callers')
+        any(ci -> ci.owner === keep, _check_codes(keep, mi, world)) || append!(work, callers(mi))
     end
     return false
 end
 # Whether a frame of the question's own is the nearest one that inference judges the call by, and limits it: each is added to `limiting`
-function _meets!(limiting::IdSet{Any}, callers, made::IdSet{Any}, cycle, caller::Core.MethodInstance, callee::Core.MethodInstance, several::Bool)
+function _meets!(limiting::IdSet{Any}, under::IdSet{Any}, callers, made::IdSet{Any}, cycle, caller::Core.MethodInstance, callee::Core.MethodInstance, several::Bool)
     m, T, own = callee.def, callee.specTypes, cycle[callee.def]
     meets(p) = p.def === caller.def
     # (a call at types of other definitions passes over a frame, compiler `recursion_by_definitions`)
     concrete = caller.def !== m && CC.at_concrete_types(caller.specTypes)
     passes(a, n) = concrete && n < CC.MAX_FRAMES_PASSED_OVER && CC.at_concrete_types(a.specTypes) && CC.lacks_definition(T, a.specTypes)
-    met = false
+    met = found = false
     seen, work = [IdSet{Any}() for _ in 0:CC.MAX_FRAMES_PASSED_OVER], [(caller, 0)]      # a frame above the call, and how many it passed over
     while !isempty(work)
         a, n = pop!(work)
-        (a in seen[n+1] || get(cycle, a.def, 0) !== own) && continue
+        (a in seen[n+1] || a in under || get(cycle, a.def, 0) !== own) && continue
         push!(seen[n+1], a)
-        up = get(callers, a, ())
+        up = callers(a); found |= a.def === m
         # one of several matches is judged by every frame of its method; the only match by one with a caller of the same method as its own
         if a.def === m && a !== callee && (several || any(meets, up))
             if !passes(a, n)
@@ -389,6 +403,7 @@ function _meets!(limiting::IdSet{Any}, callers, made::IdSet{Any}, cycle, caller:
         end
         append!(work, ((p, n) for p in up))
     end
+    found || union!(under, seen[1])
     return met
 end
 # whether inference limits the call at `mi` of `caller`, a recursion of the frame `frame` (compiler, `limited_signature`)
@@ -408,40 +423,35 @@ function _grown(mi::Core.MethodInstance, first::Core.MethodInstance, passes::Boo
     len(@nospecialize(t)) = length((Base.unwrap_unionall(t)::DataType).parameters)
     return CC.limit_type_size(T, F, F, CC.InferenceParams().tuple_complexity_limit_depth, max(len(S) + 1, len(F))) !== T
 end
-# What a question leaves to those after it: its code that holds for every program
+# What a question leaves to those after it: its code that holds for every program, with its calls and those of the frames that got no code
 function _leave!(keep::CC.ClosedCheck, world::UInt)
     keep.kept === nothing && return nothing
-    _add_frames!(_frames_of(keep, world))
-    _in_compiler(CC.closed_keep!, world, keep)
+    isempty(_KEPT_CALLS) && push!(_KEPT_CALLS, _Calls())
+    _leave!(_KEPT_CALLS[1], keep, world)
     _note_left!(keep)
     return nothing
 end
-# the frames of a question that got no code, for the questions after it that read its code (and, by `kept_store.jl`, for other sessions)
-function _frames_of(keep::CC.ClosedCheck, world::UInt)
-    out = Pair{Core.MethodInstance,Vector{Any}}[]
+function _leave!(calls::_Calls, keep::CC.ClosedCheck, world::UInt)
     for f in keep.uncached
         mi = (f::Core.SimpleVector)[1]::Core.MethodInstance
-        isempty(_check_codes(keep, mi, world)) || continue
-        now = Any[e isa Core.CodeInstance ? CC.get_ci_mi(e) : e for e in f[2]]
-        any(e -> e isa Core.MethodInstance, now) && push!(out, mi => now)
+        isempty(_check_codes(keep, mi, world)) && _add_calls!(calls, mi, f[2]::Vector{Any})
     end
     empty!(keep.uncached)
-    return out
-end
-function _add_frames!(frames::Vector{Pair{Core.MethodInstance,Vector{Any}}})
-    for (mi, now) in frames
-        l = get!(() -> Any[], _FRAMES_KEPT, mi)
-        any(e -> e isa Core.MethodInstance && !any(x -> x === e, l), now) && append!(l, now)
+    _in_compiler(CC.closed_keep!, world, keep)
+    for ci in keep.made
+        ci = ci::Core.CodeInstance
+        _add_calls!(calls, CC.get_ci_mi(ci), ci.edges)
     end
     return nothing
 end
 # The methods that call themselves, themselves or through others, each with its cycle's number (Tarjan's components)
-function _method_cycles(graph::IdDict{Any,IdSet{Any}})
+function _method_cycles(calls::Vector{_Calls})
+    others(@nospecialize(m)) = Iterators.flatten(get(c.methods, m, ()) for c in calls)
     order, low, open, stack, cycle = IdDict{Any,Int}(), IdDict{Any,Int}(), IdSet{Any}(), Any[], IdDict{Any,Int}()
     function visit(@nospecialize(m))
         order[m] = low[m] = length(order) + 1
         push!(stack, m); push!(open, m)
-        for e in get(graph, m, ())
+        for e in others(m)
             if !haskey(order, e)
                 visit(e)
                 low[m] = min(low[m], low[e])
@@ -450,14 +460,14 @@ function _method_cycles(graph::IdDict{Any,IdSet{Any}})
             end
         end
         low[m] == order[m] || return nothing
-        alone = stack[end] === m && !(m in get(graph, m, ()))
+        alone = stack[end] === m && !any(e -> e === m, others(m))
         while true
             e = pop!(stack); delete!(open, e)
             alone || (cycle[e] = order[m])
             e === m && return nothing
         end
     end
-    for m in keys(graph)
+    for c in calls, m in keys(c.methods)
         haskey(order, m) || visit(m)
     end
     return cycle
