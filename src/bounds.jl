@@ -1190,14 +1190,18 @@ function at_counts(st::State, @nospecialize(sig))
     u = Base.unwrap_unionall(sig)
     (u isa DataType && any_open_tuple(u)) || return Any[sig]      # (asked at every call: nearly none has one)
     ps = Any[u.parameters...]
-    at(qs) = Base.rewrap_unionall(Tuple{qs...}, sig)
     # the call's own arguments, and an argument that is a tuple of an open number of elements
     for i in length(ps):-1:0
         q = i == 0 ? u : ps[i]
         open_tuple(q) || continue
         cs = counts_apart(st, sig, Base.unwrap_unionall(q), m -> i == 0 ? m : i <= length(m.parameters) ? tuple_of(Base.unwrapva(m.parameters[i])) : nothing)
         length(cs) == 1 && continue
-        return reduce(vcat, (at_counts(st, i == 0 ? at(c) : at(Any[ps[1:i-1]; Base.rewrap_unionall(Tuple{c...}, q); ps[i+1:end]])) for c in cs))
+        out = Any[]       # (a loop: a closure that holds a type is a type of its own, compiled again for each)
+        for c in cs
+            qs = i == 0 ? c : Any[ps[1:i-1]; Base.rewrap_unionall(Tuple{c...}, q); ps[i+1:end]]
+            append!(out, at_counts(st, Base.rewrap_unionall(Tuple{qs...}, sig)))
+        end
+        return out
     end
     return Any[sig]
 end
@@ -1216,13 +1220,21 @@ function counts_apart(st::State, @nospecialize(sig), u::DataType, part)
     n = length(u.parameters) - 1
     ms = matches(holds_standin(st, sig) ? under_bound(st, sig)[3] : ask_lookup(st, sig, 60))
     ms isa Vector || return Any[u.parameters]
-    c = maximum(((mm::Core.MethodMatch).method for mm in ms); init = n) do m
-        t = part(Base.unwrap_unionall(m.sig)::DataType)
-        t === nothing ? n : (k = length(t.parameters); k > 0 && t.parameters[end] isa Core.TypeofVararg ? k - 1 : k + 1)
+    c = n
+    for mm in ms
+        t = part(Base.unwrap_unionall((mm::Core.MethodMatch).method.sig)::DataType)
+        t === nothing && continue
+        k = length(t.parameters)
+        c = max(c, k > 0 && t.parameters[end] isa Core.TypeofVararg ? k - 1 : k + 1)
     end
     (c <= n || c - n > COUNTS) && return Any[u.parameters]
     T = (u.parameters[end]::Core.TypeofVararg).T
-    return Any[Any[Any[u.parameters[1:n]..., (T for _ in 1:k)...] for k in 0:c-n-1]; Any[Any[u.parameters[1:n]..., (T for _ in 1:c-n)..., Vararg{T}]]]
+    out = Any[]
+    e = Any[u.parameters[1:n]...]
+    for _ in 1:c-n
+        push!(out, copy(e)); push!(e, T)
+    end
+    return push!(out, push!(e, Vararg{T}))
 end
 # a lookup the code resolves: at each split of its unions (at most 4), one method that covers it (the record's rules 4, 5)
 function settled(st::State, @nospecialize(sig))
@@ -5337,6 +5349,8 @@ end
 # stand-in: Julia meets it with the caller's type there, `Union{}` at a stand-in
 function CC.from_interprocedural!(interp::BoundsInterp, @nospecialize(rt), sv::AbsIntState, arginfo::CC.ArgInfo,
                                   @nospecialize(maybecondinfo))
+    # (a type but `Bool` is Julia's answer as it is: an `@invoke` with a type among its values is looked up by that type)
+    rt isa Type && rt !== Bool && return rt
     st = interp.st
     if any(a -> lat_holds(st, a), arginfo.argtypes)
         # (but where one method takes every type under the bound: then each branch's type is the callee's own reading of the
