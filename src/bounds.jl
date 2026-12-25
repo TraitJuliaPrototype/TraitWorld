@@ -667,6 +667,7 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
         # (`f(x::Wrap) = f(x.x)` opens a type inside a type without end: from the fifth on, no answer)
         J, d = I, get(st.tabs.fresh, (S, :depth), 0)::Int
         d > 4 && J isa UnionAll && return nothing
+        unsigned = false
         while J isa UnionAll
             v = J.var
             v in counted(J) && (J = J{1}; continue)
@@ -675,6 +676,7 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
             ub = stated === nothing ? v.ub : stated
             (v.lb === Union{} && !Base.has_free_typevars(ub)) || return nothing
             # (a function kept before its signature is known, `f::Callable`: at a signature of its own, as an entry's is)
+            ub === Tuple && TW._istrait_type(I) && (unsigned = true)
             X = ub === Any ? TW.Opaque{TW._fresh_number()} :
                 ub === Tuple && TW._istrait_type(I) ? Tuple{TW.Opaque{TW._fresh_number()}} : narrow_to!(st, (S, v), ub)
             X === nothing && return nothing
@@ -683,6 +685,7 @@ function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool 
             J = try J{X} catch; return nothing end
         end
         (J isa DataType && !Base.has_free_typevars(J)) || return nothing
+        unsigned && (st.tabs.fresh[(J, :unsigned)] = true)
         if J <: Tuple
             ps = Any[]
             for (i, p) in enumerate(J.parameters)
@@ -911,10 +914,12 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     met = IdDict{Any,Any}()             # stand-in => its bound met with every place's type
     exact = IdDict{Any,Any}()           # stand-in => the one type a place binds it to (an invariant place)
     fixed = fixed_vars(st, ps, m)
-    # (the callee too, a constructor's type, `Tag{S}(x)`: a method of `Tag{Int}` runs where the stand-in is `Int`)
+    # (the callee too, a constructor's type, `Tag{S}(x)`: a method of `Tag{Int}` runs where the stand-in is `Int`; Julia's code
+    # is read at the type under the bound, not at each number it has a method for, but for the making of a box)
     for i in 1:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
+        i == 1 && !within(m.module, st.root) && !(p isa DataType && p.name === Type.body.name && is_box_type(p.parameters[1])) && continue
         if p isa Type && isstandin(st, p)
             I = ask_meet(st, haskey(met, p) ? met[p] : bound_of(st, p), place_type(m, i, fixed))
             met[p] = I
@@ -962,7 +967,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         # (Julia's code is read at an abstract type, not at each struct a method of it names: its reading would open a type for each)
         family = within(m.module, st.root)
         # (at an intersection, a value alone is read at its box, where each of the traits is known of it)
-        J = is_all(I) && all(p -> p === S || !holds_type(p, S), ps) && !TW._same_type_trait(st.bound[S]) ? foldl((t, i) -> ask_meet(st, t, place_type(m, i, fixed)), (i for i in 2:length(ps) if ps[i] === S); init = st.bound[S]) : nothing
+        J = family && is_all(I) && all(p -> p === S || !holds_type(p, S), ps) && !TW._same_type_trait(st.bound[S]) ? foldl((t, i) -> ask_meet(st, t, place_type(m, i, fixed)), (i for i in 2:length(ps) if ps[i] === S); init = st.bound[S]) : nothing
         v = is_all(J) && J isa DataType ? Core.Dynamic{J} : narrow_to!(st, S, tied(st, st.bound[S], I); family)
         if v === nothing && I isa Union
             vs = Any[narrow_to!(st, S, X; family) for X in Base.uniontypes(I)]
@@ -2273,12 +2278,17 @@ function refined(st::State, us, @nospecialize(T))
             continue
         end
         other = Union{other, u}
+        # (a member of one trait tested against another)
+        if isstandin(st, u) && (is_all(T) || TW._istrait_type(T)) && trait_of(st, u) !== nothing
+            ask_meet(st, bound_of(st, u), T) === Union{} || (then = Union{then, asserted(st, u, T)})
+            continue
+        end
         for I in Base.uniontypes(ask_meet(st, is_box_type(u) ? u.parameters[1] : isstandin(st, u) ? bound_of(st, u) : g, T))
             I === Union{} && continue
             # (a type no stand-in stands under: no refinement, the branch is read at the value's own type)
             I = tied(st, is_box_type(u) ? u.parameters[1] : isstandin(st, u) ? st.bound[u] : u, I)
             n = is_box_type(u) ? (isconcretetype(I) ? I : I isa DataType && (TW._istrait_type(I) || is_all(I)) ? Core.Dynamic{I} : narrow_to!(st, u, I)) :
-                isstandin(st, u) ? (is_all(I) && I isa DataType ? Core.Dynamic{I} : narrow_to!(st, u, I)) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
+                isstandin(st, u) ? narrow_to!(st, u, I) : !holds_standin(st, u) || isconcretetype(I) ? I : nothing
             n === nothing && return nothing
             then = Union{then, n}
         end
@@ -2560,6 +2570,17 @@ end
 # for the caller reads the call first (`any(p -> isempty(label(p)), plots)` at a vector of boxes: what runs is the module's own function, at a box).
 function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospecialize(atype), ms::Vector, cis, argtypes, @nospecialize(rt);
                open::Bool = false, reads::Bool = false)
+    # (a store into a field by its name runs that field's conversion, and no other field's)
+    F = kft === typeof(setproperty!) && length(ms) == 1 && ms[1] === default_setproperty() ? named_field(argtypes) : nothing
+    named = Reach[]
+    if F !== nothing
+        at = Tuple{typeof(convert), Type{F}, widenconst(argtypes[3])}
+        julia_rtx(st, at, 8)
+        named = Reach[reach_of(ci) for ci in code_of(at)]
+        fms = matches(ask_lookup(st, at, 8))
+        # (each method's code, or the store is asked as any call)
+        (fms isa Vector && !isempty(named) && length(named) == length(fms)) || (F = nothing)
+    end
     ok = true
     julias = false
     for m in ms
@@ -2571,7 +2592,8 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         ok &= owner_asks!(st, sv, fm, atype, m)
     end
     rs = Reach[reach_of(ci) for ci in cis if julias_code(CC.get_ci_mi(ci).def::Method)]
-    for r in rs, mi in r.insts
+    runs = F === nothing ? rs : named
+    for r in runs, mi in r.insts
         m = mi.def::Method
         any(x -> x === m, ms) && continue
         open && answers_for_itself(st, atype, m, mi.specTypes) && continue
@@ -2581,7 +2603,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     end
     # (a method already at fault says why; what else the call may run is not asked beside it)
     ok || return nothing
-    open || none_takes!(st, sv, kft, rs)
+    open || none_takes!(st, sv, kft, runs)
     open || settled_at!(st, sv, kft, atype, ms, rs)
     given = Any[]
     for (i, a) in enumerate(argtypes)
@@ -3445,6 +3467,14 @@ machinery_call(ms) = ms isa Vector && !isempty(ms) &&
 tests_union(argtypes, @nospecialize(rt)) = widenconst(rt) === Bool && any(a -> !(a isa Core.TypeofVararg) && widenconst(a) isa Union, argtypes[2:end])
 const DEFAULT_GETPROPERTY = Ref{Any}(nothing)
 default_getproperty() = (m = DEFAULT_GETPROPERTY[]; m === nothing ? (DEFAULT_GETPROPERTY[] = Base.which(getproperty, Tuple{Any, Symbol})) : m)
+const DEFAULT_SETPROPERTY = Ref{Any}(nothing)
+default_setproperty() = (m = DEFAULT_SETPROPERTY[]; m === nothing ? (DEFAULT_SETPROPERTY[] = Base.which(setproperty!, Tuple{Any, Symbol, Any})) : m)
+# (the type of the field that a store names, of a struct whose type is known)
+function named_field(argtypes)
+    length(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Symbol || return nothing
+    T, s = widenconst(argtypes[1]), argtypes[2].val
+    return T isa DataType && isconcretetype(T) && hasfield(T, s) ? fieldtype(T, s) : nothing
+end
 function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype),
                                argtypes::Vector{Any}, max_methods::Int, reader)
     # Base's default `getproperty` the only method under the bound: its body, `getfield(x, f)`, the field read it is, typed
@@ -3497,7 +3527,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
             row!(st, sv, :declared, atype)
             return done(d)
         end
-        d = member_result(st, sv, kft, atype)
+        d = member_result(st, sv, kft, atype; own = true)
         d === nothing || return done(d)
         if fm === nothing
             why = !(ms isa Vector) ? "more than 60 methods" : isempty(ms) ? "no method" :
@@ -3556,7 +3586,7 @@ function container_at(st::State, @nospecialize(p))
     F = narrow_to!(st, p, B)
     return F isa DataType && F !== p ? supertype(F) : nothing
 end
-function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
+function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype); own::Bool = false)
     d = nothing
     for p in (Base.unwrap_unionall(atype)::DataType).parameters[2:end]
         A = container_at(st, p)
@@ -3565,8 +3595,11 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
             A === p || (at = substitute(atype, IdDict{Any,Any}(p => A)); p = A)
         else
             (p isa DataType && isconcretetype(p) && holds_standin(st, p) && !isstandin(st, p) && !is_julias(p.name.module)) || continue
-            # (a member's operations are held to the contract by its owner's check: another package's that has passed, or this one)
-            if !within(p.name.module, st.root)
+            # (a member's operations are held to the contract by its owner's check: another package's that has passed, or this one, whose method
+            # for an operation of Julia's is read)
+            if within(p.name.module, st.root)
+                own || continue
+            else
                 asked!(st, :passed, TW._package_root(p.name.module))
                 passed(p.name.module) || continue
             end
@@ -5065,9 +5098,10 @@ end
 function asserted(st::State, @nospecialize(S), @nospecialize(T))
     known = isstandin(st, S) ? st.bound[S] : is_box_type(S) ? S.parameters[1] : S isa DataType && TW._istrait_type(S) ? S : nothing
     (known !== nothing && T isa DataType && (is_all(T) || TW._istrait_type(T))) || return T
-    B, members = known, X -> is_all(X) ? (X.parameters[1]::DataType).parameters : (X,)
-    # (a value known by another trait is a member of both)
-    T = !(B isa DataType && (is_all(B) || TW._istrait_type(B))) || ask_below(st, T, B) ? T : Core.All{Tuple{members(B)..., members(T)...}}
+    # (a value known by another trait is a member of both; one whose signature no one stated is known to have the one asserted)
+    members = X -> filter(Y -> !haskey(st.tabs.fresh, (Y, :unsigned)), Any[(is_all(X) ? (X.parameters[1]::DataType).parameters : (X,))...])
+    B = known isa DataType && (is_all(known) || TW._istrait_type(known)) ? members(known) : Any[]
+    T = isempty(B) || ask_below(st, T, known) ? T : Core.All{Tuple{B..., members(T)...}}
     return is_all(T) || !isstandin(st, S) ? Core.Dynamic{T} : something(narrow_to!(st, S, T), T)
 end
 
@@ -5135,7 +5169,8 @@ function isa_branch(st::State, sv, @nospecialize(farg), @nospecialize(x), @nospe
     T isa Type || return nothing
     holds_standin(st, T) && return TW._istrait_type(T) ? member_branch(st, sv, farg, x, T) : own_branch(st, sv, farg, x, T, field_only)
     r = c isa Const ? test_branch(st, sv, farg, x, T, field_only) : nothing
-    return r === nothing && TW._istrait_type(T) && !field_only ? member_branch(st, sv, farg, x, T) : r
+    # (at no open value Julia's own branch knows a type, not what a second trait says of a member of one)
+    return r === nothing && TW._istrait_type(T) && (!field_only || TW._istrait_type(widenconst(x))) ? member_branch(st, sv, farg, x, T) : r
 end
 # A test against a variable's own type, `x isa T ? x : convert(T, x)`, which each store of Julia's makes: what passes is a `T`, though the
 # value was known by another type (at the member that this type is); what fails is as before, less the values known to be of `T`
@@ -5416,7 +5451,7 @@ end
 # rule, unchanged; this method adds the stand-in's case for the check's interpreter only.)
 function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     (oldtyp isa Type && newtyp isa Type) || return false
-    isstandin(st, oldtyp) && return ask_below(st, newtyp, bound_of(st, oldtyp))
+    isstandin(st, oldtyp) && return all(n -> ask_below(st, is_box_type(n) ? n.parameters[1] : n, bound_of(st, oldtyp)), Base.uniontypes(newtyp))
     # (a value read at its box, narrowed to a member or to the box of a trait below)
     us = Base.uniontypes(oldtyp)
     any(is_box_type, us) && return all(n -> n in us || any(u -> is_box_type(u) && ask_below(st, is_box_type(n) ? n.parameters[1] : n, u.parameters[1]), us),
