@@ -36,7 +36,7 @@ end
 
 # Loads the image of the list that fits what is loaded, the largest: at the first check, and again where packages were loaded since
 function _load_left!()
-    n = length(Base.loaded_modules)
+    n = length(Base.loaded_modules_order)
     n == _MODULES_SEEN[] && return nothing
     _MODULES_SEEN[] = n
     _keeps_checks() || return nothing
@@ -47,7 +47,7 @@ function _load_left!()
         endswith(f, ".keys") || continue
         key = String(chopsuffix(f, ".keys"))
         pkgs = _Images.read_keys(joinpath(dir, f))
-        (pkgs !== nothing && all(id -> haskey(Base.loaded_modules, id), pkgs)) || continue
+        (pkgs !== nothing && all(id -> _Images.loaded_as(id) !== nothing, pkgs)) || continue
         s = filesize(string(joinpath(dir, _Images.buildsname(key, pkgs)), ".", Base.Libc.Libdl.dlext))
         s > size && ((best, size) = ((key, pkgs), s))
     end
@@ -87,7 +87,7 @@ function _named_modules!(mods::Set{Module}, mi::Core.MethodInstance)
     own = Set{Module}((Base.moduleroot(m.module),))
     _Images.modules_of!(own, mi.specTypes, IdSet{Any}()) || return false
     for x in own
-        x !== Main && (_Images.julia_own(x) || Base.is_root_module(x) && _Images.in_image(x)) || return false
+        x !== Main && (_Images.julia_own(x) || _Images.named_by(x) !== nothing) || return false
     end
     union!(mods, own)
     return true
@@ -122,10 +122,9 @@ function _save_left()
         loaded = _LIST_LOADED[]
         isempty(roots) && (loaded === nothing || loaded[4] && issubset(_KEPT_FOR_NONE, _NONE_WRITTEN)) && return nothing
         if loaded !== nothing
-            union!(mods, Module[Base.loaded_modules[id] for id in loaded[2]])
+            union!(mods, Module[_Images.loaded_as(id) for id in loaded[2]])
         end
-        pkgs = _Images.packages_of(mods)
-        pkgs === nothing && return nothing
+        pkgs = _Images.packages_of(mods)::Vector{Base.PkgId}      # (each module of `mods` has a name: `_named_modules!`)
         key, dir = _checks_key(pkgs), mkpath(_checks_dir())
         kf, sigs = joinpath(dir, key * ".keys"), joinpath(dir, key * ".sigs")
         isfile(kf) || _Images.atomic_write(kf, string(_Images.FORMAT, "\n", join((string(p.uuid, " ", p.name) for p in pkgs), "\n"), "\n"))
