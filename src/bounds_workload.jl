@@ -134,7 +134,7 @@ end
 
 # the module's end: the check at a package's end, and its report in warn mode, compiled without running
 precompile(Bounds.check_at_end, (Module, Int))
-precompile(Bounds.mark_kept!, (Module, Bounds.Kept, Bounds.BoundsReport))
+precompile(Bounds.keep_verdict!, (Module, Bounds.BoundsReport, Bounds.Kept))
 precompile(Bounds.take_kept!, (Module,))
 precompile(_package_check_at_end, (Module,))
 # (only where the library's own image is written: not in a build's process, which writes an output that is not incremental;

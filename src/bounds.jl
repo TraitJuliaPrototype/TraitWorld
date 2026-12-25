@@ -3018,6 +3018,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         return done(Any)
     end
     names_ = ft === kft ? of_names(ft, argtypes) : nothing
+    names_ === nothing && ft === kft && (names_ = named_of(ft, argtypes))
     names_ === nothing || (mark!(st, sv, :uniform); row!(st, sv, :builtin, atype); return done(names_, Union{}))
     TRACE[] && trace(:call, (CC.frame_instance(sv).def, atype))
     # (the control `library`: the library's function at an open value read by Julia's lookup at the stand-in, as at ne4)
@@ -5949,28 +5950,23 @@ function open_calls(vs, root::Module)
     end
     return Any[(m, pc, l) for ((m, pc), l) in out]
 end
+# Rule 14's residuals of a check, for the second net of the packages after (rule 19, `composing.jl`): the entry, Julia's undeclared function
+# and the call, each stand-in a variable of the entry; and a call of Julia's at an abstract type that is no set, to which any package can add
+# a method that leaves it to dispatch
+function net_residuals(r::BoundsReport)
+    out = Any[]
+    for v in r.verdicts, c in v.record
+        F = (Base.unwrap_unionall(c.sig)::DataType).parameters[1]
+        is_kwcall(v.method) && continue
+        c.kind === :residual || (c.kind === :obligation && !Base.isdispatchtuple(c.sig) && !TW._names_set(c.sig) &&
+            F isa DataType && is_julias(F.name.module)) || continue
+        pat = F isa DataType && isdefined(F, :instance) && F <: Function ? TW._generalize(c.sig) : nothing
+        pat === nothing || any(x -> x[1] === v.method && x[2] === F.instance && x[3] == pat, out) ||
+            push!(out, (v.method, F.instance, pat, string("Julia's `", F.instance, "` at ", TW._callform(c.sig))))
+    end
+    return out
+end
 const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
-# The verdicts of a package's checked modules, by their names: a package passed where each of them did (finding 414), and
-# what its check read is what theirs did.
-const PARTS = IdDict{Module,Dict{Any,Tuple{Bool,Int,Vector{Method},Vector{Any}}}}()
-function record_result!(M::Module, r::BoundsReport)
-    root = TW._package_root(M)
-    D = get!(() -> Dict{Any,Tuple{Bool,Int,Vector{Method},Vector{Any}}}(), PARTS, root)
-    D[fullname(M)] = (passes(r), sum(v -> length(v.residuals), r.verdicts; init = 0), Method[m for v in r.verdicts for m in v.read], open_calls(r.verdicts, root))
-    PASSED[root] = all(first, values(D))
-    RESIDUALS[root] = sum(p -> p[2], values(D))
-    READ[root] = IdSet{Method}(m for p in values(D) for m in p[3])
-    OPEN_CALLS[root] = Any[c for p in values(D) for c in p[4]]
-    return nothing
-end
-# an edit of a checked module refused: the module's pass is over
-function record_refused!(M::Module)
-    root = TW._package_root(M)
-    D = get(PARTS, root, nothing)
-    D === nothing || (p = get(D, fullname(M), nothing); p === nothing || (D[fullname(M)] = (false, p[2], p[3], p[4])))
-    PASSED[root] = false
-    return nothing
-end
 read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
 discharged(m::Method) = passed(m.module) && read_by_check(m)
 passed(m::Module) = get(PASSED, TW._package_root(m), false)
@@ -6008,13 +6004,13 @@ struct KeptEntry
     sure::Bool                  # false: it rests on what no question names; never held
 end
 mutable struct Kept
-    passed::Bool
+    refused::Vector{Any}        # its checked modules whose check refused them, by name: a package passed where each did (finding 414)
     entries::Vector{KeptEntry}
     asks::Vector{KeptAsk}
     index::Any                  # while it is written: a question => its place, and what a code instance made here rests
                                 # on; not kept
 end
-Kept() = Kept(true, KeptEntry[], KeptAsk[], IdDict{Any,Any}())
+Kept() = Kept(Any[], KeptEntry[], KeptAsk[], IdDict{Any,Any}())
 
 const KEPT_LIMIT = 60           # the engine's limit of a lookup under the bound (its answers at a lower one follow from this)
 # the methods a lookup found, in no order, and whether they are ambiguous; `nothing`: more than its limit, whatever they are
@@ -6184,6 +6180,15 @@ function check_signatures_of(m::Method)
         push!(out, TW.CheckSignature(m, sig, cs.vars, cs.unhandled))
     end
     return out
+end
+# A named tuple made of a tuple holds what is known of the tuple's elements, a constant beside a value of a union too (Julia's inference
+# keeps none where the tuple's type is not concrete)
+function named_of(@nospecialize(ft), argtypes::Vector{Any})
+    nargs(argtypes) == 2 && (a = argtypes[2]) isa Core.PartialStruct && ft isa DataType && ft.name === Type.body.name || return nothing
+    N, T = nt_names(ft.parameters[1]), a.typ
+    (N !== nothing && ft.parameters[1] isa UnionAll && T isa DataType && T.name === Tuple.name && !isconcretetype(T) && length(N) == length(T.parameters) &&
+     !(a.fields[end] isa Core.TypeofVararg)) || return nothing
+    return Core.PartialStruct(NamedTuple{N, V} where {V <: T}, copy(a.undefs), copy(a.fields))
 end
 # A keyword method's test of the names it is given: the names of a named tuple's type, those of them the method does not
 # state, and whether there are any; the same at every type of the values
@@ -6507,30 +6512,47 @@ function ended_entries(K::Kept, es::Vector{KeptEntry} = K.entries)
     end
 end
 
-# whether this check's verdict is kept: where an image is written, but not with a control of the measurements on, which
-# weakens a rule
-keeping() = ccall(:jl_generating_output, Cint, ()) != 0 && isempty(get(ENV, "FTA2_CONTROL", ""))
-function kept_of(root::Module)
-    Base.invokelatest(isdefinedglobal, root, :__tw_bounds_check__) || return nothing
-    r = Base.invokelatest(getglobal, root, :__tw_bounds_check__)
-    return r isa Base.RefValue{Any} && r[] isa Kept ? r[]::Kept : nothing
+# What is kept of a package: what its checks in this process found, or its image's (a copy: the image's object is not changed)
+const KEPT = IdDict{Module,Kept}()
+const CHECKED_HERE = Module[]                 # the packages checked in this process, in that order
+function kept_of(P::Module)
+    haskey(KEPT, P) && return KEPT[P]
+    Base.invokelatest(isdefinedglobal, P, :__tw_bounds_check__) || return nothing
+    r = Base.invokelatest(getglobal, P, :__tw_bounds_check__)
+    r isa Base.RefValue{Any} && r[] isa Kept || return nothing
+    k = r[]::Kept
+    return KEPT[P] = Kept(copy(k.refused), copy(k.entries), copy(k.asks), nothing)
 end
-# A verdict made while the image is written, beside what the image keeps of the package already: another checked module's
-# (a package passed where each of its checked modules did), or an edit's, whose entries replace those they were
-function mark_kept!(root::Module, K::Kept, r::BoundsReport)
-    K.passed = passes(r)
+# The verdict of a check of `M`, beside what is kept of its package already: another checked module's, or an edit's, whose entries
+# replace those they were. The image being written keeps it (but not where a control of the measurements is on, which weakens a rule).
+function keep_verdict!(M::Module, r::BoundsReport, K::Kept)
+    root, name = TW._package_root(M), fullname(M)
     K.index = nothing
     old = kept_of(root)
-    if old !== nothing
-        old.passed &= K.passed
-        old.passed ? replace_entries!(old, K) : (empty!(old.entries); empty!(old.asks))
-        return nothing
+    if old === nothing
+        old = KEPT[root] = K
+        push!(CHECKED_HERE, root)
+        if ccall(:jl_generating_output, Cint, ()) != 0 && isempty(get(ENV, "FTA2_CONTROL", ""))
+            try
+                Core.eval(root, :(const __tw_bounds_check__ = $(Ref{Any}(K))))
+            catch
+                # (a root whose definition has ended: nothing is kept, and the package is "not yet" from its image)
+            end
+        end
+    else
+        replace_entries!(old, K)
     end
-    try
-        Core.eval(root, :(const __tw_bounds_check__ = $(Ref{Any}(K))))
-    catch
-        # (a root whose definition has ended: nothing is kept, and the package is "not yet" from its image)
-    end
+    filter!(!=(name), old.refused)
+    passes(r) || push!(old.refused, name)
+    return settle!(root, old, isempty(old.refused))
+end
+# what the process's tables say of a package
+function settle!(P::Module, K::Kept, ok::Bool)
+    es = filter(e -> in_table(e.method), K.entries)
+    READ[P] = IdSet{Method}(m for e in es for m in e.read)
+    RESIDUALS[P] = sum(e -> e.residuals, es; init = 0)
+    OPEN_CALLS[P] = Any[c for e in es for c in e.open]
+    PASSED[P] = ok
     return nothing
 end
 function replace_entries!(old::Kept, K::Kept)
@@ -6543,35 +6565,31 @@ function replace_entries!(old::Kept, K::Kept)
     return nothing
 end
 
-# The loaded packages' kept verdicts, taken where a check starts: into the process's tables (`PASSED`, `READ`,
-# `RESIDUALS`), in the order the packages were loaded, so that a package's own dependencies are decided before it. The
+# **A package's pass is a claim about one world, and is asked again where it is used**, whether its image holds it or a check of this
+# process made it (findings 370, 415, 427). The packages' kept verdicts, taken where a check starts: into the process's tables (`PASSED`,
+# `READ`, `RESIDUALS`), in the order they were loaded or checked, so that a package's own dependencies are decided before it. The
 # entries whose verdict does not hold in this world are checked again in it. What is kept changes only where they pass
-# again: a package refused is asked again at the next check, and an interrupted check leaves nothing passed. A package
-# checked in this process has its verdict already. One whose verdict rests on that of the package being checked, which has
+# again: a package refused is asked again at the next check, and an interrupted check leaves nothing passed. One whose verdict rests on that of the package being checked, which has
 # none yet, is not passed meanwhile and waits for the next check: asked now it would be refused for want of it, and that
 # answer kept for this world (finding 907).
-const KEPT = IdDict{Module,Kept}()
 const WHY = IdDict{Module,Any}()              # why a package's kept pass does not hold, for the obligation's fault
 why_ended(fm::Module) = (w = get(WHY, TW._package_root(fm), nothing); w === nothing ? "" : w)
 function take_kept!(root::Union{Module,Nothing} = nothing)     # (`nothing`: no package is being checked)
     undecided = IdSet{Module}()
     root === nothing || haskey(PASSED, root) || push!(undecided, root)
-    for P in copy(Base.loaded_modules_order)
-        (P === root || (haskey(PASSED, P) && !haskey(KEPT, P))) && continue
-        K = get(KEPT, P, nothing)
-        if K === nothing
-            k = kept_of(P)
-            k === nothing && continue
-            # (a copy of its own: the image's object is not changed)
-            K = KEPT[P] = Kept(k.passed, copy(k.entries), copy(k.asks), nothing)
-        end
+    # (a module of a session written again is another module)
+    here = filter(P -> !(P in Base.loaded_modules_order) && isdefinedglobal(parentmodule(P), nameof(P)) && getglobal(parentmodule(P), nameof(P)) === P, CHECKED_HERE)
+    for P in [Base.loaded_modules_order; here]
+        P === root && continue
+        K = kept_of(P)
+        K === nothing && continue
         if asks_verdict_of(K, undecided)
             push!(undecided, P)
             delete!(PASSED, P)
             continue
         end
         PASSED[P] = false                             # (nothing of it is passed until every entry's verdict holds)
-        ok = K.passed
+        ok = isempty(K.refused)
         if ok
             delete!(WHY, P)
             # (an entry replaced or deleted since is no entry in this world, and what it read is not read)
@@ -6585,16 +6603,12 @@ function take_kept!(root::Union{Module,Nothing} = nothing)     # (`nothing`: no 
                 else
                     ok = false
                     f = first(Iterators.flatten(v.faults for v in r.verdicts))
-                    WHY[P] = Msg(" (its image's pass does not hold with the methods loaded since, and checked again it is refused: ",
+                    WHY[P] = Msg(" (its pass does not hold with what was defined since, and checked again it is refused: ",
                                  f.kind, ": ", f.what, " at ", f.file, ":", f.line, ")")
                 end
             end
         end
-        es = filter(e -> in_table(e.method), K.entries)
-        READ[P] = IdSet{Method}(m for e in es for m in e.read)
-        RESIDUALS[P] = sum(e -> e.residuals, es; init = 0)
-        OPEN_CALLS[P] = Any[c for e in es for c in e.open]
-        PASSED[P] = ok
+        settle!(P, K, ok)
     end
     return nothing
 end
@@ -6776,15 +6790,14 @@ function check_at_end(M::Module, mode::Int)
     for m in TW._take_pending!(M)
         any(x -> x === m, ms) || is_forwarder(m) || push!(ms, m)
     end
-    K = keeping() ? Kept() : nothing
+    K = Kept()
     r = try
         TW._outside_the_image(() -> check_bounds(M; ms, keep = K))
     finally
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
     t1 = time()
-    record_result!(M, r)
-    K === nothing || TW._outside_the_image(() -> mark_kept!(TW._package_root(M), K, r))
+    TW._outside_the_image(() -> (keep_verdict!(M, r, K); TW._record_residuals!(M, net_residuals(r))))
     # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)
     TW._outside_the_image(() -> record_reach!(M, r))
     lock(TW._RULE10_LOCK); try TW._PACKAGE_CHECKED[M] = true finally unlock(TW._RULE10_LOCK) end
@@ -6816,16 +6829,20 @@ end
 # present check's); another module's method (a pirate, traits §12.2) is refused where its module is in
 # `@enforce_fully_typed`, else reported to it.
 function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
-    K = keeping() ? Kept() : nothing
+    K = Kept()
     r = TW._outside_the_image(() -> check_bounds(M; ms = again, root = TW._package_root(M), keep = K))
-    K === nothing || kept_of(TW._package_root(M)) === nothing ||
-        TW._outside_the_image(() -> mark_kept!(TW._package_root(M), K, r))
+    gone = mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0       # (refused, the method goes)
+    old = kept_of(TW._package_root(M))
+    passes(r) && old !== nothing && replace_entries!(old, K)
     if passes(r)
         m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any,), m)       # settled by this check, as the module's others by its own
         return nothing
     end
-    record_refused!(M)
-    (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || TW._mark_check!(M, false)
+    if !gone
+        old === nothing || push!(old.refused, fullname(M))
+        PASSED[TW._package_root(M)] = false
+        TW._mark_check!(M, false)
+    end
     if m.module !== M
         msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
                      ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,
