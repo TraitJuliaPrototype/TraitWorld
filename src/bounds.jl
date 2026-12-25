@@ -6001,11 +6001,15 @@ end
 # `RESIDUALS`), in the order the packages were loaded, so that a package's own dependencies are decided before it. The
 # entries whose verdict does not hold in this world are checked again in it. What is kept changes only where they pass
 # again: a package refused is asked again at the next check, and an interrupted check leaves nothing passed. A package
-# checked in this process has its verdict already.
+# checked in this process has its verdict already. One whose verdict rests on that of the package being checked, which has
+# none yet, is not passed meanwhile and waits for the next check: asked now it would be refused for want of it, and that
+# answer kept for this world (finding 907).
 const KEPT = IdDict{Module,Kept}()
 const WHY = IdDict{Module,Any}()              # why a package's kept pass does not hold, for the obligation's fault
 why_ended(fm::Module) = (w = get(WHY, TW._package_root(fm), nothing); w === nothing ? "" : w)
-function take_kept!(root::Module)
+function take_kept!(root::Union{Module,Nothing} = nothing)     # (`nothing`: no package is being checked)
+    undecided = IdSet{Module}()
+    root === nothing || haskey(PASSED, root) || push!(undecided, root)
     for P in copy(Base.loaded_modules_order)
         (P === root || (haskey(PASSED, P) && !haskey(KEPT, P))) && continue
         K = get(KEPT, P, nothing)
@@ -6014,6 +6018,11 @@ function take_kept!(root::Module)
             k === nothing && continue
             # (a copy of its own: the image's object is not changed)
             K = KEPT[P] = Kept(k.passed, copy(k.entries), copy(k.asks), nothing)
+        end
+        if asks_verdict_of(K, undecided)
+            push!(undecided, P)
+            delete!(PASSED, P)
+            continue
         end
         PASSED[P] = false                             # (nothing of it is passed until every entry's verdict holds)
         ok = K.passed
@@ -6042,6 +6051,10 @@ function take_kept!(root::Module)
         PASSED[P] = ok
     end
     return nothing
+end
+asks_verdict_of(K::Kept, Ps::IdSet{Module}) = !isempty(Ps) && any(K.asks) do q
+    q.kind in (:passed, :checked, :residuals) ? TW._package_root(q.a::Module) in Ps :
+        q.kind === :discharged && TW._package_root((q.a::Method).module) in Ps
 end
 const RECHECKED = Ref(0)                      # the entries of loaded packages checked again, in the process
 

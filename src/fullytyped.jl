@@ -9,13 +9,26 @@
 const CC = Base.Compiler
 
 "A call in the code that is dispatched when it runs (a run-time site), with its root cause."
-struct RuntimeSite
-    kind::Symbol            # :dispatch, :callee, :splat, :latest
-    code::Any               # the MethodInstance whose code holds it
-    file::Symbol
-    line::Int
-    call::String            # the call, at the types inference knows
-    cause::Vector{String}   # from the call to its root cause, last
+mutable struct RuntimeSite
+    const kind::Symbol      # :dispatch, :callee, :splat, :latest
+    const code::Any         # the MethodInstance whose code holds it
+    const file::Symbol
+    const line::Int
+    # `call`, the call at the types inference knows, and `cause`, from the call to its root cause, last. The session's sites are
+    # many and few are shown: a function that makes both, until one is asked for
+    texts::Any
+end
+RuntimeSite(kind::Symbol, @nospecialize(code), file::Symbol, line::Int, call::String, cause::Vector{String}) = RuntimeSite(kind, code, file, line, (call, cause))
+Base.propertynames(::RuntimeSite) = (:kind, :code, :file, :line, :call, :cause)
+function Base.getproperty(s::RuntimeSite, name::Symbol)
+    name === :call && return _texts(s)[1]
+    name === :cause && return _texts(s)[2]
+    return getfield(s, name)
+end
+function _texts(s::RuntimeSite)
+    t = getfield(s, :texts)
+    t isa Tuple{String,Vector{String}} || (t = setfield!(s, :texts, _runtime_site(t)::Tuple{String,Vector{String}}))
+    return t::Tuple{String,Vector{String}}
 end
 
 """
@@ -204,7 +217,12 @@ function _drop_kept_checks!()
     for c in values(_CHECKS_KEPT)
         _in_compiler(CC.closed_drop!, world, c, world)
     end
-    empty!(_CHECKS_KEPT); _PROGRAM_ENTRY[] = nothing
+    empty!(_CHECKS_KEPT); _PROGRAM_ENTRY[] = _EMPTY_ENTRY[] = _LAST_ANSWER[] = nothing
+    return nothing
+end
+function _end_kept_check!(@nospecialize(key), world::UInt)
+    keep = pop!(_CHECKS_KEPT, key, nothing)
+    keep === nothing || _in_compiler(CC.closed_drop!, world, keep, world)
     return nothing
 end
 # The check of the programs asked about in this session: one, for its code that read no member is the same in every
@@ -212,64 +230,299 @@ end
 # callers, where another entry is asked about, as between two rounds of one check. Taken out while it is used: a report
 # asked for meanwhile has a check of its own, and a check that raised is dropped (`_keep_program_check!`)
 const _PROGRAM_ENTRY = Ref{Any}(nothing)
+const _EMPTY_ENTRY = Ref{Any}(nothing)               # the entry, and the world, that the check begun with nothing answered last
+const _LAST_ANSWER = Ref{Any}(nothing)               # the program's check that answered last
+# The calls in code, for the test after each question (`_hidden_recursion`): an instance's callers; by method, each call of one of its
+# instances that a recursion can limit (caller, callee, whether one of several matches) and the methods that call it
+struct _Calls
+    callers::IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}
+    calls::IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}
+    methods::IdDict{Any,IdSet{Any}}
+    limited::IdSet{Any}                              # the instances named that got no code, a recursion above them limited
+end
+_Calls() = _Calls(IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}(), IdDict{Any,Vector{Tuple{Core.MethodInstance,Core.MethodInstance,Bool}}}(), IdDict{Any,IdSet{Any}}(), IdSet{Any}())
+# those in the code that checks left for every program, and in the frames they inferred without giving them code: the session's first, then
+# those of each image loaded (`kept_store.jl`)
+const _KEPT_CALLS = _Calls[]
+# The instances whose code holds a call that a recursion above it limits, where the question met them on that way. What a check finds for
+# them depends on where it came from: their code, and what rests on it, is kept for none, in this session and in those that load its image
+const _KEPT_FOR_NONE = IdSet{Any}()
+# (a type without parameters is never more complex than another, compiler `type_more_complex`: no recursion limits a call at such types)
+_never_limited(mi::Core.MethodInstance) = !(mi.def::Method).isva && mi.specTypes isa DataType && all(@nospecialize(T) -> T isa DataType && isempty(T.parameters), mi.specTypes.parameters)
+function _add_calls!(c::_Calls, mi::Core.MethodInstance, edges)
+    several, seen = 0, IdSet{Any}()
+    for e in edges
+        e isa Int && (several = abs(e) > 1 ? abs(e) : 0)
+        e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+        (e isa Core.MethodInstance && e.def isa Method) || continue
+        one = several > 0
+        one && (several -= 1)
+        e in seen && !one && continue
+        push!(seen, e)
+        push!(get!(() -> Core.MethodInstance[], c.callers, e), mi)
+        push!(get!(() -> IdSet{Any}(), c.methods, e.def), mi.def)
+        _never_limited(e) || push!(get!(() -> Tuple{Core.MethodInstance,Core.MethodInstance,Bool}[], c.calls, e.def), (mi, e, one))
+    end
+    return nothing
+end
+# (`kept`: it reads what the checks before it left for every program, and leaves such code itself)
+function _empty_program_check(@nospecialize(base), world::UInt; kept::Bool = false)
+    keep = CC.ClosedCheck(base; package = false, modular = false, kept)
+    _in_compiler(CC.closed_errors!, world, keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
+    return keep
+end
 function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(base))
     keep = get(_CHECKS_KEPT, base, nothing)
-    if keep === nothing
-        keep = CC.ClosedCheck(base; package = false, modular = false)
-        CC.closed_errors!(keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
-        return keep
-    end
+    keep === nothing && return _empty_program_check(base, world; kept = _KEEP_CHECKS[])
     keep = keep::CC.ClosedCheck
     delete!(_CHECKS_KEPT, base)
     _PROGRAM_ENTRY[] === sig && return keep
-    active = CC.closed_active!(keep)
-    try
-        union!(keep.tables.operation_instances, keep.opinsts)
-        stale = IdSet{Any}()
-        _in_compiler(CC.closed_build_reinfer!, world, world, stale, keep)
-        _in_compiler(CC.closed_invalidate_callers!, world, keep.codes, stale, world, keep)
-        held = Any[]
-        for ci in keep.codes
-            ci in stale ? CC.closed_unlink_code!(ci::Core.CodeInstance) : push!(held, ci)
-        end
-        keep.codes = held
-    finally
-        CC.closed_active!(active)
-    end
-    empty!(keep.opinsts); empty!(keep.results); empty!(keep.counts)
+    # what holds for every program is kept under an owner of its own: the rest was the other entry's
+    _in_compiler(CC.closed_drop!, world, keep, world)
+    empty!(keep.opinsts); empty!(keep.results); empty!(keep.tables.members_read)
     return keep
 end
-function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(base), whole::Bool)
-    drop = whole ? get(_CHECKS_KEPT, base, nothing) : keep
+function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(key), whole::Bool)
+    drop = whole ? get(_CHECKS_KEPT, key, nothing) : keep
     drop === nothing || _in_compiler(CC.closed_drop!, world, drop, world)
-    whole && (_CHECKS_KEPT[base] = keep; _PROGRAM_ENTRY[] = sig)
+    whole || return nothing
+    _CHECKS_KEPT[key] = _LAST_ANSWER[] = keep
+    key isa Tuple ? (_EMPTY_ENTRY[] = (sig, world)) : (_PROGRAM_ENTRY[] = sig)
     return nothing
 end
-# The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
-# callees it calls and those it inlined
-function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
-    held = IdDict{Core.MethodInstance,Vector{Any}}()
-    for ci in keep.codes
-        ci = ci::Core.CodeInstance
-        ci.min_world <= world <= ci.max_world && push!(get!(() -> Any[], held, CC.get_ci_mi(ci)), ci)
+# The code instances of `mi` the check reads in `world`: its own, and those kept for every program, the first made first
+function _check_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
+    out = Any[]
+    ci = isdefined(mi, :cache) ? mi.cache : nothing
+    while ci !== nothing
+        CC.reads_owner(ci.owner, keep) && ci.min_world <= world <= ci.max_world && pushfirst!(out, ci)
+        ci = isdefined(ci, :next) ? ci.next : nothing
     end
-    out, seen, work = Any[], IdSet{Any}(), Any[(mi, false)]
+    return out
+end
+# The code of the check that an entry reaches, callees first: through the edges of each code instance, which name the
+# callees it calls and those it inlined. What is reached is what a check from nothing reaches: an instance whose answer such code took, and
+# whose own code has ended since or was another program's, is inferred again, with the check's `interp`. Whose answer was taken is named by
+# a code instance; an instance named alone gave none, and has no code from nothing either, nor has one that a recursion above it limited.
+# So this ends: what it infers names no answer without its code but a limited one's
+function _reached_codes(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt, interp = nothing)
+    out, seen, work, gave = Any[], IdSet{Any}(), Any[(mi, false)], IdSet{Any}()
     while !isempty(work)
         (m, done) = pop!(work)::Tuple{Core.MethodInstance,Bool}
-        cis = get(held, m, nothing)
-        cis === nothing && continue
+        cis = _check_codes(keep, m, world)
+        if isempty(cis) && interp !== nothing && m in gave && !(m in seen) && !_limited_there(keep, m) && m.def isa Method && !_is_membership_method(m.def)
+            cc(f, xs...) = Base.invoke_in_typeinf_world(f, xs...)
+            cc(CC.typeinf_ext, cc(CC.interp_for_policy, interp, cc(CC.mi_policy_facts_at, m, true)), m, CC.SOURCE_MODE_NOT_REQUIRED)
+            cis = _check_codes(keep, m, world)
+        end
+        isempty(cis) && (m in gave && push!(seen, m); continue)      # (one named alone may still be named by an answer)
         done && (append!(out, cis); continue)
         m in seen && continue
         push!(seen, m); push!(work, (m, true))
         for ci in Iterators.reverse(cis)
             isdefined(ci, :edges) || continue
             for e in Iterators.reverse((ci::Core.CodeInstance).edges)
-                e isa Core.CodeInstance && (e = CC.get_ci_mi(e))
+                e isa Core.CodeInstance && (e = CC.get_ci_mi(e); push!(gave, e))
                 e isa Core.MethodInstance && !(e in seen) && push!(work, (e, false))
             end
         end
     end
     return out
+end
+_limited_there(keep::CC.ClosedCheck, mi::Core.MethodInstance) = mi in keep.limited || any(c -> mi in c.limited, _KEPT_CALLS)
+# Whether code that was there hid a recursion whose types grow from the last question. Inference judges a call by the nearest frame
+# above it that is a recursion of the same method (compiler, `edge_matches_sv`), and limits the call where its types are more complex
+# than inference allows. Where the caller has its code already, inference does not meet the call. If the frame is the question's own,
+# it would have been limited there:
+# - the call is in code kept from another question: the answer would be another than an empty check's, the build's own. That code ends, and
+#   the question is asked again. True;
+# - it is in code the question made earlier: the answer is an empty check's, but neither the frame's code nor the call's caller's is what a
+#   question that begins elsewhere gives them.
+# In both, the caller is kept for none from then on (`_KEPT_FOR_NONE`): what is kept hides the recursion from no later question.
+# (Where the call and the frame are both in kept code, the question that made the frame's was asked this.)
+# `held`: the check's own code that a question before this one made
+function _hidden_recursion(keep::CC.ClosedCheck, held::IdSet{Any}, world::UInt)
+    own, old, mine = _Calls(), _Calls(), IdSet{Any}()      # the question's calls, those of `held`, the instances inferred for the question
+    for ci in keep.codes
+        ci = ci::Core.CodeInstance
+        (ci.min_world <= world <= ci.max_world && isdefined(ci, :edges)) || continue
+        mi = CC.get_ci_mi(ci)
+        ci in held ? _add_calls!(old, mi, ci.edges) : (push!(mine, mi); _add_calls!(own, mi, ci.edges))
+    end
+    isempty(mine) && return false
+    for f in keep.uncached                               # (the question's frames without code)
+        mi = (f::Core.SimpleVector)[1]::Core.MethodInstance
+        push!(mine, mi); _add_calls!(own, mi, f[2]::Vector{Any})
+    end
+    all = keep.kept === nothing ? _Calls[own, old] : _Calls[own; old; _KEPT_CALLS]
+    cycle = _method_cycles(all)
+    above = IdDict{Any,Vector{Core.MethodInstance}}()    # the instances of a method in a cycle that the question made, or calls
+    for mi in mine
+        haskey(cycle, mi.def) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
+    end
+    for mi in keys(own.callers)
+        mi in mine || haskey(cycle, mi.def) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
+    end
+    again, limiting, hiding = false, IdSet{Any}(), IdSet{Any}()      # the frames that would have limited a call, and the callers of such a call: in the check's own code; in kept code
+    may = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()        # a callee, with the frames that limit it whatever its caller holds
+    under = IdSet{Any}()                                 # the instances with no frame of the method above them
+    for (m, as) in above, c in all, (caller, callee, several) in get(c.calls, m, ())
+        c === own && empty!(under)                       # (the first of `all`: another method)
+        (cycle[m] === get(cycle, caller.def, 0) && !(caller in under)) || continue
+        those = as
+        if !(several || caller.def === m)
+            those = get(may, callee, nothing)
+            those === nothing && (those = may[callee] = Core.MethodInstance[a for a in as if _limited(callee, a, a, false)])
+        end
+        (any(a -> _limited(callee, a, caller, several), those) && _meets!(limiting, under, all, mine, cycle, caller, callee, several)) || continue
+        push!(c === own || c === old ? limiting : hiding, caller)
+        again |= c !== own
+    end
+    if keep.kept !== nothing
+        # (an instance that got no code is in its callers')
+        for (from, owner) in ((limiting, keep), (hiding, keep.kept))
+            marked, work = IdSet{Any}(), collect(Any, from)
+            while !isempty(work)
+                mi = pop!(work)
+                mi in marked && continue
+                push!(marked, mi)
+                any(ci -> ci.owner === owner, _check_codes(keep, mi, world)) || append!(work, _callers(all, mi))
+            end
+            union!(_KEPT_FOR_NONE, marked)
+        end
+        isempty(hiding) || _end_hiding!(hiding, world)
+    end
+    return again
+end
+# Ends the kept code of these instances and what rests on it, and forgets its calls
+function _end_hiding!(hiding::IdSet{Any}, world::UInt)
+    gone, work = IdSet{Any}(), collect(Any, hiding)
+    while !isempty(work)
+        mi = pop!(work)::Core.MethodInstance
+        mi in gone && continue
+        push!(gone, mi)
+        for c in _KEPT_CALLS; append!(work, get(c.callers, mi, ())); end
+        ci = isdefined(mi, :cache) ? mi.cache : nothing
+        while ci !== nothing
+            ci.owner === _BUILD_BASE && ci.max_world == typemax(UInt) && _in_compiler(CC.closed_end_code!, world, ci, world)
+            ci = isdefined(ci, :next) ? ci.next : nothing
+        end
+    end
+    for c in _KEPT_CALLS
+        for l in values(c.calls); filter!(x -> !(x[1] in gone), l); end
+        for l in values(c.callers); filter!(x -> !(x in gone), l); end
+    end
+    return nothing
+end
+function _callers(all::Vector{_Calls}, mi::Core.MethodInstance)
+    out = Core.MethodInstance[]
+    for c in all; haskey(c.callers, mi) && append!(out, c.callers[mi]); end
+    return out
+end
+# Whether a frame of the question's own is the nearest one that inference judges the call by, and limits it: each is added to `limiting`
+function _meets!(limiting::IdSet{Any}, under::IdSet{Any}, all::Vector{_Calls}, made::IdSet{Any}, cycle::IdDict{Any,Int}, caller::Core.MethodInstance, callee::Core.MethodInstance, several::Bool)
+    m, own = callee.def, cycle[callee.def]
+    meets(p) = p.def === caller.def
+    # (a call at types of other definitions passes over a frame, compiler `recursion_by_definitions`)
+    concrete = caller.def !== m && CC.at_concrete_types(caller.specTypes)
+    passes(a, n) = concrete && n < CC.MAX_FRAMES_PASSED_OVER && CC.at_concrete_types(a.specTypes) && CC.lacks_definition(callee.specTypes, a.specTypes)
+    met = found = false
+    seen, work = [IdSet{Any}() for _ in 0:CC.MAX_FRAMES_PASSED_OVER], [(caller, 0)]      # a frame above the call, and how many it passed over
+    while !isempty(work)
+        a, n = pop!(work)
+        (a in seen[n+1] || a in under || get(cycle, a.def, 0) !== own) && continue
+        push!(seen[n+1], a)
+        up = _callers(all, a); found |= a.def === m
+        # one of several matches is judged by every frame of its method; the only match by one with a caller of the same method as its own
+        if a.def === m && a !== callee && (several || any(meets, up))
+            if !passes(a, n)
+                # (a held frame judged the call before, unless it had no such caller then: one that an inference began with)
+                (a in made || !several && Base.all(p -> !meets(p) || p in made, up)) && _limited(callee, a, caller, several) && (met = true; push!(limiting, a))
+                continue
+            end
+            n += 1
+        end
+        append!(work, ((p, n) for p in up))
+    end
+    found || union!(under, seen[1])
+    return met
+end
+# whether inference limits the call at `mi` of `caller`, a recursion of the frame `frame` (compiler, `limited_signature`)
+function _limited(mi::Core.MethodInstance, frame::Core.MethodInstance, caller::Core.MethodInstance, several::Bool)
+    mi === frame && return false
+    T, m = mi.specTypes, mi.def::Method
+    len(@nospecialize(t)) = length((Base.unwrap_unionall(t)::DataType).parameters)
+    hard = several || isdefined(m, :recursion_relation)
+    by = m === caller.def ? caller.specTypes : hard ? m.sig : frame.specTypes
+    n = m === caller.def ? max(len(m.sig) + 1, len(by)) : len(m.sig) + 1
+    return CC.limit_type_size(T, by, hard ? by : caller.specTypes, CC.InferenceParams().tuple_complexity_limit_depth, n) !== T
+end
+# whether the call at `mi` is one more step of a recursion whose types grow from `first`: for the walk of the session's records
+function _grown(mi::Core.MethodInstance, first::Core.MethodInstance, passes::Bool)
+    T, F, S = mi.specTypes, first.specTypes, (mi.def::Method).sig
+    passes && CC.lacks_definition(T, F) && return false
+    len(@nospecialize(t)) = length((Base.unwrap_unionall(t)::DataType).parameters)
+    return CC.limit_type_size(T, F, F, CC.InferenceParams().tuple_complexity_limit_depth, max(len(S) + 1, len(F))) !== T
+end
+# What a question leaves to those after it: its code that holds for every program, with its calls and those of the frames that got no code
+function _leave!(keep::CC.ClosedCheck, world::UInt)
+    keep.kept === nothing && return nothing
+    isempty(_KEPT_CALLS) && push!(_KEPT_CALLS, _Calls())
+    _leave!(_KEPT_CALLS[1], keep, world)
+    _note_left!(keep)
+    return nothing
+end
+function _leave!(calls::_Calls, keep::CC.ClosedCheck, world::UInt)
+    union!(keep.reads, _KEPT_FOR_NONE)
+    _in_compiler(CC.closed_keep!, world, keep)
+    named, frames = Any[], IdDict{Any,Vector{Any}}()
+    for f in keep.uncached
+        push!(get!(() -> Any[], frames, (f::Core.SimpleVector)[1]), f[2])
+    end
+    empty!(keep.uncached)
+    for ci in keep.made
+        ci = ci::Core.CodeInstance
+        _add_calls!(calls, CC.get_ci_mi(ci), ci.edges); append!(named, ci.edges)
+    end
+    # (a frame without code is in the code of its callers: it is there where one of them is kept)
+    while !isempty(named)
+        mi = pop!(named)
+        mi isa Core.CodeInstance && (mi = CC.get_ci_mi(mi))
+        for edges in something(pop!(frames, mi, nothing), ())
+            isempty(_check_codes(keep, mi::Core.MethodInstance, world)) || continue
+            _add_calls!(calls, mi, edges::Vector{Any}); append!(named, edges)
+            mi in keep.limited && push!(calls.limited, mi)
+        end
+    end
+    return nothing
+end
+# The methods that call themselves, themselves or through others, each with its cycle's number (Tarjan's components)
+function _method_cycles(calls::Vector{_Calls})
+    others(@nospecialize(m)) = Iterators.flatten(get(c.methods, m, ()) for c in calls)
+    order, low, open, stack, cycle = IdDict{Any,Int}(), IdDict{Any,Int}(), IdSet{Any}(), Any[], IdDict{Any,Int}()
+    function visit(@nospecialize(m))
+        order[m] = low[m] = length(order) + 1
+        push!(stack, m); push!(open, m)
+        for e in others(m)
+            if !haskey(order, e)
+                visit(e)
+                low[m] = min(low[m], low[e])
+            elseif e in open
+                low[m] = min(low[m], order[e])
+            end
+        end
+        low[m] == order[m] || return nothing
+        alone = stack[end] === m && !any(e -> e === m, others(m))
+        while true
+            e = pop!(stack); delete!(open, e)
+            alone || (cycle[e] = order[m])
+            e === m && return nothing
+        end
+    end
+    for c in calls, m in keys(c.methods)
+        haskey(order, m) || visit(m)
+    end
+    return cycle
 end
 const _BUILD_KINDS = (
     "unresolved call to function" => :splat,
@@ -278,6 +531,8 @@ const _BUILD_KINDS = (
     "builtin `Core.invoke_in_world`" => :latest,
     "unresolved call" => :dispatch,
 )
+
+_a_no_asks_again() = true                                 # (a function: a gate takes the rule out)
 
 """
 The calls a closed build from `sig` refuses (traits §14, §16; compiler §2.7): the build's own check,
@@ -290,7 +545,7 @@ Returns the sites, the indices of the session's sites they name, the refusals' t
 lists, the asserted results, the calls that select a pirate's method (`_pirate_sites`) and the check's code the entry reaches;
 `nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
 """
-function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[])
+function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[], empty::Bool = false, tries::Int = 0)
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
@@ -304,25 +559,51 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     # and keeps the rest
     # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
     modular = package && _MODULAR[]
-    keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, (sig, base, package, modular)) :
-        _take_program_check!(sig, world, base)
+    reused = !package && _PROGRAM_ENTRY[] === sig && haskey(_CHECKS_KEPT, base)
+    # (`empty`: a check of its own that starts with nothing, beside the programs' one; it is kept for no other question)
+    alone = !package && (empty || _EMPTY_ENTRY[] == (sig, world))
+    key = package ? (sig, base, package, modular) : alone ? (base, :empty) : base
+    empty && _end_kept_check!(key, world)
+    # (a program's is taken out while it is used, see above)
+    keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, key)::CC.ClosedCheck :
+        alone ? something(pop!(_CHECKS_KEPT, key, nothing), _empty_program_check(base, world))::CC.ClosedCheck : _take_program_check!(sig, world, base)
+    held = IdSet{Any}(keep.codes)         # (its own from the question before; what is kept for every program is under another owner)
+    empty!(keep.uncached)
     whole = false
     # (the refusals are read, and their causes, while the check's tables hold)
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
-    keep.reader = (errors, parents, interp) -> (_read_refusals(errors, parents, interp, q, program, pm, package, keep, world),
-        package ? Any[] : _raising_calls(_reached_codes(keep, mi, world), pm, interp, world))
-    (read, raising), codes = try
+    keep.reader = function (errors, parents, interp)
+        reached = _reached_codes(keep, mi, world, interp)
+        return _read_refusals(errors, parents, interp, q, program, pm, package, () -> reached, world),
+            package ? Any[] : _raising_calls(reached, pm, interp, world), reached
+    end
+    read, raising, codes = try
         found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
-        reached = _reached_codes(keep, mi, world)
         whole = true
-        (found[5], reached)
+        found[5]
     finally
-        package || _keep_program_check!(keep, sig, world, base, whole)
+        package || _keep_program_check!(keep, sig, world, key, whole)
+    end
+    # an answer that rests on kept code is the one an empty check gives, but where a recursion's types grow
+    if !alone
+        if _hidden_recursion(keep, held, world)
+            package && return _build_sites(sig, world, q; package, beside, empty = true)
+            _PROGRAM_ENTRY[] = nothing                   # (without the kept code that hid it: each time there is less, and after three with none)
+            return _build_sites(sig, world, q; beside, empty = tries == 3, tries = tries + 1)
+        end
+        package || _leave!(keep, world)
     end
     sites, used, refusals, nomethods, asserted, by_name, causes = read
+    # The program's own code, kept since the last question, may hold members that the program no longer makes: those that only an edited
+    # program made, or that the code which split over them makes itself. A yes that counts more members is still right, a no may not be. So a
+    # plain yes stands, and anything else is asked again with the members counted from nothing, now and at the next question
+    if _a_no_asks_again() && !(package || isempty(refusals) && all(isempty, nomethods[1:2]) && isempty(asserted) && isempty(raising))
+        _PROGRAM_ENTRY[] = nothing
+        reused && !alone && return _build_sites(sig, world, q; beside)
+    end
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes, raising
 end
-function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, keep, world::UInt)
+function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, codes, world::UInt)
     known = q.sites
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
@@ -417,7 +698,7 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
         push!(sites, RuntimeSite(kind, code, file, line, call, cause)); push!(places, _chain_places(e, parents))
     end
     by_name = package || isempty(refusals) ? Any[] : _unprintable(errors, parents)
-    return sites, used, refusals, nomethods, asserted, by_name, _causes(sites, places, world, pm, keep, interp)
+    return sites, used, refusals, nomethods, asserted, by_name, _causes(sites, places, world, pm, codes, interp)
 end
 _causes_unread(sites) = Any[_plain_cause(sites, Int[i]) for i in eachindex(sites)]
 function _instances(sigs::Vector{Any}, world::UInt)
@@ -468,7 +749,8 @@ end
 The calls of the build's check's code that select a pirate's method (facts §11.3's lint; traits §14): each dispatch edge
 of each code instance the entry reaches (`_reached_codes`), whose method is neither owned nor Julia's, nor a membership's
 method, and whose definer holds no stake in the call's signature. Settled, but a later change by the pirate ends the code. Named at the call's
-line where the caller's record reaches the edge, else at the caller's method; one per method and line.
+line where the caller's record reaches the edge, else at the caller's method; one per line, in the order of the files and lines (the code's
+own order is that in which the checks of the session made it).
 """
 function _pirate_sites(codes::Vector{Any}, world::UInt)
     pirates = RuntimeSite[]
@@ -489,12 +771,12 @@ function _pirate_sites(codes::Vector{Any}, world::UInt)
             definer === (@__MODULE__) && continue          # (the library's own methods, of `Dynamic` and `compiled_for`: the design's)
             (_stakeholder(definer, T) || _no_pirate(m)) && continue
             file, line = _edge_place(ci, caller, e)
-            any(p -> p.file === file && p.line == line, pirates) && continue
             push!(pirates, RuntimeSite(:pirate, caller, file, line, _callform(T),
                 String["selects a pirate's method, defined by $(definer): $(m.name) at $(m.file):$(m.line)"]))
         end
     end
-    return pirates
+    sort!(pirates; by = p -> (string(p.file), p.line, p.call))
+    return unique!(p -> (p.file, p.line), pirates)
 end
 # the line of the call through which a caller's code reaches an instance: its record's row whose targets name it, else
 # (a call inference folded to a constant reaches nothing) the caller's method's line
@@ -627,12 +909,13 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
     ft_abstract(result) && (result_cause = _result_cause(r0, q, 0))
     work = Any[r0]
     seen = IdSet{Any}()
+    from = IdDict{Any,Any}()                    # a record, with the one that first led to it
     while !isempty(work)
         r = popfirst!(work)
         r in seen && continue
         if nread >= bound
             complete = false
-            unread = 1 + count(x -> !(x in seen) && x !== r, unique(work))
+            unread += 1 + count(x -> !(x in seen) && x !== r, unique(work))
             break
         end
         push!(seen, r)
@@ -650,12 +933,26 @@ function _record_sites(@nospecialize(sig), world::UInt; bound::Int = _QUERY_BOUN
             elseif CC.cr_settled(row.kind) && row.below != 0
                 for t in row.targets
                     tr = q(t)
-                    (tr === nothing || tr in seen) || push!(work, tr)
+                    (tr === nothing || tr in seen) && continue
+                    # (a recursion whose types grow has a next record without end, each at larger types)
+                    _chain_grows(tr.mi, r, from) && (complete = false; unread += 1; continue)
+                    get!(from, tr, r)
+                    push!(work, tr)
                 end
             end
         end
     end
     return (; sites, at, result, result_cause, complete, unread, read = nread)
+end
+
+# whether the instance is one more step of a recursion whose types grow, on the way of records that led to `r`
+function _chain_grows(mi::Core.MethodInstance, @nospecialize(r), from::IdDict{Any,Any})
+    n, itself = 0, r.mi.def === mi.def
+    while r !== nothing
+        r.mi.def === mi.def && r.mi !== mi && _grown(mi, r.mi, !itself && (n += 1) <= CC.MAX_FRAMES_PASSED_OVER) && return true
+        r = get(from, r, nothing)
+    end
+    return false
 end
 
 # the file and line of a row: a generated function's kept with the row; else read from the method's code as written
@@ -678,9 +975,13 @@ end
 function _row_site(r, row, q)
     file, line = _row_place(r, row)
     f = row.callee
-    args = row.argtypes === nothing ? Any[Any] : Any[CC.widenconst(a) for a in row.argtypes::Vector{Any}]
     kind = f === nothing ? :callee : f === Core._apply_iterate ? :splat :
            (f === Core._call_latest || f === Core.invoke_in_world) ? :latest : :dispatch
+    return RuntimeSite(kind, r.mi, file, line, () -> _row_texts(r, row, q, kind))
+end
+function _row_texts(r, row, q, kind::Symbol)
+    f = row.callee
+    args = row.argtypes === nothing ? Any[Any] : Any[CC.widenconst(a) for a in row.argtypes::Vector{Any}]
     fname = f === nothing ? "(::" * _tstr(args[1]) * ")" : sprint(show, f)
     call = fname * "(" * join(("::" * _tstr(t) for t in args[2:end]), ", ") * ")"
     o = row.origin
@@ -701,7 +1002,7 @@ function _row_site(r, row, q)
         end
     end
     isempty(cause) && push!(cause, "its argument types are not known when compiled")
-    return RuntimeSite(kind, r.mi, file, line, call, cause)
+    return (call, cause)
 end
 
 # the type of a frame's argument `n` at its instance
@@ -1191,7 +1492,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if !isempty(r.result_cause)
         print(io, "\n  the result is ", _tstr(r.result), ": ", join(r.result_cause, " ← "))
     end
-    r.complete || print(io, "\n  (the record's query stopped after $(_QUERY_BOUND) records, $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
+    r.complete || print(io, "\n  (the record's query stops after $(_QUERY_BOUND) records, and at a recursion whose types grow: $(r.unread) more not read: the verdict is the build's check, whole; the sites and causes above may be cut)")
 end
 # The refused calls by their causes (traits §14): each value that is not known, once, with the calls refused because of it
 function _show_causes(io::IO, r::FullyTypedReport)
