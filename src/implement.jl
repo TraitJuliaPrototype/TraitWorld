@@ -575,6 +575,7 @@ function _check_membership_calls(m::Method)
             r = r::_FixedCall
             s = typeintersect(r.sig, m.sig)      # the record's calls the method applies to
             (s === Union{} || !_would_win(m, s, world)) && continue
+            r.source === Compiled && _outside_stated(r, fT.instance, s) && continue
             how = r.source === Compiled ? "the wrapper `Compiled{$(r.member)}`'s forwarding of $(r.trait)" :
                   r.source isa Symbol ? "the forwarding of $(r.trait) by the field $(r.source)" : "a default of $(bare(r.source))"
             fix = r.source === Compiled ? "the wrapper calls the member's own method: define it at $(r.member), not at its wrapper" :
@@ -605,6 +606,31 @@ function _check_membership_calls(m::Method)
             "    fix: return within $declared, or do not define the method at this member"))
     end
     return nothing
+end
+
+# Whether the calls `s` of the wrapper's forwarding lie outside the arguments that the trait states: a package's `+(::Any, x::Own)` takes no
+# call that `+(a::X, b::Self)` states, and stays its owner's to define. (Read where a method meets a record, not when the record is made: a load
+# makes a record for each membership.)
+function _outside_stated(r::_FixedCall, @nospecialize(f), @nospecialize(s))
+    c = contract(r.trait)::Union{Contract,Nothing}
+    c === nothing && return false
+    ps = (Base.unwrap_unionall(s)::DataType).parameters
+    found = false
+    for op in c.operations
+        (op.f === f && !op.hasdefault) || continue
+        op.vararg && return false
+        (length(op.args) + 1 == length(ps) && ps[op.receiver + 1] === Compiled{r.member}) || continue
+        found = true
+        outside = false
+        for i in 1:length(op.args)
+            ex = op.args[i][2]
+            (i == op.receiver || ex === nothing) && continue
+            t = ex === :Self ? Union{r.member, Compiled{r.member}, Core.Dynamic} : try _eval_in(c, ex, Dict{Symbol,Any}(), r.member) catch; Any end
+            t isa Type && typeintersect(Base.rewrap_unionall(ps[i + 1], s), t) === Union{} && (outside = true; break)
+        end
+        outside || return false
+    end
+    return found
 end
 
 # the declared result at the record's call, from the trait's contract now: a redeclared contract's
