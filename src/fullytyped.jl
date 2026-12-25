@@ -359,7 +359,6 @@ function _hidden_recursion(keep::CC.ClosedCheck, held::IdSet{Any}, world::UInt)
     for mi in keys(own.callers)
         mi in mine || haskey(cycle, mi.def) && push!(get!(() -> Core.MethodInstance[], above, mi.def), mi)
     end
-    callers(mi) = Iterators.flatten(get(c.callers, mi, ()) for c in all)
     again, limiting, hiding = false, IdSet{Any}(), IdSet{Any}()      # the frames that would have limited a call, and the callers of such a call: in the check's own code; in kept code
     may = IdDict{Core.MethodInstance,Vector{Core.MethodInstance}}()        # a callee, with the frames that limit it whatever its caller holds
     under = IdSet{Any}()                                 # the instances with no frame of the method above them
@@ -371,7 +370,7 @@ function _hidden_recursion(keep::CC.ClosedCheck, held::IdSet{Any}, world::UInt)
             those = get(may, callee, nothing)
             those === nothing && (those = may[callee] = Core.MethodInstance[a for a in as if _limited(callee, a, a, false)])
         end
-        (any(a -> _limited(callee, a, caller, several), those) && _meets!(limiting, under, callers, mine, cycle, caller, callee, several)) || continue
+        (any(a -> _limited(callee, a, caller, several), those) && _meets!(limiting, under, all, mine, cycle, caller, callee, several)) || continue
         push!(c === own || c === old ? limiting : hiding, caller)
         again |= c !== own
     end
@@ -383,7 +382,7 @@ function _hidden_recursion(keep::CC.ClosedCheck, held::IdSet{Any}, world::UInt)
                 mi = pop!(work)
                 mi in marked && continue
                 push!(marked, mi)
-                any(ci -> ci.owner === owner, _check_codes(keep, mi, world)) || append!(work, callers(mi))
+                any(ci -> ci.owner === owner, _check_codes(keep, mi, world)) || append!(work, _callers(all, mi))
             end
             union!(_KEPT_FOR_NONE, marked)
         end
@@ -411,25 +410,30 @@ function _end_hiding!(hiding::IdSet{Any}, world::UInt)
     end
     return nothing
 end
+function _callers(all::Vector{_Calls}, mi::Core.MethodInstance)
+    out = Core.MethodInstance[]
+    for c in all; haskey(c.callers, mi) && append!(out, c.callers[mi]); end
+    return out
+end
 # Whether a frame of the question's own is the nearest one that inference judges the call by, and limits it: each is added to `limiting`
-function _meets!(limiting::IdSet{Any}, under::IdSet{Any}, callers, made::IdSet{Any}, cycle, caller::Core.MethodInstance, callee::Core.MethodInstance, several::Bool)
-    m, T, own = callee.def, callee.specTypes, cycle[callee.def]
+function _meets!(limiting::IdSet{Any}, under::IdSet{Any}, all::Vector{_Calls}, made::IdSet{Any}, cycle::IdDict{Any,Int}, caller::Core.MethodInstance, callee::Core.MethodInstance, several::Bool)
+    m, own = callee.def, cycle[callee.def]
     meets(p) = p.def === caller.def
     # (a call at types of other definitions passes over a frame, compiler `recursion_by_definitions`)
     concrete = caller.def !== m && CC.at_concrete_types(caller.specTypes)
-    passes(a, n) = concrete && n < CC.MAX_FRAMES_PASSED_OVER && CC.at_concrete_types(a.specTypes) && CC.lacks_definition(T, a.specTypes)
+    passes(a, n) = concrete && n < CC.MAX_FRAMES_PASSED_OVER && CC.at_concrete_types(a.specTypes) && CC.lacks_definition(callee.specTypes, a.specTypes)
     met = found = false
     seen, work = [IdSet{Any}() for _ in 0:CC.MAX_FRAMES_PASSED_OVER], [(caller, 0)]      # a frame above the call, and how many it passed over
     while !isempty(work)
         a, n = pop!(work)
         (a in seen[n+1] || a in under || get(cycle, a.def, 0) !== own) && continue
         push!(seen[n+1], a)
-        up = callers(a); found |= a.def === m
+        up = _callers(all, a); found |= a.def === m
         # one of several matches is judged by every frame of its method; the only match by one with a caller of the same method as its own
         if a.def === m && a !== callee && (several || any(meets, up))
             if !passes(a, n)
                 # (a held frame judged the call before, unless it had no such caller then: one that an inference began with)
-                (a in made || !several && all(p -> !meets(p) || p in made, up)) && _limited(callee, a, caller, several) && (met = true; push!(limiting, a))
+                (a in made || !several && Base.all(p -> !meets(p) || p in made, up)) && _limited(callee, a, caller, several) && (met = true; push!(limiting, a))
                 continue
             end
             n += 1
