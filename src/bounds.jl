@@ -119,7 +119,7 @@ struct WorldTables
     verdicts::Dict{Tuple{Method,Any},BoundsVerdict}     # (method, signature) => its verdict
     bound::IdDict{Any,Any}                              # stand-in => its bound
     gmemo::IdDict{Any,Any}
-    generalized::IdDict{Any,Tuple{Any,Any}}             # a call's type => its generalization
+    generalized::IdDict{Any,Tuple{Any,Any,Bool}}        # a call's type => its generalization and the lookup's mode
     narrowed::IdDict{Any,Tuple{Any,Any,Vector{Any}}} # (call type, method) => the arms, or why it is not yet; its reads
     fresh::Dict{Tuple{Any,Any},Any}                     # (a variable's stand-in, the type it is narrowed to) => the fresh stand-in
     places::IdDict{Any,Bool}                            # an argument type => whether it has a place of an open parameter
@@ -135,7 +135,7 @@ struct WorldTables
     stated::IdDict{Any,Nothing}                         # and those whose code, read, calls nothing that some type has no method for
 end
 WorldTables() = WorldTables(Dict{Tuple{Method,Any},BoundsVerdict}(), IdDict{Any,Any}(),
-                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any}}(), IdDict{Any,Tuple{Any,Any,Vector{Any}}}(),
+                            IdDict{Any,Any}(), IdDict{Any,Tuple{Any,Any,Bool}}(), IdDict{Any,Tuple{Any,Any,Vector{Any}}}(),
                             Dict{Tuple{Any,Any},Any}(), IdDict{Any,Bool}(), IdDict{Any,Vector{Any}}(), IdSet{Any}(), IdDict{Any,Vector{Any}}(),
                             IdDict{Any,Tuple{Vector{Any},Vector{Any}}}(), IdDict{Any,IdSet{Any}}(), IdDict{Any,Any}(), IdSet{Any}(), IdDict{Any,Vector{Tuple{Any,Method}}}(), IdDict{Any,Bool}(), IdDict{Any,Nothing}())
 
@@ -220,17 +220,8 @@ function ask_below(st::State, @nospecialize(a), @nospecialize(b))
 end
 function ask_meet(st::State, @nospecialize(a), @nospecialize(b))
     (has_open(a) || has_open(b)) && asked!(st, :meet, a, b)
-    return meet(a, b)
+    return typeintersect(a, b)
 end
-# **"None" said of a family is said of what may join, too.** `Wr{T} where T` meets no open set while no `Wr` is a member, and
-# `Wr{Int}` may be one tomorrow, which changes no answer about the family: a "none" there holds only where no declaration could
-# end it (Julia's own could-join question, compiler §4.7). A "none" at a type that is no family is asked again when it changes.
-meet(@nospecialize(a), @nospecialize(b)) = first(meet_env(a, b))
-function meet_env(@nospecialize(a), @nospecialize(b))
-    return could(() -> ccall(:jl_type_intersection_with_env, Any, (Any, Any), a, b)::Core.SimpleVector,
-                 (has_open(a) || has_open(b)) && (is_family(a) || is_family(b)))
-end
-is_family(@nospecialize(T)) = T isa UnionAll && !TW._istrait_type(T)
 
 # The verdict cache: per world, the frames' notes, the entries' verdicts and every table that holds a stand-in.
 # The check's code (its cache owner) and its frames' notes are kept per world and per package checked (finding 345's
@@ -634,11 +625,11 @@ end
 # `lookup` keeps it)
 generalized(st::State, @nospecialize(sig)) = get!(st.tabs.generalized, sig) do
     gen, vars = generalize(st, sig)
-    (gen, vars)
+    (gen, vars, any(v -> has_open(v.ub), values(vars)))
 end
 function under_bound(st::State, @nospecialize(sig))
-    gen, vars = generalized(st, sig)
-    G = ask_lookup(st, gen, 60; couldmode = true)
+    gen, vars, cm = generalized(st, sig)
+    G = ask_lookup(st, gen, 60; couldmode = cm)
     # (a method that answers for itself is none of the call's; a plain module's, which nothing holds, is found here)
     if G isa Vector
         aside = Int[]
@@ -939,7 +930,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             ask_below(st, g, place_type(m, i)) && continue
             may_belong(st, place_type(m, i), g) || return nothing, ""
             (has_open(g) || has_open(place_type(m, i))) && asked!(st, :meet, place_type(m, i), g)
-            env = meet_env(place_type(m, i), g)
+            env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), place_type(m, i), g)::Core.SimpleVector
             env[1] === Union{} && return nothing, ""
             vs = TypeVar[]; t = g
             back = IdDict{Any,Any}(v => S for (S, v) in vars)
@@ -1068,6 +1059,13 @@ function CC.findall(@nospecialize(sig::Type), t::BoundsMT; limit::Int = -1)
     st = t.st
     sv = st.sv
     (sv === nothing || !engine_frame(st, sv)) && return CC.findall(sig, t.inner; limit)
+    cs = st.allow_inner || st.invoked !== nothing ? Any[sig] : at_counts(st, sig)
+    length(cs) == 1 && return arms_of(st, sv, sig, t, limit)
+    rs = Any[arms_of(st, sv, s, t, limit) for s in cs]
+    any(isnothing, rs) && return nothing
+    return MethodLookupResult(Any[m for r in rs for m in r.matches], reduce(CC.intersect, (r.valid_worlds for r in rs)), any(r -> r.ambig, rs), nothing)
+end
+function arms_of(st::State, sv, @nospecialize(sig), t::BoundsMT, limit::Int)
     u = Base.unwrap_unionall(sig)
     (u isa DataType && length(u.parameters) >= 1) || return CC.findall(sig, t.inner; limit)
     ft = u.parameters[1]
@@ -1168,8 +1166,28 @@ function carries_code(st::State, @nospecialize(t))
     return CC.carries_module_code(t, st.root)
 end
 
+# **A call at an open number of arguments is a call at each number.** `f(xs...)` at `Vararg{T}`: at each number that a method it may
+# run tells from the next one, and at every number past those (`f()` and `f(x, rest...)` cover it together). The call's type where
+# no method does, or where they name more than `COUNTS` arguments past the known ones.
+const COUNTS = 8
+function at_counts(st::State, @nospecialize(sig))
+    u = Base.unwrap_unionall(sig)
+    (u isa DataType && !isempty(u.parameters) && (v = u.parameters[end]; v isa Core.TypeofVararg && !isdefined(v, :N))) || return Any[sig]
+    n = length(u.parameters) - 1
+    ms = matches(holds_standin(st, sig) ? under_bound(st, sig)[3] : ask_lookup(st, sig, 60))
+    ms isa Vector || return Any[sig]
+    c = maximum(((mm::Core.MethodMatch).method for mm in ms); init = n) do m
+        k = length((Base.unwrap_unionall(m.sig)::DataType).parameters)
+        return m.isva ? k - 1 : k + 1
+    end
+    (c <= n || c - n > COUNTS) && return Any[sig]
+    at(k, rest...) = Base.rewrap_unionall(Tuple{u.parameters[1:n]..., (v.T for _ in 1:k)..., rest...}, sig)
+    return Any[Any[at(k) for k in 0:c-n-1]; Any[at(c - n, Vararg{v.T})]]
+end
 # a lookup the code resolves: at each split of its unions (at most 4), one method that covers it (the record's rules 4, 5)
 function settled(st::State, @nospecialize(sig))
+    cs = at_counts(st, sig)
+    length(cs) == 1 || return all(s -> settled(st, s), cs)
     u = Base.unwrap_unionall(sig)
     u isa DataType || return false
     n = 1
@@ -6002,7 +6020,7 @@ function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt
     kind === :code && return (@atomic :acquire (a::Core.CodeInstance).max_world) == typemax(UInt)
     kind === :global && return global_answer(a::Core.Binding, world)
     kind === :subtype && return a <: b
-    kind === :meet && return meet(a, b)
+    kind === :meet && return typeintersect(a, b)
     kind === :signature && return check_signature_of(a::Method).sig
     kind === :nobodys && return TW._nobodys(a)
     kind === :passed && return passed(a::Module)
@@ -6251,7 +6269,7 @@ function keep_lookup!(K::Kept, R::Rests, st::State, @nospecialize(sig), could::B
     sig === Union{} && return nothing       # (a call of no value, in code of Julia's that no run reaches)
     if holds_standin(st, sig)
         at_standin_set(st, sig) && return nothing
-        sig, _ = generalized(st, sig); could = true
+        sig, _, could = generalized(st, sig)
         holds_standin(st, sig) && return unsure!(R, :standin, sig)
     end
     membership(sig) && return (keep_ask!(K, R, st.world, :member, sig); nothing)

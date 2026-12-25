@@ -182,7 +182,8 @@ mutable struct _SigBuild
     overrides::Dict{Int,Any}
     unhandled::Vector{String}
     members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
-    counts::Bool        # a number of elements stays open, as Julia writes it (`Vararg{T}`); else it is read at one (the present check)
+    counts::Bool        # (the bounds check) a number of elements stays open, as Julia writes it (`Vararg{T}`), and a variable under a trait
+                        # that stands inside a type is at a stand-in; else a number is read at one, a variable at its box (the present check)
 end
 _SigBuild(overrides = Dict{Int,Any}(); members::Bool = true, counts::Bool = false) = _SigBuild(StandInVar[], 0, overrides, String[], members, counts)
 
@@ -217,9 +218,12 @@ end
 # one opaque stand-in declared under it, which the compiler reads as a member (compiler §7.1), so that two values of the
 # variable are of one type, as at every member (`length(xs) + one(length(xs))` at `HasLength`'s `L`, `a + b` at
 # `T <: Arithmetic`); else the box, a value known by its trait. A narrowed variable takes its override.
-function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
+# `inside`: the variable stands inside a type (`Wr{T}`, `Vector{T}`). The box is right for a value, whose member the box forwards to;
+# inside a type it is none of the members' types: `Wr{Dynamic{X}}` is one type, and what holds at `Wr{Int}`, a membership or a
+# method of its own, is not seen there (findings 418, 420).
+function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc); inside::Bool = true)
     o = get(b.overrides, vv.k, nothing)
-    if b.members && _same_type_trait(Xc)
+    if b.members && (b.counts && inside && !_is_all(Xc) || _same_type_trait(Xc))
         S = o === nothing ? opaque_under(Xc, vv.k) : o
         if S !== nothing
             vv.kind = :member
@@ -429,7 +433,8 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig, co
             Xc = _close_trait!(b, ub, string(v.name))
             # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself; elsewhere the box, or a stand-in
             # under a trait with a same-type operation
-            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
+            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) :
+                _bounded_standin!(b, vv, Xc; inside = any(p -> p !== v && Base.has_typevar(Base.unwrapva(p), v), ps))
         elseif ub === Any
             _newvar!(b, v.name, :open, Any).standin
         elseif ub isa Type && Base.isdispatchelem(ub)
