@@ -2713,9 +2713,14 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     traitish = open || any(a -> is_box(a) || known_by_set(st, a), argtypes[2:end])
     isop = traitish && (try CC.declared_operation_result(interp, argtypes, atype, sv) catch; nothing end) !== nothing
     # a value that is one of several types, each split of the call stated or Julia's own (`0.5 * x + y`, `0.5 * x` a `T` or a `Float64`)
-    if open && !isop && ft === kft && is_julias(fm) && (chain = is_chain(kft, argtypes); chain || !quiet_union(argtypes))
+    # (an operation of the module's own trait, too: `primal(0.5 * x)`; its method at the other type is read)
+    own_op = within(fm, st.root) && !quiet_union(argtypes) && has_contract_fn(kft)
+    if open && !isop && ft === kft && (is_julias(fm) || own_op) && (chain = is_chain(kft, argtypes); chain || !quiet_union(argtypes))
         d = (chain ? stated_chain : stated_splits)(interp, st, sv, kft, atype, max_methods)
         if d !== nothing
+            own_op && for s in _splits_of(atype)
+                holds_standin(st, s) || foreach(mm -> read_own!(st, sv, CC.specialize_method(mm::Core.MethodMatch)), matches(ask_lookup(st, s, 1)))
+            end
             chain && fault!(st, sv, :residual, fm, Msg("rests on ", kft, " of several values being that of two, at ", atype); residual = true)
             mark!(st, sv, :declared)
             row!(st, sv, :declared, atype)
@@ -3723,9 +3728,36 @@ function read_own!(st::State, sv, mi::Core.MethodInstance)
     return true
 end
 # Julia's rules by a contract or a declaration are none where the call is read
-CC.declared_operation_result(interp::BoundsInterp, argtypes::Vector{Any}, @nospecialize(atype), sv::Union{AbsIntState,Nothing} = nothing) =
-    interp.st.reading !== nothing ? nothing :
-    @invoke CC.declared_operation_result(interp::AbstractInterpreter, argtypes::Vector{Any}, atype::Any, sv::Union{AbsIntState,Nothing})
+function CC.declared_operation_result(interp::BoundsInterp, argtypes::Vector{Any}, @nospecialize(atype), sv::Union{AbsIntState,Nothing} = nothing)
+    interp.st.reading !== nothing && return nothing
+    r = @invoke CC.declared_operation_result(interp::AbstractInterpreter, argtypes::Vector{Any}, atype::Any, sv::Union{AbsIntState,Nothing})
+    return r === nothing ? beside_result(interp.st, atype) : r
+end
+# **An operation whose result names the member beside another type** (`Base.:*(x::Float64, a::Weight)::Union{Self, Float64}`) has no
+# entry that Julia's rules read (`_operation_entry`, trait.jl). The contract's own words are read: `Self` is the stand-in under the
+# trait, and at a value known by the trait alone, or its box, some type under it.
+function beside_result(st::State, @nospecialize(atype))
+    ps = (Base.unwrap_unionall(atype)::DataType).parameters
+    f = length(ps) >= 2 && ps[1] isa DataType && isdefined(ps[1], :instance) ? ps[1].instance : return nothing
+    d = nothing
+    for i in 2:length(ps)
+        S = ps[i]
+        S isa DataType || continue
+        one = isstandin(st, S)
+        X = one ? st.bound[S] : is_box_type(S) ? S.parameters[1] : S
+        X isa DataType && TW._istrait_type(X) || continue
+        for Y in (X.name === ALL_NAME ? X.parameters[1].parameters : (X,)), (c, env) in TW._contracts_of(Y), op in c.operations
+            (op.f === f && op.receiver == i - 1 && length(op.args) == length(ps) - 1 && op.result !== :Self && TW._mentions(op.result, :Self)) || continue
+            (op.vararg || !isempty(op.wherevars)) && return Any
+            all(j -> (t = op.args[j-1][2]; j == i && (t === nothing || t === :Self) || ask_below(st, ps[j], TW._eval_in(c, t, env, S))), 2:length(ps)) || continue
+            v = TypeVar(:Self, X)
+            r = TW._eval_in(c, op.result, env, one ? S : v)
+            one || (r = r isa Union ? Union{Any[t === v ? X : UnionAll(v, t) for t in Base.uniontypes(r)]...} : UnionAll(v, r))
+            d = d === nothing ? r : ask_meet(st, d, r)
+        end
+    end
+    return d
+end
 CC.declared_call_result(interp::BoundsInterp, @nospecialize(atype), sv::AbsIntState, argtypes::Union{Nothing,Vector{Any}} = nothing) =
     interp.st.reading !== nothing ? nothing :
     @invoke CC.declared_call_result(interp::AbstractInterpreter, atype::Any, sv::AbsIntState, argtypes::Union{Nothing,Vector{Any}})
