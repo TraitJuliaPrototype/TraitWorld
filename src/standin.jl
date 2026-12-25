@@ -220,10 +220,11 @@ end
 # `T <: Arithmetic`); else the box, a value known by its trait. A narrowed variable takes its override.
 # `inside`: the variable stands inside a type (`Wr{T}`, `Vector{T}`). The box is right for a value, whose member the box forwards to;
 # inside a type it is none of the members' types: `Wr{Dynamic{X}}` is one type, and what holds at `Wr{Int}`, a membership or a
-# method of its own, is not seen there (findings 418, 420).
+# method of its own, is not seen there (findings 418, 420). (But under a `Callable`: a function is kept in its box or its wrapper, which
+# the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands, traits T-200.)
 function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc); inside::Bool = true)
     o = get(b.overrides, vv.k, nothing)
-    if b.members && (b.counts && inside && !_is_all(Xc) || _same_type_trait(Xc))
+    if b.members && (b.counts && inside && !_is_all(Xc) && !_is_callable(Xc) || _same_type_trait(Xc))
         S = o === nothing ? opaque_under(Xc, vv.k) : o
         if S !== nothing
             vv.kind = :member
@@ -282,6 +283,12 @@ function _close_trait!(b::_SigBuild, @nospecialize(X), label)
     return X
 end
 
+# any number of elements: two of them are of two types where the type written says no more (`xs...`), of one at a variable (`xs::T...`)
+function _check_elements!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
+    x, y = _check_arg!(b, p, label, depth), _check_arg!(b, p, label, depth)
+    return x === nothing ? nothing : Vararg{Union{x, y}}
+end
+
 # an argument's type at the check: the box at a trait, a stand-in at an implicit variable, a type under an abstract type
 function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
     depth > 6 && return p
@@ -331,9 +338,9 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         for q in p.parameters
             va = q isa Core.TypeofVararg
             va && (q = isdefined(q, :T) ? q.T : Any)
-            x = _check_arg!(b, q, label, depth + 1)
+            x = va && b.counts ? _check_elements!(b, q, label, depth + 1) : _check_arg!(b, q, label, depth + 1)
             x === nothing && return nothing
-            push!(ps, va && b.counts ? Vararg{x} : x)
+            push!(ps, x)
         end
         return Tuple{ps...}
     end
@@ -487,11 +494,11 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig, co
             p = isdefined(p, :T) ? p.T : Any
             label *= " (vararg)"
         end
-        q = _check_arg!(b, p, label)
+        q = va && b.counts ? _check_elements!(b, p, label) : _check_arg!(b, p, label)
         q === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled)
         # (a variable that counts is open in each argument apart)
         b.counts && q isa Type && foreach(v -> Base.has_typevar(q, v) && (q = UnionAll(v, q)), countvars)
-        push!(out, va && b.counts ? Vararg{q} : q)
+        push!(out, q)
     end
     S = try Tuple{out...} catch; push!(b.unhandled, "the tuple"); nothing end
     (S === nothing || Base.has_free_typevars(S)) && return CheckSignature(m, nothing, b.vars, b.unhandled)
@@ -536,6 +543,16 @@ function _countvars!(acc, @nospecialize(p), depth = 0)
         isdefined(p, :T) && _countvars!(acc, p.T, depth + 1)
     elseif p isa DataType
         for q in p.parameters; _countvars!(acc, q, depth + 1); end
+        # (a struct's parameter that counts in a field's type: `S{N}` with a field `NTuple{N,T}`)
+        w = p.name.wrapper
+        if any(q -> q isa TypeVar, p.parameters) && !isabstracttype(p) && p.name !== Tuple.name && isdefined(p.name.wrapper, :body) && isdefined(Base.unwrap_unionall(w), :types)
+            for (i, q) in enumerate(p.parameters)
+                q isa TypeVar && i <= length(Base.unwrap_unionall(w).parameters) || continue
+                own = Set{TypeVar}()
+                foreach(t -> _countvars!(own, t, depth + 1), Base.unwrap_unionall(w).types)
+                Base.unwrap_unionall(w).parameters[i] in own && push!(acc, q)
+            end
+        end
     elseif p isa Union
         _countvars!(acc, p.a, depth + 1); _countvars!(acc, p.b, depth + 1)
     elseif p isa UnionAll

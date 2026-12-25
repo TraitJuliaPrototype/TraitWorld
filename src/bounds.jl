@@ -1166,23 +1166,40 @@ function carries_code(st::State, @nospecialize(t))
     return CC.carries_module_code(t, st.root)
 end
 
-# **A call at an open number of arguments is a call at each number.** `f(xs...)` at `Vararg{T}`: at each number that a method it may
+# **A call at an open number of arguments is a call at each number.** `f(xs...)` at `Vararg{T}`, `f(t)` at `Tuple{Vararg{T}}`: at each number that a method it may
 # run tells from the next one, and at every number past those (`f()` and `f(x, rest...)` cover it together). The call's type where
 # no method does, or where they name more than `COUNTS` arguments past the known ones.
 const COUNTS = 8
 function at_counts(st::State, @nospecialize(sig))
     u = Base.unwrap_unionall(sig)
-    (u isa DataType && !isempty(u.parameters) && (v = u.parameters[end]; v isa Core.TypeofVararg && !isdefined(v, :N))) || return Any[sig]
+    u isa DataType || return Any[sig]
+    ps = Any[u.parameters...]
+    at(qs) = Base.rewrap_unionall(Tuple{qs...}, sig)
+    # the call's own arguments, and an argument that is a tuple of an open number of elements
+    for i in length(ps):-1:0
+        q = i == 0 ? u : ps[i]
+        open_tuple(q) || continue
+        cs = counts_apart(st, sig, Base.unwrap_unionall(q), m -> i == 0 ? m : i <= length(m.parameters) ? tuple_of(Base.unwrapva(m.parameters[i])) : nothing)
+        length(cs) == 1 && continue
+        return reduce(vcat, (at_counts(st, i == 0 ? at(c) : at(Any[ps[1:i-1]; Base.rewrap_unionall(Tuple{c...}, q); ps[i+1:end]])) for c in cs))
+    end
+    return Any[sig]
+end
+open_tuple(@nospecialize(q)) = (u = Base.unwrap_unionall(q); u isa DataType && u.name === Tuple.name && !isempty(u.parameters) &&
+    (v = u.parameters[end]; v isa Core.TypeofVararg && (!isdefined(v, :N) || v.N isa TypeVar)))
+tuple_of(@nospecialize(p)) = (p isa TypeVar && (p = p.ub); u = Base.unwrap_unionall(p); u isa DataType && u.name === Tuple.name ? u : nothing)
+# the elements of the open tuple `u` at each number the methods of the call `sig` tell apart; `part(m)`: where a method's signature states them
+function counts_apart(st::State, @nospecialize(sig), u::DataType, part)
     n = length(u.parameters) - 1
     ms = matches(holds_standin(st, sig) ? under_bound(st, sig)[3] : ask_lookup(st, sig, 60))
-    ms isa Vector || return Any[sig]
+    ms isa Vector || return Any[u.parameters]
     c = maximum(((mm::Core.MethodMatch).method for mm in ms); init = n) do m
-        k = length((Base.unwrap_unionall(m.sig)::DataType).parameters)
-        return m.isva ? k - 1 : k + 1
+        t = part(Base.unwrap_unionall(m.sig)::DataType)
+        t === nothing ? n : (k = length(t.parameters); k > 0 && t.parameters[end] isa Core.TypeofVararg ? k - 1 : k + 1)
     end
-    (c <= n || c - n > COUNTS) && return Any[sig]
-    at(k, rest...) = Base.rewrap_unionall(Tuple{u.parameters[1:n]..., (v.T for _ in 1:k)..., rest...}, sig)
-    return Any[Any[at(k) for k in 0:c-n-1]; Any[at(c - n, Vararg{v.T})]]
+    (c <= n || c - n > COUNTS) && return Any[u.parameters]
+    T = (u.parameters[end]::Core.TypeofVararg).T
+    return Any[Any[Any[u.parameters[1:n]..., (T for _ in 1:k)...] for k in 0:c-n-1]; Any[Any[u.parameters[1:n]..., (T for _ in 1:c-n)..., Vararg{T}]]]
 end
 # a lookup the code resolves: at each split of its unions (at most 4), one method that covers it (the record's rules 4, 5)
 function settled(st::State, @nospecialize(sig))
@@ -2072,7 +2089,14 @@ function types_alone(@nospecialize(T))
     return true
 end
 # `Type{X}` at a type `X` in full, `Type{Vector}` too: one value, though Julia calls its type abstract
+# the number of a call's arguments, the function among them; 0 where it is open
+nargs(argtypes::Vector{Any}) = any(a -> a isa Core.TypeofVararg, argtypes) ? 0 : length(argtypes)
 names_a_type(@nospecialize(T)) = T isa DataType && T.name === Type.body.name && !(T.parameters[1] isa TypeVar) && !Base.has_free_typevars(T.parameters[1])
+# any number of elements, two of them of two types
+function abstract_rest(st::State, p::Core.TypeofVararg, key)
+    X, Y = abstract_place(st, p.T, key), abstract_place(st, p.T, (key, :other))
+    return X === nothing ? nothing : X === p.T ? p : Vararg{Union{X, Y}}
+end
 # An own call at an argument neither open nor concrete, settled (open issue 325; the review of ne4, A5): each abstract
 # place read at a fresh stand-in under its type, one per place of the call's type, as a split's arm is read: a union and a
 # tuple at each member, a concrete type as itself; `nothing` where no stand-in stands under a place's type
@@ -2083,14 +2107,15 @@ function abstract_place(st::State, @nospecialize(T), key)
         b = abstract_place(st, T.b, (key, 2)); b === nothing && return nothing
         return Union{a, b}
     end
-    if T isa DataType && T.name === Tuple.name && !any(p -> p isa Core.TypeofVararg, T.parameters)
+    if T isa DataType && T.name === Tuple.name
         ps = Any[]
         for (i, p) in enumerate(T.parameters)
-            q = abstract_place(st, p, (key, i)); q === nothing && return nothing
+            q = p isa Core.TypeofVararg ? abstract_rest(st, p, (key, i)) : abstract_place(st, p, (key, i)); q === nothing && return nothing
             push!(ps, q)
         end
         return Tuple{ps...}
     end
+    T isa UnionAll && open_tuple(T) && return T
     # a struct family (a concrete struct's `UnionAll`): at fresh stand-ins for its variables, `Vector{T} where T <: Num` at a `Vector{S}`;
     # where a variable may be a value, not a type (`HasShape{N} where N`: nothing bounds it), as Julia reads it, at the place's own type
     u = Base.unwrap_unionall(T)
@@ -2114,13 +2139,14 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     changed = false
     for i in 2:length(argtypes)
         a = argtypes[i]
-        (a isa Const || a isa Core.TypeofVararg) && continue
-        T = widenconst(a)
+        a isa Const && continue
+        va = a isa Core.TypeofVararg
+        T = va ? Base.unwrapva(a) : widenconst(a)
         (isconcretetype(T) || names_a_type(T)) && continue
-        (known_by_set(st, a) || is_box(a)) && continue
-        X = abstract_place(st, T, (atype, i))
+        (known_by_set(st, T) || is_box_type(T)) && continue
+        X = va ? abstract_rest(st, a, (atype, i)) : abstract_place(st, T, (atype, i))
         X === nothing && return nothing, T
-        X === T && continue
+        (X === T || X === a) && continue
         out[i] = X
         changed = true
     end
@@ -2243,7 +2269,7 @@ end
 # (in the module's own frames: a test of a value read at its box, or of its type, answered for the members)
 as_member(st::State, @nospecialize(u)) = first(generalize(st, is_box_type(u) ? u.parameters[1] : u))
 function member_test(st::State, sv, @nospecialize(f), argtypes::Vector{Any}, fargs)
-    length(argtypes) == 3 && own_frame(st, sv) || return nothing
+    nargs(argtypes) == 3 && own_frame(st, sv) || return nothing
     a, b = argtypes[2], argtypes[3]
     (a isa Core.TypeofVararg || b isa Core.TypeofVararg) && return nothing
     boxes(@nospecialize(x)) = !(x isa Const) && any(is_box_type, Base.uniontypes(widenconst(x)))
@@ -2824,7 +2850,7 @@ end
 const COMPILED = (Base.unwrap_unionall(Core.Compiled)::DataType).name
 is_wrapper(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === COMPILED)
 function wrapping(st::State, @nospecialize(f), argtypes::Vector{Any})
-    ((f === TW.compiled_for || f === Core.Compiled) && length(argtypes) == 2 && !(argtypes[2] isa Core.TypeofVararg)) || return nothing
+    ((f === TW.compiled_for || f === Core.Compiled) && nargs(argtypes) == 2) || return nothing
     t = widenconst(argtypes[2])
     is_wrapper(t) && return t
     X = is_box_type(t) ? t.parameters[1] : isstandin(st, t) ? st.bound[t] : (holds_standin(st, t) || known_by_set(st, t)) ? t : return nothing
@@ -3009,7 +3035,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     boxed === nothing || return box_call(interp, st, sv, boxed..., atype, max_methods)
     is_box_type(kft) && outside_signature!(st, sv, kft.parameters[1], argtypes)
     # (a variable read at its box: what makes a box of a value makes no `T` of it at a member)
-    if !open && kft === typeof(convert) && length(argtypes) == 3 && own_frame(st, sv) && argtypes[2] isa Const && is_box_type(argtypes[2].val) &&
+    if !open && kft === typeof(convert) && nargs(argtypes) == 3 && own_frame(st, sv) && argtypes[2] isa Const && is_box_type(argtypes[2].val) &&
        !ask_below(st, widenconst(argtypes[3]), argtypes[2].val) && any(p -> p === argtypes[2].val, CC.frame_instance(sv).sparam_vals)
         X = argtypes[2].val.parameters[1]
         mark!(st, sv, :obligation)
@@ -3019,7 +3045,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         return done(argtypes[2].val)
     end
     # (a conversion of a container converts each item: stated for each, or a fault as at one value)
-    if kft === typeof(convert) && ft === kft && length(argtypes) == 3 && !julia_frame(st, sv) && (i = unstated_item(interp, st, sv, argtypes)) !== nothing
+    if kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && !julia_frame(st, sv) && (i = unstated_item(interp, st, sv, argtypes)) !== nothing
         mark!(st, sv, :obligation)
         fault!(st, sv, :nomethod, fm, Msg("no method for some type of the call: ", atype, " converts each item, ", i, stated_by(i)))
         row!(st, sv, :fault, atype)
@@ -3032,13 +3058,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         return done(argtypes[3], Union{})
     end
     # (a field of a variable that a test narrowed: `field_read`)
-    if !open && kft === typeof(getproperty) && length(argtypes) == 3 && argtypes[2] isa CC.PartialStruct && argtypes[3] isa Const && reads_field(st, widenconst(argtypes[2]))
+    if !open && kft === typeof(getproperty) && nargs(argtypes) == 3 && argtypes[2] isa CC.PartialStruct && argtypes[3] isa Const && reads_field(st, widenconst(argtypes[2]))
         frt = CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
         frt === Union{} || (mark!(st, sv, :obligation); row!(st, sv, :builtin, atype); return done(frt))
     end
     # a trait's equation asked of a kept form (`_kept_equation`, trait.jl): of a wrapper, it is asked of its object; of a box,
     # it is the parameter's value at the box's trait instance (`eltype(c)` at `c::Column{T}` is `T`)
-    if open && length(argtypes) == 2 && (K = kept_form(widenconst(argtypes[2]))) !== nothing && kft isa DataType && isdefined(kft, :instance) &&
+    if open && nargs(argtypes) == 2 && (K = kept_form(widenconst(argtypes[2]))) !== nothing && kft isa DataType && isdefined(kft, :instance) &&
        !within(fm, st.root) && TW._kept_answers(kft.instance)
         W = K.parameters[1]
         if K.name === COMPILED && isstandin(st, W)
@@ -3050,7 +3076,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         end
     end
     # a box made of a value known by a trait within the box's: its members are the box's
-    if kft === ft && ft isa DataType && ft.name === Type.body.name && is_box_type(ft.parameters[1]) && length(argtypes) == 2 && !Base.has_free_typevars(ft) &&
+    if kft === ft && ft isa DataType && ft.name === Type.body.name && is_box_type(ft.parameters[1]) && nargs(argtypes) == 2 && !Base.has_free_typevars(ft) &&
        all(u -> (X = trait_of(st, u); X !== nothing && ask_below(st, X, ft.parameters[1].parameters[1])), Base.uniontypes(widenconst(argtypes[2])))
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
@@ -3059,7 +3085,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # a declared field of a box, or of a stand-in under a trait, by its name (`x.u` at `x::View{U,T}`): read and written as the trait declares it, in the
     # trait's parameters, whatever they are (the box's own methods ask the declaration of them, `_field_type_at`). A name the
     # trait does not declare, and a write to a constant field, raise at the box, and a member may take them: no raise on purpose
-    if (kft === typeof(getproperty) && length(argtypes) == 3 || kft === typeof(setproperty!) && length(argtypes) == 4) &&
+    if (kft === typeof(getproperty) && nargs(argtypes) == 3 || kft === typeof(setproperty!) && nargs(argtypes) == 4) &&
        argtypes[3] isa Const && argtypes[3].val isa Symbol && (is_box(argtypes[2]) || isstandin(st, widenconst(argtypes[2]))) && trait_of(st, widenconst(argtypes[2])) !== nothing
         X, s = trait_of(st, widenconst(argtypes[2])), argtypes[3].val
         T = TW._field_type_at(X, s)
@@ -3128,8 +3154,6 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
                 return own_read(arginfo, atype)
             end
             # settled: each abstract place read at a fresh stand-in under its type (open issue 325)
-            any(a -> a isa Core.TypeofVararg, argtypes) &&
-                (fault!(st, sv, :notyet, fm, Msg("not yet: an own call at a vararg of an abstract type: ", atype)); return own_read(arginfo, atype))
             newargs, why = abstract_args(st, argtypes, atype)
             if newargs === nothing
                 fault!(st, sv, :notyet, fm, Msg("not yet: an own call at an abstract argument no stand-in stands under: ", why))
@@ -3234,7 +3258,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         # given code, or typed by a declaration that states no concrete result: read, and the narrower result taken
         d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : by_declaration(interp, st, sv, atype, argtypes)) catch; Any end
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
-        own = kft === typeof(convert) && ft === kft && length(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
+        own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
         ((given === nothing || own) && (isop || isconcretetype(d)) && !tests_union(argtypes, d)) && return declared("")
         ms = matches(under_bound(st, atype)[3])
         kept = Any[given, d, fm]        # (the closures hold no type of their own: `OpenCall`)
@@ -3353,7 +3377,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     end
     # (a typed place's conversion of a value whose type is not wholly known, `Vector` to `Vector{Int}`: each element's is
     # Julia's to settle at run time)
-    !quiet && kft === typeof(convert) && !Base.isdispatchtuple(atype) && length(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Type && !ask_below(st, widenconst(argtypes[3]), argtypes[2].val) &&
+    !quiet && kft === typeof(convert) && !Base.isdispatchtuple(atype) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Type && !ask_below(st, widenconst(argtypes[3]), argtypes[2].val) &&
         fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
     own_frame(st, sv) && push!(frame_notes(st, sv).obligations, Obligation(atype, frame_method(sv)))
     row!(st, sv, :obligation, atype)
@@ -3444,7 +3468,7 @@ function ask_owner!(st::State, sv, @nospecialize(fm), @nospecialize(atype))
 end
 # `convert` to a type the value has: the value (Base's rule for `convert`), where every method under the bound is Julia's
 function converts_to_own(st::State, @nospecialize(atype), argtypes::Vector{Any})
-    length(argtypes) == 3 && !(argtypes[2] isa Core.TypeofVararg || argtypes[3] isa Core.TypeofVararg) || return false
+    nargs(argtypes) == 3 || return false
     t = argtypes[2] isa Const ? Type{argtypes[2].val} : widenconst(argtypes[2])
     t isa DataType && t.name === Type.body.name && t.parameters[1] isa Type || return false
     ask_below(st, widenconst(argtypes[3]), t.parameters[1]) || return false
@@ -3481,7 +3505,7 @@ const DEFAULT_SETPROPERTY = Ref{Any}(nothing)
 default_setproperty() = (m = DEFAULT_SETPROPERTY[]; m === nothing ? (DEFAULT_SETPROPERTY[] = Base.which(setproperty!, Tuple{Any, Symbol, Any})) : m)
 # (the type of the field that a store names, of a struct whose type is known)
 function named_field(argtypes)
-    length(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Symbol || return nothing
+    nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa Symbol || return nothing
     T, s = widenconst(argtypes[1]), argtypes[2].val
     return T isa DataType && isconcretetype(T) && hasfield(T, s) ? fieldtype(T, s) : nothing
 end
@@ -3489,7 +3513,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
                                argtypes::Vector{Any}, max_methods::Int, reader)
     # Base's default `getproperty` the only method under the bound: its body, `getfield(x, f)`, the field read it is, typed
     # by the table of builtins
-    if fm !== nothing && kft === typeof(getproperty) && length(argtypes) == 3
+    if fm !== nothing && kft === typeof(getproperty) && nargs(argtypes) == 3
         _, _, G0 = under_bound(st, atype)
         ms0 = matches(G0)
         if ms0 isa Vector && length(ms0) == 1 && (ms0[1]::Core.MethodMatch).method === default_getproperty()
@@ -4297,7 +4321,7 @@ function boxed_callable(st::State, @nospecialize(kft), argtypes::Vector{Any})
     if isfn(kft, BOX_FNS)
         length(argtypes) >= 3 || return nothing
         D, f = widenconst(argtypes[2]), argtypes[3]
-    elseif kft isa DataType && kft.name === Type.body.name && length(argtypes) == 2
+    elseif kft isa DataType && kft.name === Type.body.name && nargs(argtypes) == 2
         D, f = kft, argtypes[2]
     else
         return nothing
@@ -5157,29 +5181,29 @@ function CC.abstract_call_builtin(interp::BoundsInterp, f::Core.Builtin, arginfo
     st = interp.st
     (; fargs, argtypes) = arginfo
     julia_frame(st, sv) && (store_escapes!(st, sv, f, argtypes[2:end]); answer_breaks!(st, sv, f, argtypes[2:end], fargs))
-    f === isa && length(argtypes) == 3 && forwards_box(st, sv, argtypes[2]) && (st.table_hits += 1; return Const(false))
+    f === isa && nargs(argtypes) == 3 && forwards_box(st, sv, argtypes[2]) && (st.table_hits += 1; return Const(false))
     r = member_test(st, sv, f, argtypes, fargs)
     r === nothing || (st.table_hits += 1; return r)
     if !any(a -> lat_holds(st, a), argtypes)
         rt = @invoke CC.abstract_call_builtin(interp::AbstractInterpreter, f, arginfo, sv)
         # (a test of a field's value narrows the field: `field_read`)
-        (rt === Bool && (f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any}) || return rt
+        (rt === Bool && (f === isa || f === (===)) && nargs(argtypes) == 3 && fargs isa Vector{Any}) || return rt
         c = f === isa ? isa_branch(st, sv, fargs[2], argtypes[2], argtypes[3], true) :
             something(egal_branch(st, sv, fargs[2], argtypes[2], argtypes[3], true), egal_branch(st, sv, fargs[3], argtypes[3], argtypes[2], true), Some(nothing))
         return c === nothing ? rt : c
     end
-    if f === Core.ifelse && length(argtypes) == 4
+    if f === Core.ifelse && nargs(argtypes) == 4
         st.table_hits += 1
         return CC.tmerge(CC.typeinf_lattice(interp), argtypes[3], argtypes[4])
     end
     # (a test negated, as a loop's end is: the branches change places)
-    if f === Core.Intrinsics.not_int && length(argtypes) == 2 && argtypes[2] isa CC.Conditional
+    if f === Core.Intrinsics.not_int && nargs(argtypes) == 2 && argtypes[2] isa CC.Conditional
         st.table_hits += 1
         c = argtypes[2]::CC.Conditional
         return CC.Conditional(c.slot, c.elsetype, c.thentype)
     end
     rt = CC.builtin_tfunction(interp, f, argtypes[2:end], sv)
-    ((f === isa || f === (===)) && length(argtypes) == 3 && fargs isa Vector{Any} && !(rt isa Const)) || return rt
+    ((f === isa || f === (===)) && nargs(argtypes) == 3 && fargs isa Vector{Any} && !(rt isa Const)) || return rt
     c = f === isa ? isa_branch(st, sv, fargs[2], argtypes[2], argtypes[3]) :
         something(egal_branch(st, sv, fargs[2], argtypes[2], argtypes[3]), egal_branch(st, sv, fargs[3], argtypes[3], argtypes[2]), Some(nothing))
     return c === nothing ? rt : c
@@ -6164,14 +6188,14 @@ end
 # A keyword method's test of the names it is given: the names of a named tuple's type, those of them the method does not
 # state, and whether there are any; the same at every type of the values
 function of_names(@nospecialize(ft), argtypes::Vector{Any})
-    if ft === typeof(keys) && length(argtypes) == 2
+    if ft === typeof(keys) && nargs(argtypes) == 2
         N = nt_names(widenconst(argtypes[2]))
         return N === nothing ? nothing : Const(N)
-    elseif ft === typeof(Base.diff_names) && length(argtypes) == 3
+    elseif ft === typeof(Base.diff_names) && nargs(argtypes) == 3
         a, b = argtypes[2], argtypes[3]
         (a isa Const && b isa Const && a.val isa Tuple{Vararg{Symbol}} && b.val isa Tuple{Vararg{Symbol}}) || return nothing
         return Const(filter(x -> !(x in b.val), a.val))
-    elseif ft === typeof(isempty) && length(argtypes) == 2 && widenconst(argtypes[2]) === Tuple{}
+    elseif ft === typeof(isempty) && nargs(argtypes) == 2 && widenconst(argtypes[2]) === Tuple{}
         return Const(true)
     end
     return nothing
