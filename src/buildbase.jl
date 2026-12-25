@@ -210,7 +210,8 @@ const _LOWERED = Dict{String,Vector{Tuple{Module,Any,Any}}}(_BUILD_ERRORS => _lo
 foreach(include_dependency, (_BUILD_ERRORS, _BUILD_IO))
 # The functions of Julia's these two files replace methods of, by name. A process that writes an image does not read the
 # build's Base (`_build_base`): the closed check there meets the session's methods of them, whose calls left to run time
-# (`show` of a type) are none in a build. So it has no answer for such a call, and refuses none (`_read_refusals`).
+# (`show` of a type) are none in a build. So it has no answer for a call below one that prints or reads (it takes an `IO`),
+# and refuses none (`_read_refusals`).
 const _REPLACED_NAMES = Set{Symbol}()
 for (_, ex, form) in Iterators.flatten(values(_LOWERED))
     form === nothing && continue
@@ -224,7 +225,7 @@ function _in_replaced(e, parents)
     for (mi, _) in _chain_places(e, parents)
         m = mi isa Core.MethodInstance ? mi.def : nothing
         (m isa Method && (Base.moduleroot(m.module) in (Base, Core) || _is_stdlib(m.module))) || return false
-        m.name in _REPLACED_NAMES && return true
+        m.name in _REPLACED_NAMES && any(p -> p isa Type && p <: IO, (Base.unwrap_unionall(mi.specTypes)::DataType).parameters) && return true
     end
     return false
 end
