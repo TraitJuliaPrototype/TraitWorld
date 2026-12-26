@@ -95,6 +95,9 @@ function _signatures_of(@nospecialize(u))
     u.name === Base.unwrap_unionall(Core.Callable).name && length(u.parameters) >= 2 && return ((u.parameters[1], u.parameters[2]),)
     return ()
 end
+# whether a trait is a `Callable`, or an intersection of nothing but these
+_only_callables(@nospecialize(u)) = u isa DataType &&
+    (u.name === Base.unwrap_unionall(Core.All).name ? all(_only_callables, (u.parameters[1]::DataType).parameters) : !isempty(_signatures_of(u)))
 @generated _signatures(::Type{Z}) where {Z} = _signatures_of(Base.unwrap_unionall(Z))
 
 # The signature check (traits §9): `f` has a method at each `Callable` signature of the trait `Z` (a `Callable`, or

@@ -59,7 +59,8 @@ end
 #   (`f::Callable{Tuple{T}, T}, v::Vector{T}`). One that is not is not checked (`f::Callable{Tuple{T}, S}` with `S` free).
 # - An argument marked `@nospecialize` is not checked: its method is compiled without the function's type.
 # - At `Callable{A, Nothing}` the function is called for its effect: one whose result is not `nothing` enters in a function
-#   that drops it (`_for_effect`), where the argument's type is written as the trait. A method that names the function's own
+#   that drops it (`_for_effect`), where the argument's type is written as the trait. At an intersection with another trait
+#   (`All{Model, Callable{A, Nothing}}`) the value enters as it is, as the function that drops is no `Model`. A method that names the function's own
 #   type (`f::F where {F<:Callable{A, Nothing}}`) gets the function itself.
 function _check_at_entry!(m::Method)
     (isdefined(m, :source) && !(isdefined(m, :generator) && m.generator !== nothing)) || return nothing
@@ -109,7 +110,7 @@ function _check_at_entry!(m::Method)
         X = _upper(ps[i])
         ssa(Expr(:call, GlobalRef(TraitWorld, :_callable_entry_check), named(X), Core.SlotNumber(i), Core.SlotNumber(1), args))
         sigs = _signatures_of(X)
-        ps[i] === X && all(s -> s[2] === Nothing && s[1] isa DataType, sigs) || continue
+        ps[i] === X && _only_callables(X) && all(s -> s[2] === Nothing && s[1] isa DataType, sigs) || continue
         for s in sigs
             v = ssa(Expr(:call, GlobalRef(TraitWorld, :_for_effect), named(s[1]), Core.SlotNumber(i)))
             push!(pre, Expr(:(=), Core.SlotNumber(i), v))

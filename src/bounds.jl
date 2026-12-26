@@ -1182,7 +1182,7 @@ function arms_of(st::State, sv, @nospecialize(sig), t::BoundsMT, limit::Int)
         return res
     end
     # (at another owner's function read, its caller's rule asked both)
-    covers_bound(G) || read && st.invoked === nothing || fault!(st, sv, :nomethod, fm, Msg("no method for some type under the bound: ", sig))
+    covers_bound(G) || read && st.invoked === nothing || fault!(st, sv, :nomethod, fm, Msg("no method for some type under the bound: ", sig, stated_by(sig)))
     ambiguous(G) && !read && fault!(st, sv, :dispatch, fm, Msg("an ambiguity for some type under the bound: ", sig))
     ms = Any[]
     for mm in matches(G)
@@ -3111,9 +3111,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :unknown)
         return other_owner_open_call(interp, st, sv, kft, nothing, atype, argtypes, max_methods, reader)
     end
-    # a function that enters a method at `Callable{A, Nothing}` (entering.jl), at an open value: itself where its result at `A` is `nothing`, else in
+    # a function that enters a method at `Callable{A, Nothing}` (entering.jl), at an open value or one of no one type: itself where its result at `A` is `nothing`, else in
     # the function that drops it; and a call of that one is the call of what it holds, and gives `nothing`
-    if open && kft === typeof(TW._for_effect) && length(argtypes) == 3
+    if kft === typeof(TW._for_effect) && length(argtypes) == 3 && (open || !isconcretetype(widenconst(argtypes[3])))
         is_box(argtypes[3]) && (mark!(st, sv, :callable); return CC.Future(CC.CallMeta(argtypes[3], Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo())))
         w = widenconst(argtypes[3])
         F = w isa DataType && w.name === COMPILED ? w.parameters[1] : w
@@ -3129,6 +3129,12 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
                 T = R === Nothing || R === Union{} ? argtypes[3] : isconcretetype(R) ? E : Union{w, E}
                 CC.CallMeta(T, Union{}, CC.EFFECTS_TOTAL, c.info)
             end
+        elseif known_tuple(A)
+            # (a value known by its trait only: a function that gives `nothing` at `A`, whichever of the two it is)
+            mark!(st, sv, :callable)
+            sigs = TW._only_callables(w) ? TW._signatures_of(w) : ()
+            T = !isempty(sigs) && all(s -> s[2] === Nothing, sigs) ? argtypes[3] : Core.Callable{A,Nothing}
+            return CC.Future(CC.CallMeta(T, Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
         end
     end
     if open && kft isa DataType && kft.name === FOR_EFFECT && isconcretetype(kft)
@@ -4159,6 +4165,8 @@ function stated_by(@nospecialize(sig))
         Float64 in ps && return "; `T <: FloatLike` states it beside a `Float64`"
         Int in ps && return "; a number trait (`T <: IntegerLike`, `T <: FloatLike`) states it beside an `Int`"
     end
+    # (a function of one type at both places)
+    Float64 in ps && any(of_float, ps) && return "; a `T` beside a `Float64`, `0.5 * x`, is a `T` or a `Float64`: write `oftype(x, 0.5) * x`, which is a `T`"
     return ""
 end
 # an operation at a value of an open type or of one of the module's own (`any_type`: of any) (or at that type itself): of a public function, or of the module's
