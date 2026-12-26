@@ -239,7 +239,7 @@ function propose_declaration(m::Method; found = nothing)
         ct = try Base.code_typed_by_type(cs.sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
         length(ct) == 1 ? ct[1].second : Any
     end
-    rt = CC.widenconst(rt)
+    rt = _of_items(CC.widenconst(rt))
     rt === Union{} && return DeclarationProposal(m, "", "the result at the check signature is `Union{}`: the method only throws there (an assertion, a trait with no member), a symptom, not a declaration", "")
     rt === Any && return DeclarationProposal(m, "", "the result at the check signature is `Any`", "")
     if rt isa Union
@@ -253,6 +253,17 @@ function propose_declaration(m::Method; found = nothing)
     text, note = _declaration_text(m, cs, rt)
     isempty(text) && return DeclarationProposal(m, "", _BY_ITS_ARGUMENT, "")
     return DeclarationProposal(m, text, "", note)
+end
+
+# the array of a comprehension as a result says it: of its items' type, to which a declared result converts it
+function _of_items(@nospecialize(T))
+    if T isa Union
+        us = filter!(t -> !(t isa DataType && t.name === Array.body.body.name && t.parameters[1] === Union{}), Base.uniontypes(T))
+        return length(us) == 1 ? _of_items(us[1]) : T
+    end
+    b = Base.unwrap_unionall(T)
+    return T isa UnionAll && b isa DataType && b.name === Array.body.body.name && b.parameters[1] === T.var && T.var.ub !== Any ?
+           Array{_of_items(T.var.ub), b.parameters[2]} : T
 end
 
 # the method's signature as written, with the result: `f(a::A, b)::R where {T}`; an implicit variable the result names
@@ -272,12 +283,14 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
         back[v.standin] = i === nothing ? v : wvars[i]
     end
     named = IdDict{Any,TypeVar}()
+    unwritten = TypeVar[]                         # (a variable that a keyword's type alone names is in no signature)
     function unstand(@nospecialize(T), depth = 0)
         depth > 10 && return T
         if T isa DataType
             if haskey(back, T)
                 x = back[T]
                 x isa TypeVar && return x
+                occursin(r"\barg \d", x.name) || (push!(unwritten, TypeVar(Symbol(x.name), x.bound isa Type ? x.bound : Any)); return unwritten[end])
                 return get!(named, x) do
                     tv = TypeVar(Symbol("A", length(named) + 1), x.kind in (:under, :member) ? x.bound : Any)
                     push!(implicit, tv); tv
@@ -293,6 +306,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
         return T
     end
     R = unstand(rt)
+    foreach(v -> R = UnionAll(v, R), unwritten)
     # a variable that a call leaves unbound (one only a `Callable`'s inputs name, traits §9) is no value a result can name: its bound is
     for (v, _) in _callable_unbound(m)
         Base.has_typevar(R, v) && (R = UnionAll(v, R))

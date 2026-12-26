@@ -33,8 +33,6 @@ isa_name(@nospecialize(t), @nospecialize(w)) = t isa DataType && t.name === (Bas
 julias_alone(st::State, @nospecialize(atype)) = (ms = matches(under_bound(st, atype)[3]); ms isa Vector && !isempty(ms) && all(mm -> is_julias((mm::Core.MethodMatch).method.module), ms))
 const DEFAULTS = Dict{Tuple{Any,Any},Method}()
 default_method(@nospecialize(f), @nospecialize(sig)) = get!(() -> Base.which(f, sig), DEFAULTS, (f, sig))
-# (the one written for any value, `ndims(x) = ndims(typeof(x))`, beside those written for a type)
-any_method(@nospecialize(f)) = get!(() -> only(m for m in methods(f) if m.sig === Tuple{typeof(f), Any}), DEFAULTS, (f, Any))
 
 function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype), argtypes::Vector{Any},
                           si::CC.StmtInfo, max_methods::Int)
@@ -198,7 +196,7 @@ const OF_TYPE = Any[typeof(eltype), typeof(ndims), typeof(keytype), typeof(valty
 function passes_on(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any})
     if nargs(argtypes) == 2 && any(f -> f === kft, OF_TYPE) && !(argtypes[2] isa Core.TypeofVararg)
         T = widenconst(argtypes[2])
-        return exact(st, T) && only_default(st, atype, any_method(kft.instance)) ? Any[Const(kft.instance), Const(T)] : nothing
+        return exact(st, T) && julias_alone(st, atype) ? Any[Const(kft.instance), Const(T)] : nothing
     end
     kft isa DataType && kft.name === COMPILED && isconcretetype(kft) && !isempty(argtypes[2:end]) && return Any[kft.parameters[1]; argtypes[2:end]]
     kft <: Base.Fix2 && is_fix2(kft) && nargs(argtypes) == 2 && return item_call(kft, argtypes[2])
