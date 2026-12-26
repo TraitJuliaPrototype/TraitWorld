@@ -1,10 +1,15 @@
-# What the ownership of Base's functions (compiler §1.2; traits §12.2) and the rows Base declares at its own containers settle of a
-# call at an open value, without reading Julia's code (part of the bounds check, bounds.jl).
+# What is known of a call of Julia's function at an open value (part of the bounds check, bounds.jl). Julia's code is no contract, so it is not read
+# there. The ownership of Base's functions (compiler §1.2; traits §12.2) and the rows Base declares at its own containers say much; the rest is said here,
+# once for each function: what a call is, where Base's own method is the only one that may take it.
 # - Taking a tuple apart, and Base's default for a field: no package has a method there, so the call is the builtin it is.
 # - Storing in a container: a function whose owner declared that the value does not count (`setindex!(x, v, i...)`: `x` alone)
 #   takes any value, and converts it to what the container holds. So a value outside the row's place is asked as that conversion.
 # - A row that states where it calls the code it is given: the code is read there.
 # - A method of the module's own for its own type (`push!(b::RingBuffer{T}, x)`): the module's call, as one of its own functions is.
+# - A constructor of Julia's states its result by its name (`made_of`, where its type's parameters are what it holds).
+# - A call that is another call (`x > y`, `oftype(x, y)`), and one made of further calls on parts or items (`v == w`, `sum(f, v)`, `sort(v)`):
+#   those are asked (`passes_on`, `by_shape`, `by_parts`, `by_items`), each as any call at an open value is.
+# A call that none of these says is refused at its line (`unstated!`).
 
 # whether a call of Julia's function runs the module's own methods alone: each argument that counts for whose a method is (compiler §1.2) is of
 # a known type, and every method that may take the call for some type under the bound is the module's

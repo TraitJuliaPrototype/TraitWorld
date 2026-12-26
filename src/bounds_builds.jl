@@ -129,9 +129,7 @@ end
 
 # The calls into other owners' code an entry that passes makes, each with its row: its obligations, the declared and the library's functions
 # it calls at types it knows whose method is not the package's own (a declaration types the call and says nothing of a
-# build), and the calls its check left at an open value (rule 14's residuals), which no check at its types can answer.
-# A call in Julia's own code, read at an open value, is not among them: it may stand on a branch that no type takes there, and the call that is read
-# says what the pass is given. A declared call at an open value, or at one known by its trait, is none either: a method of the value's type answers it, an entry of its own
+# build), and what its check names that it rests on, which no check at its types can answer. A declared call at an open value, or at one known by its trait, is none either: a method of the value's type answers it, an entry of its own
 # package or Julia's, where a program names the type.
 function calls_out(v::BoundsVerdict, world::UInt)
     root = TW._package_root(v.method.module)

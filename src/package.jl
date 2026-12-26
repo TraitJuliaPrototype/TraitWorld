@@ -90,7 +90,7 @@ end
 
 # The key under which a check notes that it reached a function, or nothing where a later method cannot change a verdict
 # through it: the package's own functions and constructors (by their type's name), not a declared function (rule 10
-# judges its new method itself), an operation, nor Base's undeclared functions (rule 14's residual, rule 19's net)
+# judges its new method itself), an operation, nor Base's undeclared functions (called at types the caller knows)
 function _reach_key(@nospecialize(F), root::Module)
     F = Base.unwrap_unionall(F)
     F isa DataType || return nothing

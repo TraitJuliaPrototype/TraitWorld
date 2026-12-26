@@ -23,7 +23,7 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        Compiled, default_dynamic, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
        propose_declaration, package_entries, PackageCheckError,
-       check_added_behaviour, AddedBehaviour, AddedBehaviourError, method_ambiguities
+       method_ambiguities
 public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, StandInVar,
        CheckSignature, SurfaceFault, DeclarationProposal
 

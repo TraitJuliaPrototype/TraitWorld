@@ -12,8 +12,9 @@
 #   typed by Julia's own inference of the call at what the caller knows, its types and its constants (`julia_known`),
 #   never read by the check; where Julia types it `Union{}`, the raise rule
 #   (a `MethodError` a fault, a raise on purpose none);
-# - another owner's undeclared function at an open value: rule 14's residual where it is Julia's or the library's (typed
-#   at the bound by Julia's own inference: nothing is inferred at a stand-in), a fault where it is another package's;
+# - another owner's undeclared function at an open value (a stand-in, a trait's value at its box, a value of an abstract type): what the
+#   call is by its builtins and by the calls it makes of its arguments (rows.jl), else a fault that says what to write; Julia's code is
+#   no contract and is not read there;
 # - a builtin at an argument that holds a stand-in: by a table only (default deny: uniform at every type, a type test
 #   answered at the generalization, or refused); nothing is evaluated at a stand-in; a test's branch narrows a stand-in.
 # What the engine does not handle yet is refused, named "not yet: …", and counted: never accepted.
@@ -485,7 +486,7 @@ function said_once(faults::Vector{BoundsFault})
     return unique(BoundsFault[f for (k, f) in enumerate(faults) if k <= i || !of_unknown(f.what)])
 end
 of_unknown(@nospecialize(x)) = x isa Msg ? any(of_unknown, x.parts) : x isa CallText ? of_unknown(x.sig) : x isa Type && names_any(x)
-names_any(@nospecialize(t), d::Int = 0) = d < 8 && (t === Any || (t isa Union ? names_any(t.a, d + 1) || names_any(t.b, d + 1) : t isa UnionAll ? names_any(t.var.ub, d + 1) || names_any(t.body, d + 1) :
+names_any(@nospecialize(t), d::Int = 0) = d < 8 && (t === Any || (t isa DataType && t.name === TW._OPAQUE_NAME && TW.standin_id(t) > 100_000) || (t isa Union ? names_any(t.a, d + 1) || names_any(t.b, d + 1) : t isa UnionAll ? names_any(t.var.ub, d + 1) || names_any(t.body, d + 1) :
     t isa DataType ? any(p -> names_any(p, d + 1), t.parameters) : t isa Core.TypeofVararg && isdefined(t, :T) && names_any(t.T, d + 1)))
 function row!(st::State, sv, kind::Symbol, @nospecialize(sig))
     (sv === nothing || !own_frame(st, sv)) && return nothing
@@ -1031,7 +1032,6 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         haskey(exact, S) && continue
         I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
         ask_below(st, bound_of(st, S), I) && continue                # the method takes every type under the bound: the stand-in itself
-        # (Julia's code is read at an abstract type, not at each struct a method of it names: its reading would open a type for each)
         family = package_method(st, m)
         # (at an intersection, a value alone is read at its box, where each of the traits is known of it)
         J = family && is_all(I) && all(p -> p === S || !holds_type(p, S), ps) && !TW._same_type_trait(st.bound[S]) ? foldl((t, i) -> ask_meet(st, t, place_type(m, i, fixed)), (i for i in 2:length(ps) if ps[i] === S); init = st.bound[S]) : nothing
@@ -2579,8 +2579,8 @@ read_here(st::State, m::Method) = m in st.ms || read_by_check(m) ||
 # a method the library's macros wrote: a membership (`Core.implements`)
 of_library(m::Method) = (Base.unwrap_unionall(m.sig)::DataType).parameters[1] === typeof(Core.implements)
 # **Julia's implicit constructors are Julia's code over the field types,** in whichever package the struct stands: they
-# convert each argument to its field's type and make the struct, so what a call of one rests on is those conversions, and
-# it is read at the call as Julia's code is. A constructor someone wrote is its owner's.
+# convert each argument to its field's type and make the struct, so what a call of one rests on is those conversions
+# (`made_by_fields` at an open value). A constructor someone wrote is its owner's.
 julias_code(m::Method) = is_julias(m.module) || implicit_ctor(m)
 implicit_ctor(m::Method) = get!(() -> _implicit_ctor(m), IMPLICIT, m)
 const IMPLICIT = IdDict{Method,Bool}()
@@ -2642,7 +2642,7 @@ end
 # **Whose method is this** (findings 664, 712). A method that a call at an open value may run, by a third package (not the caller's, nor the
 # function's) at a type of its own that the call does not name: the method answers for itself, and no verdict of the caller's asks for it, whether
 # it is there yet or not. What it answers by: at a member of the operation's trait the contract, where it is defined (`held!`); a declared function's
-# method its declaration, there too; an undeclared function's is what the call's named residual stands for, and the check that knows the types reads it.
+# method its declaration, there too; an undeclared function's is refused at the call.
 function answers_for_itself(st::State, @nospecialize(atype), m::Method, @nospecialize(sig))
     ps = (Base.unwrap_unionall(sig)::DataType).parameters
     (is_julias(m.module) || ps[1] === typeof(Core.implements)) && return false
@@ -2828,16 +2828,14 @@ unknown_callee!(st::State, sv, @nospecialize(ft), argtypes) =
 opaque_callee(@nospecialize(ft)) = !(ft isa CC.PartialOpaque) && (t = widenconst(ft); t !== Union{} && t <: Core.OpaqueClosure)
 
 # The call rule (the review of ne4: one rule for every owner). A call is typed by:
-# - a callee that holds a stand-in and names no owner: another owner's rules under the bound (rule 14's residual where
-#   every method under the bound is Julia's, else a fault);
+# - a callee that holds a stand-in and names no owner: another owner's rules under the bound;
 # - the module's own function: read, every method under the bound an arm by substitution (`findall`); at an argument
 #   neither open nor concrete, settled (one covering method per split) and each abstract place read at a fresh stand-in
 #   under its type, else a fault;
 # - an operation or a declared function: its contract or declaration (the callee never read);
 # - the library's machinery (a method at a box): read as the compiler's rules are;
-# - the library's other functions, Julia's and another package's: at an open value under the bound (rule 14's residual for
-#   Julia's and the library's, typed at the bound by Julia's own inference; a fault for another package's; the module's
-#   code given to them not yet); at concrete types an obligation; at a value of no known type settled, else a fault.
+# - the library's other functions, Julia's and another package's: at an open value what the call is by its builtins, else a
+#   fault; at concrete types an obligation; at a value of no known type settled, else a fault.
 # The owners differ only in where a callee's verdict comes from (read here, or an obligation), never in which rules apply.
 # (what a call lets its own lookup do is that call's alone: a call of a frame inferred inside it starts with neither)
 function CC.abstract_call_gf_by_type(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
@@ -3739,6 +3737,8 @@ function _unstated_item(interp::BoundsInterp, st::State, sv, T::DataType, @nospe
         else
             Base.isdispatchtuple(Tuple{u}) && taken(st, c) && continue
         end
+        # (a string of any kind to a `String`: a row of Base's)
+        by_declaration(interp, st, sv, c, nothing) === nothing || continue
         return c
     end
     return nothing
@@ -3814,11 +3814,7 @@ function stated_chain(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @
     end
     return d
 end
-# **What Julia's code calls that the bound does not state.** A call in Julia's code that some type under the bound has no
-# method for is that code's, and rests on Julia as its caller's residual says (rule 14). The check has seen it, so the
-# caller's verdict names it: `sort` calls `isless` at the variable's type. (An operation on a value of the variable's type, or
-# on the type: a public function of Julia's, called at it. Its internal functions call each other where Julia knows.) Where no type has one and the call names a type of
-# the module's own, nothing rests on a type someone may bring: every run that gets there raises, a fault.
+# A call, as a message names it: its function at its types.
 struct CallText
     sig::Any
 end
