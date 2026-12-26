@@ -478,6 +478,15 @@ function fault!(st::State, sv, kind::Symbol, @nospecialize(owner), what; residua
     any(x -> x.kind === f.kind && x.what == f.what && x.line == f.line, v) || push!(v, f)
     return nothing
 end
+# (after a call that nothing answers, what a fault says of a value of no known type follows from it)
+function said_once(faults::Vector{BoundsFault})
+    i = findfirst(f -> f.kind in (:undeclared, :openvalue, :nomethod, :notyet), faults)
+    i === nothing && return unique(faults)
+    return unique(BoundsFault[f for (k, f) in enumerate(faults) if k <= i || !of_unknown(f.what)])
+end
+of_unknown(@nospecialize(x)) = x isa Msg ? any(of_unknown, x.parts) : x isa CallText ? of_unknown(x.sig) : x isa Type && names_any(x)
+names_any(@nospecialize(t), d::Int = 0) = d < 8 && (t === Any || (t isa Union ? names_any(t.a, d + 1) || names_any(t.b, d + 1) : t isa UnionAll ? names_any(t.var.ub, d + 1) || names_any(t.body, d + 1) :
+    t isa DataType ? any(p -> names_any(p, d + 1), t.parameters) : t isa Core.TypeofVararg && isdefined(t, :T) && names_any(t.T, d + 1)))
 function row!(st::State, sv, kind::Symbol, @nospecialize(sig))
     (sv === nothing || !own_frame(st, sv)) && return nothing
     m = frame_method(sv)
@@ -1440,6 +1449,9 @@ function _julia_rt(st::State, @nospecialize(sig), cis::Vector{Core.CodeInstance}
     ms = matches(lookup(sig, 60, st.world))
     ms isa Vector || return Any, Any, false
     isempty(ms) && return Union{}, MethodError, true
+    # (of several methods at a union, each at the members it takes, as Julia's inference asks them: `something(x, 0)` at `Union{Nothing,Int}`)
+    ss = length(ms) > 1 ? splits_of(sig) : nothing
+    ss isa Vector && (ms = Any[mm for s in ss for mm in something(matches(lookup(s, 60, st.world)), ())])
     nat = NativeInterpreter(st.world)
     rt = Union{}
     exct = Union{}
@@ -3252,8 +3264,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         return open ? bottom_checked(interp, st, sv, inner(:machinery), atype, fm) : dflt()
     end
     # a call of Julia's own settled by whose methods it may run (rows.jl): a tuple taken apart, a value stored in a container
-    if open && !isop && ft === kft && is_julias(fm) && !within(fm, TW)
-        r = settled_by_owner(interp, st, sv, kft, fm, atype, argtypes, si, max_methods)
+    if open && !isop && is_julias(fm) && !within(fm, TW)
+        r = ft === kft ? settled_by_owner(interp, st, sv, kft, fm, atype, arginfo, si, max_methods) : by_steps(interp, st, sv, kft, atype, argtypes, max_methods)
         r === nothing || return r
     end
     # a function with a contract or declarations, at an open value or a value known by its trait: the compiler's own
@@ -3551,6 +3563,8 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     end
     d = member_result(st, sv, kft, atype)
     d === nothing || return done(d)
+    c = fm === nothing || !is_julias(fm) ? nothing : at_bounds(interp, st, sv, kft, argtypes, max_methods)
+    c === nothing || (row!(st, sv, :builtin, atype); return c)
     row!(st, sv, :fault, atype)
     if fm === nothing
         why = !(ms isa Vector) ? "more than 60 methods" : isempty(ms) ? "no method" :
@@ -3830,7 +3844,7 @@ function stated_by(@nospecialize(sig))
     end
     # (a function of one type at both places)
     Float64 in ps && any(of_float, ps) && return "; a `T` beside a `Float64`, `0.5 * x`, is a `T` or a `Float64`: write `oftype(x, 0.5) * x`, which is a `T`"
-    return ""
+    return any(p -> p isa TypeVar || TW.is_standin(p), ps) ? StatingTrait(sig) : ""
 end
 # an operation at a value of an open type or of one of the module's own (`any_type`: of any) (or at that type itself): of a public function, or of the module's
 function names_open(st::State, @nospecialize(atype), any_type::Bool = false)
@@ -3865,13 +3879,6 @@ function farness(@nospecialize(sig))
     return (count(p -> narrow(p) || p isa DataType && p.name === Type.body.name && narrow(p.parameters[1]), ps),
             count(p -> p === Any, ps), count(p -> p isa DataType && p.name === Type.body.name, ps))
 end
-function say_lacks!(st::State, sv, @nospecialize(kft), ls::Vector)
-    isempty(ls) && return nothing
-    kind, what = lacks_text(kft, ls)
-    fault!(st, sv, kind, fn_module(kft), what; residual = kind === :lacks)
-    kind === :lacks && row!(st, sv, :lacks, kft)
-    return nothing
-end
 # (a fault where one of them is certain, else what the call rests on)
 function lacks_text(@nospecialize(kft), ls::Vector)
     f = kft isa DataType && isdefined(kft, :instance) ? kft.instance : kft isa DataType && kft.name === Type.body.name &&
@@ -3891,7 +3898,7 @@ struct StatingTrait
 end
 function Base.print(io::IO, x::StatingTrait)
     F = callee_type(x.sig)
-    X = F isa DataType && TW._is_operation_fn(F) ? TW._operation_of(F) : nothing
+    X = F === typeof(isless) ? TW.Comparable : F isa DataType && TW._is_operation_fn(F) ? TW._operation_of(F) : nothing
     X === nothing || print(io, " (a bound by `", X, "` states it)")
 end
 # What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
@@ -5395,7 +5402,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 catch e
                     push!(n.faults, BoundsFault(:notyet, Msg("not yet: the pass raised ", first(sprint(showerror, e), 200), " at a part the method has of a declared signature"), m.module, m.file, Int(m.line)))
                 end
-                v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
+                v = BoundsVerdict(m, sig, verdict_of(n.faults), said_once(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
                                   append!(rests, st.apart))
                 builds && (v = settle_builds!(A, st, v))
                 builds || v.verdict !== :pass || (push!(out, v); continue)

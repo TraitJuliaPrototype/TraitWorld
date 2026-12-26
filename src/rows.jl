@@ -34,8 +34,9 @@ julias_alone(st::State, @nospecialize(atype)) = (ms = matches(under_bound(st, at
 const DEFAULTS = Dict{Tuple{Any,Any},Method}()
 default_method(@nospecialize(f), @nospecialize(sig)) = get!(() -> Base.which(f, sig), DEFAULTS, (f, sig))
 
-function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype), argtypes::Vector{Any},
+function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype), arginfo::CC.ArgInfo,
                           si::CC.StmtInfo, max_methods::Int)
+    argtypes = arginfo.argtypes
     n = nargs(argtypes)
     r = n >= 2 ? as_builtin(interp, st, sv, kft, atype, argtypes, n) : nothing
     if r !== nothing
@@ -64,8 +65,6 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
         settles!(interp, st, sv, fm, atype)
         return done(X)
     end
-    r = by_shape(interp, st, sv, kft, atype, argtypes, max_methods)
-    r === nothing || return r
     r = made_of(st, kft, atype, argtypes)
     if r !== nothing && julias_alone(st, atype)
         mark!(st, sv, :builtin)
@@ -77,9 +76,11 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
     if f !== nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        return CC.abstract_call(interp, CC.ArgInfo(nothing, f), CC.StmtInfo(true, false), sv, max_methods)
+        # (a test of a variable says of it what the test it is does)
+        fargs = f[1] isa Const && f[1].val === (===) && arginfo.fargs isa Vector{Any} ? Any[nothing, arginfo.fargs[2], nothing] : nothing
+        return CC.abstract_call(interp, CC.ArgInfo(fargs, f), CC.StmtInfo(true, false), sv, max_methods)
     end
-    r = by_items(interp, st, sv, kft, atype, argtypes, max_methods)
+    r = by_steps(interp, st, sv, kft, atype, argtypes, max_methods)
     r === nothing || return r
     st.sv = sv
     # (a value the row's place takes as it is needs none of this: the declaration answers it)
@@ -120,6 +121,9 @@ function as_builtin(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @no
         ks = Int[k for k in eachindex(N) if !(N[k] in M)]
         return NamedTuple{Tuple(Symbol[N[k] for k in ks]), Tuple{Any[K.parameters[k] for k in ks]...}}
     end
+    # (the value a `Ref` made by `Ref(x)` holds)
+    kft === typeof(getindex) && n == 2 && isa_name(Base.unwrap_unionall(t), Base.RefValue) && only_default(st, atype, default_method(getindex, Tuple{Base.RefValue{Int}})) &&
+        return CC.builtin_tfunction(interp, getfield, Any[argtypes[2], Const(:x)], sv)
     pair = isa_name(Base.unwrap_unionall(t), Pair)
     (known_tuple(t) || pair) || return nothing
     if kft === typeof(getindex) && n == 3 && is_index(argtypes[3])
@@ -134,6 +138,7 @@ function as_builtin(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @no
     k = length(t.parameters)
     kft === typeof(length) && n == 2 && return Const(k)
     kft === typeof(isempty) && n == 2 && return Const(k == 0)
+    kft === typeof(reverse) && n == 2 && return Tuple{reverse(Any[t.parameters...])...}
     if kft === typeof(iterate) && n <= 3 && (n == 2 || is_index(argtypes[3]))
         i = n == 2 ? 1 : argtypes[3] isa Const ? argtypes[3].val : nothing
         i === nothing || return 1 <= i <= k ? Tuple{t.parameters[i], Int} : Nothing
@@ -179,12 +184,17 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
     end
     n = length(ts)
     isempty(ts) && return nothing
+    n == 2 && kft === typeof(fill) && ts[2] === Int && return of_types(st, Vector, ts[1:1])
+    n == 1 && kft === typeof(Iterators.reverse) && return of_types(st, Iterators.Reverse, ts)
+    n == 1 && kft === typeof(skipmissing) && return of_types(st, Base.SkipMissing, ts)
+    n == 2 && kft in (typeof(Iterators.take), typeof(Iterators.drop)) && ts[2] === Int && return of_types(st, kft === typeof(Iterators.take) ? Iterators.Take : Iterators.Drop, ts[1:1])
     n == 1 && any(f -> f === kft, FIX2) && return of_types(st, Base.Fix2{kft}, ts)
     if CC.isType(kft)
         X = kft.parameters[1]
         n == 1 && isa_name(Base.unwrap_unionall(X), NamedTuple) && (N = nt_names(X)) !== nothing && known_tuple(ts[1]) && length(ts[1].parameters) == length(N) && nt_types(X) === Tuple &&
             return Union{Any[NamedTuple{N, T} for T in tuples_of(ts[1])]...}
         n == 2 && X === Pair && return of_types(st, Pair, ts)
+        n == 1 && X === Ref && return of_types(st, Base.RefValue, ts)
         n == 2 && X isa DataType && X.name === (Base.unwrap_unionall(Pair)::DataType).name && isconcretetype(X) && ask_below(st, ts[1], X.parameters[1]) && ask_below(st, ts[2], X.parameters[2]) && return X
         n == 2 && X === Base.Generator && return of_types(st, Base.Generator, Any[ts[2], ts[1]])
         n == 2 && X === Iterators.Filter && return of_types(st, Iterators.Filter, ts)
@@ -214,6 +224,11 @@ function passes_on(st::State, @nospecialize(kft), @nospecialize(atype), argtypes
        (S = widenconst(argtypes[3]); S <: Number && isconcretetype(S) && S !== T) && only_default(st, atype, default_method(convert, Tuple{Type{BigFloat}, Int}))
         return Any[Const(T), argtypes[3]]
     end
+    n = nargs(argtypes)
+    if n == 3 && (kft === typeof(>) || kft === typeof(>=)) && only_default(st, atype, default_method(kft.instance, Tuple{Any, Any}))
+        return Any[Const(kft === typeof(>) ? (<) : (<=)), argtypes[3], argtypes[2]]
+    end
+    n == 2 && (kft === typeof(isnothing) || kft === typeof(ismissing)) && return Any[Const(===), argtypes[2], Const(kft === typeof(isnothing) ? nothing : missing)]
     kft isa DataType && kft.name === COMPILED && isconcretetype(kft) && !isempty(argtypes[2:end]) && return Any[kft.parameters[1]; argtypes[2:end]]
     kft <: Base.Fix2 && is_fix2(kft) && nargs(argtypes) == 2 && return item_call(kft, argtypes[2])
     if kft === typeof(Base.literal_pow) && nargs(argtypes) == 4 && widenconst(argtypes[2]) === typeof(^) && !(widenconst(argtypes[3]) <: Base.HWNumber)
@@ -235,8 +250,11 @@ function leaves!(out::Vector{Any}, @nospecialize(J))
     isa_name(J, Enumerate) ? leaves!(out, J.parameters[1]) : isa_name(J, Zip) ? foreach(K -> leaves!(out, K), zipped(J)) : push!(out, J)
     return out
 end
-# the item and the state of a container of Julia's own, `(item, state)`
-known_item(@nospecialize(J)) = isa_name(J, Array) ? (J.parameters[1], Int) :
+# the item and the state of a container of Julia's own, `(item, state)`; of an array through one of these, its items one by one
+const ONE_BY_ONE = Any[Base.SkipMissing, Iterators.Reverse, Iterators.Take, Iterators.Drop]
+const ONE_STATE = Any[Int, Tuple{StepRange{Int,Int}, Int}, Tuple{Int, Int}, Int]
+known_item(@nospecialize(J)) = isa_name(J, Array) ? (J.parameters[1], Int) : (w = findfirst(W -> isa_name(J, W), ONE_BY_ONE)) !== nothing ?
+    (isa_name(J.parameters[1], Array) ? (w == 1 ? CC.typesubtract(J.parameters[1].parameters[1], Missing, 0) : J.parameters[1].parameters[1], ONE_STATE[w]) : nothing) :
     J in (UnitRange{Int}, Base.OneTo{Int}, StepRange{Int,Int}) ? (Int, Int) : nothing
 # the item and the state from the leaves' own, in order
 function item_of(@nospecialize(J), xs::Vector{Any})
@@ -270,32 +288,66 @@ function collected(st::State, @nospecialize(F), @nospecialize(X), @nospecialize(
     rt = widenconst(julia_rt(st, first(generalized(st, Tuple{F, X})), max_methods))
     return rt === R ? Union{Array{Union{}, dims}, Array{R, dims}} : Array{E, dims} where {E <: R}
 end
-const FOLDS = Any[typeof(sum) => +, typeof(prod) => *, typeof(maximum) => isless, typeof(minimum) => isless]
 const SMALL = Union{Bool, Int8, Int16, Int32, UInt8, UInt16, UInt32}
+# what each function does with the items: `:fold` with the operation it names, `:left` and `:reduce` with one it is given, `:order` by `isless`
+const BY_ITEMS = IdDict{Any,Symbol}(Type{Dict} => :dict, Type{Set} => :set, typeof(only) => :item, typeof(first) => :item, typeof(cumsum) => :scan, typeof(accumulate) => :scan, typeof(iterate) => :iterate, typeof(collect) => :collect, typeof(map) => :map, typeof(foreach) => :foreach, typeof(any) => :test, typeof(all) => :test,
+    typeof(count) => :count, typeof(filter) => :filter, typeof(findfirst) => :first, typeof(findlast) => :first, typeof(findall) => :findall, typeof(join) => :join,
+    typeof(sum) => :fold, typeof(prod) => :fold, typeof(maximum) => :fold, typeof(minimum) => :fold, typeof(foldl) => :left, typeof(mapfoldl) => :left, typeof(reduce) => :reduce, typeof(mapreduce) => :reduce,
+    typeof(sort) => :order, typeof(sort!) => :order, typeof(issorted) => :order, typeof(sortperm) => :order, typeof(partialsort) => :order, typeof(argmax) => :order, typeof(argmin) => :order,
+    typeof(searchsortedfirst) => :order, typeof(searchsortedlast) => :order)
+const FOLDS = IdDict{Any,Any}(typeof(sum) => +, typeof(prod) => *, typeof(maximum) => isless, typeof(minimum) => isless)
 function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
-    st.unsaid && (st.unsaid = false; return nothing)
-    any(a -> a isa Core.TypeofVararg, argtypes) && return nothing
-    ts = Any[widenconst(a) for a in argtypes[2:end]]
+    what = get(BY_ITEMS, kft, nothing)
+    (what === nothing || any(a -> a isa Core.TypeofVararg, argtypes)) && return nothing
+    # the keywords, each of its type: a fold's `init`, an order's `by`, `lt` and `rev`
+    given = k -> nothing
+    args = argtypes[2:end]
+    if widenconst(argtypes[1]) === typeof(Core.kwcall)
+        N, K = nt_names(widenconst(argtypes[2])), nt_types(widenconst(argtypes[2]))
+        (N isa Tuple && K isa DataType && length(K.parameters) == length(N)) || return nothing
+        all(k -> what in (:fold, :left, :reduce) ? k === :init : what === :order && k in (:by, :lt, :rev), N) || return nothing
+        given = k -> (i = findfirst(==(k), N); i === nothing ? nothing : K.parameters[i])
+        given(:rev) in (nothing, Bool) || return nothing
+        args = argtypes[4:end]
+    end
+    ts = Any[widenconst(a) for a in args]
     n = length(ts)
-    fold = findfirst(p -> p[1] === kft, FOLDS)
-    what = kft === typeof(iterate) ? :iterate : kft === typeof(collect) ? :collect : kft === typeof(map) ? :map : kft === typeof(foreach) ? :foreach :
-           kft in (typeof(any), typeof(all)) ? :test : fold !== nothing ? :fold : kft === typeof(join) ? :join : return nothing
-    # the container, the code run at each item, a filter's test
-    J, f, test = nothing, nothing, nothing
-    if what === :iterate || what === :collect
+    # the container, the code run at each item, a filter's test, the operation that joins two results; `J2`: a second container, for `map(f, v, w)`
+    J, J2, f, test, op, out = nothing, nothing, nothing, nothing, get(FOLDS, kft, nothing), nothing
+    if what in (:iterate, :collect, :dict, :set, :item)
         n == 1 || what === :iterate && n == 2 || return nothing
         J = ts[1]
     elseif what === :join
         # (the items, after the stream there may be)
         i = n >= 1 && ts[1] <: IO ? 2 : 1
         i <= n && isa_name(ts[i], Base.Generator) || return nothing
-        J = ts[i]
-    elseif n == 2
-        f, J = argtypes[2], ts[2]
-    elseif n == 1 && what in (:fold, :test)
+        J, out = ts[i], i == 2 ? Nothing : all(t -> t in (String, Char), ts[2:end]) ? String : AbstractString
+    elseif what === :scan
+        n == 1 + (kft === typeof(accumulate)) || return nothing
+        op, J = n == 2 ? args[1] : (+), ts[n]
+        isa_name(J, Array) && J.parameters[2] === 1 || return nothing
+    elseif what in (:left, :reduce)
+        m = kft in (typeof(mapfoldl), typeof(mapreduce))
+        n == 2 + m || return nothing
+        m && (f = args[1])
+        op, J = args[1+m], ts[2+m]
+    elseif kft in (typeof(partialsort), typeof(searchsortedfirst), typeof(searchsortedlast))
+        n == 2 && (kft !== typeof(partialsort) || ts[2] <: Integer) || return nothing
+        J, out = ts[1], kft === typeof(partialsort) ? nothing : ts[2]
+    elseif n == 2 && (what !== :order || kft in (typeof(argmax), typeof(argmin)))
+        f, J = args[1], ts[2]
+    elseif n == 1 && what in (:fold, :test, :count, :order)
         J = ts[1]
+    elseif n == 3 && what === :map
+        f, J, J2 = args[1], ts[2], ts[3]
+        isa_name(J, Array) && isa_name(J2, Array) && J.parameters[2] === J2.parameters[2] || return nothing
     else
         return nothing
+    end
+    if what === :order
+        f !== nothing || isa_name(J, Array) && J.parameters[2] === 1 || return nothing
+        n == 2 && (f !== nothing || out !== nothing) && given(:by) !== nothing && return nothing
+        given(:by) === nothing || (f = code_at(given(:by)))
     end
     f === nothing || isconcretetype(widenconst(f)) || is_fix2(widenconst(f)) || return nothing
     if what === :map && known_tuple(J)
@@ -306,6 +358,7 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         return in_turn(rs -> length(rs) < length(us) ? Any[f, us[length(rs)+1]] : Tuple{Any[rs[findfirst(==(p), us)] for p in J.parameters]...}, interp, st, sv, argtypes, atype, max_methods)
     end
     J isa DataType && isconcretetype(J) || return nothing
+    whole = J
     if isa_name(J, Base.Generator)
         f === nothing || return nothing
         J, f = J.parameters[1], J.parameters[2]
@@ -313,60 +366,134 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     end
     isa_name(J, Iterators.Filter) && ((test, J) = (J.parameters[1], J.parameters[2]))
     J isa DataType && isconcretetype(J) || return nothing
-    what === :iterate && f === nothing && test === nothing && !isa_name(J, Zip) && !isa_name(J, Enumerate) && return nothing
+    # (a container's own `iterate`, and Base's rows at its own)
+    what === :iterate && f === nothing && test === nothing && (isa_name(J, Array) || known_item(J) === nothing) && !isa_name(J, Zip) && !isa_name(J, Enumerate) && return nothing
     what === :map && !isa_name(J, Array) && return nothing
+    what in (:filter, :first, :findall) && !(isa_name(whole, Array) && whole.parameters[2] === 1 || what === :filter && isa_name(whole, Dict)) && return nothing
     dims = test === nothing ? dims_of(J) : 1
     what === :collect && (f === nothing && test === nothing && isa_name(J, Array) || dims === nothing) && return nothing
+    J2 === nothing || (J = Zip{Tuple{J, J2}})
     LS = leaves!(Any[], J)
     all(L -> L isa DataType && isconcretetype(L) && !isa_name(L, Base.Generator) && !isa_name(L, Iterators.Filter), LS) || return nothing
-    open = Any[L for L in LS if known_item(L) === nothing]
     julias_alone(st, atype) || return nothing
     q = Any[J, f, test]
-    # each step, from the results so far: the next call (its arguments), or the result's type; `nothing`: not known
+    # the calls, one after the other, each from the results so far (`rs`): the next call (its arguments), or the result's type; `nothing`: not known
     function step(rs::Vector{Any})
         local J, f, test = q[1], q[2], q[3]
-        k = length(rs)
-        k < length(open) && return Any[Const(iterate), open[k+1]]
+        k = 0
+        ask(call...) = (k += 1; k <= length(rs) ? rs[k] : Any[call...])
         xs = Any[]
-        i = 0
         for L in LS
             x = known_item(L)
             if x === nothing
-                R = CC.typesubtract(rs[i += 1], Nothing, 0)
+                R = ask(Const(iterate), L)
+                R isa Vector{Any} && return R
+                R = CC.typesubtract(R, Nothing, 0)
                 R isa DataType && R <: Tuple && length(R.parameters) == 2 && !Base.isvarargtype(R.parameters[2]) || return nothing
                 x = (R.parameters[1], R.parameters[2])
             end
             push!(xs, x)
         end
         X, S = item_of(J, xs)
-        k -= length(open)
         if test !== nothing
-            k == 0 && return item_call(test, X)
-            rs[length(open)+1] === Bool || return nothing
-            k -= 1
+            r = ask(item_call(test, X)...)
+            r isa Vector{Any} && return r
+            r === Bool || return nothing
         end
         R = X
         if f !== nothing
-            k == 0 && return item_call(f, X)
-            R = rs[end-k+1]
-            k -= 1
+            R = J2 === nothing ? ask(item_call(f, X)...) : ask(f, X.parameters...)
+            R isa Vector{Any} && return R
             R === Union{} && return nothing
         end
         what === :iterate && return Union{Nothing, Tuple{R, S}}
         what === :foreach && return Nothing
-        what === :join && return ts[1] <: IO ? Nothing : String
+        what === :join && return out === String && !(R in (String, SubString{String}, Char) || R <: Base.HWNumber) ? AbstractString : out
         what === :test && return R === Bool ? Bool : ask_below(st, R, Base.BoolLike) ? Base.BoolLike : nothing
+        what === :item && return R
+        what === :set && return exact(st, R) ? Set{R} : Set{E} where {E <: R}
+        if what === :dict
+            R isa DataType && (isa_name(R, Pair) || known_tuple(R)) && length(R.parameters) == 2 || return nothing
+            # (code makes each pair: a key and a value of a type below)
+            return f === nothing ? Dict{R.parameters...} : of_types(st, Dict, Any[R.parameters...])
+        end
         what in (:collect, :map) && return collected(st, code_type(f), X, R, dims, max_methods)
+        if what in (:count, :filter, :first, :findall)
+            return R !== Bool ? nothing : what === :count ? Int : what === :first ? Union{Nothing, Int} : what === :findall ? Vector{Int} : whole
+        end
         isconcretetype(R) && !(R <: Type) || return nothing
+        if what === :order || op === isless
+            lt = given(:lt)
+            # (a place searched for a value: the item is compared with it)
+            x, y = out === nothing ? (R, R) : kft === typeof(searchsortedfirst) ? (R, out) : (out, R)
+            r = ask(lt === nothing ? Const(isless) : code_at(lt), x, y)
+            r isa Vector{Any} && return r
+            r === Bool || return nothing
+            what === :fold && return given(:init) in (nothing, R) ? R : nothing
+            return kft in (typeof(sort), typeof(sort!)) ? whole : kft === typeof(issorted) ? Bool : kft === typeof(sortperm) ? Vector{Int} : kft === typeof(partialsort) || f !== nothing && n == 2 ? X : Int
+        end
         # (a sum of small integers is wider)
         R <: SMALL && return nothing
-        op = FOLDS[fold][2]
-        k == 0 && return Any[Const(op), R, R]
-        return rs[end] === (op === isless ? Bool : R) ? R : nothing
+        A = given(:init) === nothing ? R : given(:init)
+        o = op isa Function ? Const(op) : op
+        if what !== :left
+            r = ask(o, R, R)
+            r isa Vector{Any} && return r
+            r === R || return nothing
+            what === :scan && return whole
+            A === R && return R
+        end
+        r = ask(o, A, R)
+        return r isa Vector{Any} ? r : r === A ? A : nothing
     end
     mark!(st, sv, :builtin)
     row!(st, sv, :builtin, atype)
     return in_turn(step, interp, st, sv, argtypes, atype, max_methods)
+end
+# **Two values compared part by part:** `x != y` is `!(x == y)`; two arrays, or two tuples of one length, are equal where their items are
+function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
+    (length(argtypes) >= 3 && !any(a -> a isa Core.TypeofVararg, argtypes)) || return nothing
+    a, b = widenconst(argtypes[2]), widenconst(argtypes[3])
+    # (the greater of two values of one type, by `isless`; a number's is its own)
+    if length(argtypes) == 3 && kft in (typeof(max), typeof(min)) || length(argtypes) == 4 && kft === typeof(clamp) && widenconst(argtypes[4]) === a
+        a === b && isconcretetype(a) && !(a <: Type) && julias_alone(st, atype) || return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        return in_turn(rs -> isempty(rs) ? Any[Const(isless), a, a] : rs[1] === Bool ? a : nothing, interp, st, sv, argtypes, atype, max_methods)
+    end
+    length(argtypes) == 3 || return nothing
+    # (`something(x, y)`: what is not `nothing`, where no `Some`, whose value is taken, is a value under the bound)
+    if kft === typeof(something)
+        ds = (default_method(something, Tuple{Nothing, Int}), default_method(something, Tuple{Int, Int}))
+        ms = matches(under_bound(st, atype)[3])
+        ms isa Vector && !isempty(ms) && all(mm -> (mm::Core.MethodMatch).method in ds, ms) || return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        return done(Nothing <: a ? Union{CC.typesubtract(a, Nothing, 0), b} : a)
+    end
+    if kft === typeof(!=)
+        only_default(st, atype, default_method(!=, Tuple{Any, Any})) || return nothing
+        ps = Any[(argtypes[2], argtypes[3])]
+    elseif kft === typeof(==)
+        ps = isa_name(a, Array) && isa_name(b, Array) ? Any[(a.parameters[1], b.parameters[1])] :
+             known_tuple(a) && known_tuple(b) && length(a.parameters) == length(b.parameters) ? Any[zip(a.parameters, b.parameters)...] : return nothing
+        julias_alone(st, atype) || return nothing
+    else
+        return nothing
+    end
+    mark!(st, sv, :builtin)
+    row!(st, sv, :builtin, atype)
+    return in_turn(rs -> length(rs) < length(ps) ? Any[Const(==), ps[length(rs)+1]...] : all(==(Bool), rs) ? Bool : all(r -> ask_below(st, r, Base.BoolLike), rs) ? Base.BoolLike : nothing,
+                   interp, st, sv, argtypes, atype, max_methods)
+end
+# what a call of Julia's is by the calls it makes of its arguments; `st.unsaid`: asked, and they did not say
+function by_steps(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
+    st.unsaid && (st.unsaid = false; return nothing)
+    for by in (by_shape, by_parts, by_items)
+        r = by(interp, st, sv, kft, atype, argtypes, max_methods)
+        r === nothing || return r
+    end
+    return nothing
 end
 # calls asked one after the other (as in `box_call`), each from the results so far; where `step` does not know, the call itself, unsaid
 function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int)
@@ -374,6 +501,7 @@ function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any
     out = CC.Future{CC.CallMeta}()
     asked = CC.Future{CC.CallMeta}[]
     q = Any[argtypes, atype, false]
+    n = length(frame_notes(st, sv).faults)
     ask(interp, sv) = while true
         if !isempty(asked)
             isready(asked[end]) || return false
@@ -386,6 +514,9 @@ function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any
         r = step(Any[widenconst(c[].rt) for c in asked])
         if r isa Vector{Any}
             push!(asked, CC.abstract_call(interp, CC.ArgInfo(nothing, r), CC.StmtInfo(true, false), sv, max_methods)::CC.Future)
+        elseif r === nothing && length(frame_notes(st, sv).faults) > n
+            out[] = CC.CallMeta(Any, Any, CC.Effects(), CC.NoCallInfo())         # (one of the calls said why)
+            return true
         elseif r === nothing
             q[3] = st.unsaid = true
             push!(asked, CC.abstract_call_gf_by_type(interp, widenconst(q[1][1]).instance, CC.ArgInfo(nothing, q[1]), CC.StmtInfo(true, false), q[2], sv, max_methods)::CC.Future)
@@ -414,7 +545,11 @@ function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     if kft === Type{Base.IteratorSize}
         exact(st, J) && alone(Base.IteratorSize, J) && alone(Base.IteratorSize, Type{J}) || return nothing
         return J <: AbstractArray ? said(Base.HasShape{ndims(J)}) : J <: Union{AbstractDict, AbstractSet} || only_default(st, Tuple{kft, Type{J}}, default_method(Base.IteratorSize, Tuple{Type{Int}})) ? said(Base.HasLength) : nothing
+    elseif kft === typeof(string)
+        # (a string is its own `string`; any other value of a type of no method of its own is printed)
+        return exact(st, J) && !(J <: AbstractString) && only_default(st, atype, default_method(string, Tuple{Int, Int})) ? said(String) : nothing
     elseif kft === typeof(isempty)
+        isa_name(J, Base.SkipMissing) && return said(Bool)
         only_default(st, atype, default_method(isempty, Tuple{Any})) || return nothing
         step = rs -> isempty(rs) ? Any[Const(iterate), c] : Nothing <: rs[1] ? Bool : nothing
     elseif filled || any(f -> f === kft, OF_SIZE)
@@ -502,4 +637,36 @@ function made_by_row(st::State, @nospecialize(kft), @nospecialize(atype), argtyp
         end && return true
     end
     return false
+end
+# **A container of values of a type below a known one** (`Vector{E} where E <: T`: `[x, x]` at `x::T`, whose item type is `x`'s own) given to a function that states
+# nothing of it: the call is asked at the bound, `Vector{T}`, and what its answer holds is held at a type below. (Not where the call stores.)
+function at_bounds(interp::BoundsInterp, st::State, sv, @nospecialize(kft), argtypes::Vector{Any}, max_methods::Int)
+    kft isa DataType && isdefined(kft, :instance) && endswith(String(nameof(kft.instance)), "!") && nargs(argtypes) > 2 && return nothing
+    args, below = copy(argtypes), Any[]
+    for i in 2:length(args)
+        args[i] isa Core.TypeofVararg && return nothing
+        T = widenconst(args[i])
+        T isa UnionAll && Base.unwrap_unionall(T) isa DataType || continue
+        us = Any[]
+        while T isa UnionAll
+            v = T.var
+            v.lb === Union{} && isconcretetype(v.ub) || return nothing
+            push!(us, v.ub)
+            T = T{v.ub}
+        end
+        isconcretetype(T) || return nothing
+        append!(below, us)
+        args[i] = T
+    end
+    isempty(below) && return nothing
+    call = CC.abstract_call(interp, CC.ArgInfo(nothing, args), CC.StmtInfo(true, false), sv, max_methods)
+    return CC.Future{CC.CallMeta}((c, _, _) -> CC.CallMeta(held_below(widenconst(c.rt), below), c.exct, c.effects, c.info), call, interp, sv)
+end
+function held_below(@nospecialize(R), below::Vector{Any})
+    R isa Union && return Union{held_below(R.a, below), held_below(R.b, below)}
+    R isa DataType && !(R in below) && any(U -> names(R, U), below) || return R
+    known_tuple(R) && return Tuple{Any[held_below(p, below) for p in R.parameters]...}
+    vs = TypeVar[]
+    ps = Any[p isa Type && any(U -> names(p, U), below) ? (push!(vs, TypeVar(:E, held_below(p, below))); vs[end]) : p for p in R.parameters]
+    return foldr((v, T) -> UnionAll(v, T), vs; init = R.name.wrapper{ps...})
 end
