@@ -115,19 +115,27 @@ end
 # where a function enters a method at `Callable{A, S}` (entering.jl), alone or in a wrapper: it has a method at `A`, else
 # the MethodError of the call that passes it, and (GT-24 (b), mine) a function whose result inferred at `A` is outside `S`
 # is refused by the TypeError a call's result would raise. A box was checked where it was made.
-@inline _callable_entry_check(::Type{Z}, d::Dynamic, @nospecialize(self), args::Tuple) where {Z} = nothing
-@inline _callable_entry_check(::Type{Z}, w::Compiled, @nospecialize(self), args::Tuple) where {Z} =
+@inline _callable_entry_check(::Type{Z}, d::Dynamic, @nospecialize(self), @nospecialize(args::Tuple)) where {Z} = nothing
+@inline _callable_entry_check(::Type{Z}, w::Compiled, @nospecialize(self), @nospecialize(args::Tuple)) where {Z} =
     _callable_entry_check(Z, getfield(w, :object), self, args)
-@inline function _callable_entry_check(::Type{Z}, @nospecialize(f), @nospecialize(self), args::Tuple) where {Z}
+@inline function _callable_entry_check(::Type{Z}, @nospecialize(f), @nospecialize(self), @nospecialize(args::Tuple)) where {Z}
     _callable_met(Z, f) || throw(MethodError(self, args))
-    for (A, S) in _signatures(Z)
-        S === Nothing && continue
-        rt = Core.Compiler.return_type(Tuple{Core.Typeof(f), (A::DataType).parameters...})
-        (rt === Union{} || typeintersect(rt, S) !== Union{}) ||
-            throw(TypeError(:Callable, "the result of the function at $(A) infers as $(rt)", S, f))
-    end
+    return _results_met(f, _signatures(Z))
+end
+# (one signature after the other, not a loop: the compiler answers it where the function's type is known)
+_results_met(@nospecialize(f), ::Tuple{}) = nothing
+@inline function _results_met(@nospecialize(f), sigs::Tuple)
+    A, S = sigs[1]
+    S === Nothing || _result_met(f, A, S)
+    return _results_met(f, Base.tail(sigs))
+end
+@inline function _result_met(@nospecialize(f), @nospecialize(A), @nospecialize(S))
+    rt = Core.Compiler.return_type(Tuple{Core.Typeof(f), (A::DataType).parameters...})
+    (rt === Union{} || typeintersect(rt, S) !== Union{}) || _result_outside(f, A, S, rt)
     return nothing
 end
+@noinline _result_outside(@nospecialize(f), @nospecialize(A), @nospecialize(S), @nospecialize(rt)) =
+    throw(TypeError(:Callable, "the result of the function at $(A) infers as $(rt)", S, f))
 
 # What a method at `Callable{A, Nothing}` is entered with: a call of a plain function or of a wrapper is the function's own,
 # compiled for its type, so a function whose result at `A` is not known to be `nothing` enters in one that drops it. One
