@@ -2208,6 +2208,8 @@ function abstract_place(st::State, @nospecialize(T), key)
         X = narrow_to!(st, key, T)
         return X === nothing ? T : X
     end
+    # (a type that is not known, what `nonmissingtype(T)` gives: some one type)
+    T === Type && return Type{abstract_place(st, Any, key)}
     if T === Any
         return get!(st.tabs.fresh, (key, T)) do
             S = TW.Opaque{fresh_number(key, T)}
@@ -2996,7 +2998,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # a keyword call: classified by the function it calls
     kft = ft === typeof(Core.kwcall) && length(u.parameters) >= 3 ? u.parameters[3] : ft
     fm = fn_module(kft)
-    open = holds_standin(st, atype) || any(a -> holds(st, a), argtypes)
+    # (what a test says of a variable is none of the call's: `&(x isa T, b)`)
+    open = holds_standin(st, atype) || any(a -> holds(st, CC.widenconditional(a)), argtypes)
     if is_unknown_way(kft) || kft === typeof(invoke)      # (`invoke` with keywords, a call of `Core.kwcall`)
         mark!(st, sv, :notyet)
         unknown_way!(st, sv, kft, argtypes)
@@ -3268,7 +3271,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         ask_declared!(st, kft, atype)
         ask_owner!(st, sv, fm, atype)
         given = first_given(st, kft, argtypes)
-        given !== nothing && open && !isop && called_by_none(st, fm, atype) && (given = nothing)
+        given !== nothing && open && !isop && (called_by_none(st, fm, atype) || made_by_row(st, kft, atype, argtypes)) && (given = nothing)
         if given !== nothing && !open && row === nothing
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
@@ -3629,6 +3632,7 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
             for e in es
                 r = CC.operation_entry_result(e::Core.SimpleVector, at)
                 r === nothing && continue
+                gives_self(e, at, p) && (r = p)
                 is_julias(m.module) && fault!(st, sv, :residual, m.module, Msg("rests on ", p, " being a member of ", X, " as every such type is, at ", atype); residual = true)
                 d = d === nothing ? r : ask_meet(st, d, r)
             end
@@ -3636,6 +3640,12 @@ function member_result(st::State, sv, @nospecialize(kft), @nospecialize(atype))
     end
     d === nothing || row!(st, sv, :declared, atype)
     return d
+end
+# (an operation's result the set states as the member's own type, asked at a member: `typemax(x)`)
+function gives_self(e::Core.SimpleVector, @nospecialize(at), @nospecialize(p))
+    (length(e) >= 5 && (e[5]::Int) & 1 != 0) || return false
+    ps = (Base.unwrap_unionall(at)::DataType).parameters
+    return any(i -> (e[5]::Int) & (1 << i) != 0 && CC.marked_self(ps[i+1]) === p, 1:length(ps)-1)
 end
 # (each trait the type is a member of, at its parameters, and the membership's method. No question of the verdict's: the callers count those
 # that no later package adds to.)

@@ -55,15 +55,17 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
         ask_below(st, widenconst(argtypes[4]), T) && return done(argtypes[4])
         return converted_to(interp, st, sv, T, argtypes[4], si, max_methods)
     end
-    # a type of Julia's called at no open value (`Vector{T}(undef, n)`): one of it is made, as Julia's own inference says at the bound
-    if kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && isconcretetype(X)) && !any(a -> holds(st, a), argtypes[2:end])
-        rt = widenconst(julia_rt(st, generalized(st, atype)[1], max_methods))
-        rt !== Union{} && isa_name(Base.unwrap_unionall(rt), X) && is_julias(X.name.module) || return nothing
-        mark!(st, sv, :builtin)
-        row!(st, sv, :builtin, atype)
+    # (a constructor states its result by its name: a type of Julia's called makes one of it. A function given to one goes where its type says)
+    if kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && isconcretetype(X) && is_julias(X.name.module))
+        given = first_given(st, kft, argtypes)
+        given === nothing || names(X, given) || return nothing
+        mark!(st, sv, :declared)
+        row!(st, sv, :declared, atype)
         settles!(interp, st, sv, fm, atype)
         return done(X)
     end
+    r = by_shape(interp, st, sv, kft, atype, argtypes, max_methods)
+    r === nothing || return r
     r = made_of(st, kft, atype, argtypes)
     if r !== nothing && julias_alone(st, atype)
         mark!(st, sv, :builtin)
@@ -277,12 +279,17 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     n = length(ts)
     fold = findfirst(p -> p[1] === kft, FOLDS)
     what = kft === typeof(iterate) ? :iterate : kft === typeof(collect) ? :collect : kft === typeof(map) ? :map : kft === typeof(foreach) ? :foreach :
-           kft in (typeof(any), typeof(all)) ? :test : fold !== nothing ? :fold : return nothing
+           kft in (typeof(any), typeof(all)) ? :test : fold !== nothing ? :fold : kft === typeof(join) ? :join : return nothing
     # the container, the code run at each item, a filter's test
     J, f, test = nothing, nothing, nothing
     if what === :iterate || what === :collect
         n == 1 || what === :iterate && n == 2 || return nothing
         J = ts[1]
+    elseif what === :join
+        # (the items, after the stream there may be)
+        i = n >= 1 && ts[1] <: IO ? 2 : 1
+        i <= n && isa_name(ts[i], Base.Generator) || return nothing
+        J = ts[i]
     elseif n == 2
         f, J = argtypes[2], ts[2]
     elseif n == 1 && what in (:fold, :test)
@@ -347,6 +354,7 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         end
         what === :iterate && return Union{Nothing, Tuple{R, S}}
         what === :foreach && return Nothing
+        what === :join && return ts[1] <: IO ? Nothing : String
         what === :test && return R === Bool ? Bool : ask_below(st, R, Base.BoolLike) ? Base.BoolLike : nothing
         what in (:collect, :map) && return collected(st, code_type(f), X, R, dims, max_methods)
         isconcretetype(R) && !(R <: Type) || return nothing
@@ -390,6 +398,41 @@ function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any
     ask(interp, sv) || push!(sv.tasks, ask)
     return out
 end
+# **What Base makes of a container's own `size` and `iterate`** (`lastindex(v)`, `eachindex(v)`, `isempty(c)`, the array a typed comprehension fills), where
+# the container's author left Base's method the only one: `size` or `iterate` is asked of the container, and the answer is of what it returns. The
+# axes of an array with Base's `axes` count from one.
+function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
+    any(a -> a isa Core.TypeofVararg, argtypes) && return nothing
+    n = length(argtypes) - 1
+    alone(f, ts...) = julias_alone(st, Tuple{Core.Typeof(f), ts...})
+    said(R) = (mark!(st, sv, :builtin); row!(st, sv, :builtin, atype); done(R))
+    n in (1, 3) || return nothing
+    filled = kft === typeof(Base._array_for)
+    c = argtypes[filled ? 3 : 2]
+    J = widenconst(c)
+    filled == (n == 3) || return nothing
+    if kft === Type{Base.IteratorSize}
+        exact(st, J) && alone(Base.IteratorSize, J) && alone(Base.IteratorSize, Type{J}) || return nothing
+        return J <: AbstractArray ? said(Base.HasShape{ndims(J)}) : J <: Union{AbstractDict, AbstractSet} || only_default(st, Tuple{kft, Type{J}}, default_method(Base.IteratorSize, Tuple{Type{Int}})) ? said(Base.HasLength) : nothing
+    elseif kft === typeof(isempty)
+        only_default(st, atype, default_method(isempty, Tuple{Any})) || return nothing
+        step = rs -> isempty(rs) ? Any[Const(iterate), c] : Nothing <: rs[1] ? Bool : nothing
+    elseif filled || any(f -> f === kft, OF_SIZE)
+        exact(st, J) && J <: AbstractArray && !(J <: Array) && (filled || ndims(J) == 1) && !is_julias(J.name.module) || return nothing
+        alone(axes, J) && alone(eachindex, J) && alone(eachindex, IndexLinear, J) && julias_alone(st, atype) || return nothing
+        filled && !(widenconst(argtypes[4]) === Base.HasShape{ndims(J)}) && return nothing
+        T = filled ? target_of(argtypes[2]) : Int
+        R = filled ? Array{T, ndims(J)} : kft === typeof(eachindex) ? Base.OneTo{Int} : kft === typeof(axes) ? Tuple{Base.OneTo{Int}} : Int
+        filled && T === Any && widenconst(argtypes[2]) !== Type{Any} && return nothing
+        step = rs -> isempty(rs) ? Any[Const(size), c] : rs[1] === NTuple{ndims(J), Int} ? R : nothing
+    else
+        return nothing
+    end
+    mark!(st, sv, :builtin)
+    row!(st, sv, :builtin, atype)
+    return in_turn(step, interp, st, sv, argtypes, atype, max_methods)
+end
+const OF_SIZE = Any[typeof(firstindex), typeof(lastindex), typeof(eachindex), typeof(axes)]
 # The values a call stores: for a row of the function's (its declared signature) whose container the call names, each argument that
 # does not count and stands where the row has a variable the container fixes: `(its place, the type it is converted to)`, for those
 # that are none yet. `nothing` where no row applies.
@@ -443,4 +486,20 @@ function stated_by_row(st::State, @nospecialize(kft), @nospecialize(atype), argt
         return each_given(code)
     end
     return nothing
+end
+# whether the only code a call gives a declared function is a type at a place the row writes `Type{T}` (`parse(Type{T}, s)`, `zeros(Type{T}, n)`):
+# what the result is of. The type's constructors and methods are its owner's, each read at its declared types.
+function made_by_row(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any})
+    tn = CC.declared_typename(kft)
+    (tn === nothing || !isdefined(tn, :declared) || any(a -> a isa Core.TypeofVararg, argtypes)) && return false
+    for e in tn.declared::Core.SimpleVector
+        (e[3] === nothing && atype <: e[1]) || continue
+        ps = (Base.unwrap_unionall(e[1])::DataType).parameters
+        all(2:length(argtypes)) do i
+            isempty(given_code(st, widenconst(argtypes[i]))) && return true
+            p = Base.unwrapva(ps[min(i, length(ps))])
+            return p isa DataType && p.name === Type.body.name && p.parameters[1] isa TypeVar && widenconst(argtypes[i]) <: Type
+        end && return true
+    end
+    return false
 end
