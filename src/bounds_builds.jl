@@ -157,14 +157,17 @@ end
 # the calls an entry makes, each with its answer
 function asked_calls(A::Asking, v::BoundsVerdict)
     out, n = calls_out(v, A.world)
-    # A call at a type that is not concrete may be made at a value the entry caught, which a build knows to be one of the
-    # errors the program raises (compiler §7.6): the call alone cannot say that, the entry whole does, and is asked first
+    # An entry whose own types are known is what a build compiles: where a call alone does not build, at its types, the entry whole may, which knows
+    # more of the value (a constant, what a constructor there put in a field). A call at a type that is not concrete may be made at a value the entry
+    # caught, which a build knows to be one of the errors the program raises (compiler §7.6): there the entry is asked first
+    known = Base.isdispatchtuple(v.sig) && !names_box(v.sig)
     whole = Ref{Any}(missing)
     function at(@nospecialize(s))
-        Base.isdispatchtuple(v.sig) && !Base.isdispatchtuple(s) && concrete_calls(s) === nothing && !CC.has_standin(s) && !names_box(s) || return answer!(A, s)
+        wide = known && !Base.isdispatchtuple(s) && concrete_calls(s) === nothing && !CC.has_standin(s) && !names_box(s)
+        wide || (a = answer!(A, s); known && a.state === :fails || return a)
         whole[] === missing && (whole[] = answer!(A, v.sig))
         w = whole[]::Answer
-        return w.state === :fails ? answer!(A, s) : Answer(w.state, w.why)
+        return w.state === :fails ? answer!(A, s) : Answer(w.state, w.why, wide ? NoneTakes[] : w.none)
     end
     return Any[(s, at(s), r) for (s, r) in out], n
 end
@@ -208,7 +211,7 @@ end
 # the package's to answer for, or at a type that is not Julia's (as `settle_builds!` reads an entry's calls)
 function known_faults(m::Method, @nospecialize(sig))
     A = Asking(Base.get_world_counter(), TW._build_base())
-    a = try answer!(A, sig) finally end_asking!(A) end
+    a = try (names_box(sig) ? ask_build(A, sig) : answer!(A, sig)) finally end_asking!(A) end
     at(kind, what) = BoundsFault(kind, what, m.module, m.file, Int(m.line))
     fs = BoundsFault[at(:nomethod, Msg("no method takes ", CallText(c), where_)) for (c, how, where_) in a.none if how === :checked || how === :ends && !all_julias(c)]
     a.state === :fails && push!(fs, at(:dispatch, Msg("it does not build: ", a.why)))

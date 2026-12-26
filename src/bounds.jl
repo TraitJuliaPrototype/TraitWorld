@@ -2763,6 +2763,9 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     end
     # (a method already at fault says why; what else the call may run is not asked beside it)
     ok || return nothing
+    # (in Julia's code read at an open value, a call at known types that raises in every run raises whatever type is brought; the module's own calls
+    # at known types a build is asked, `settle_builds!`)
+    open || own_frame(st, sv) || none_takes!(st, sv, kft, runs; certain = true)
     given = Any[]
     for (i, a) in enumerate(argtypes)
         # (a method declared at this very type, `zero(::Type{Dual})`, was read at it, with whatever it calls the type at)
@@ -2833,8 +2836,8 @@ function of_call(@nospecialize(atype), @nospecialize(s))
 end
 # (at an open type, a call in Julia's code that no method takes at a type of the module's own: it may stand on a branch that no
 # type under the bound takes, as `sort` asks `signbit` of floats. At known types a build is asked, `settle_builds!`)
-function none_takes!(st::State, sv, @nospecialize(kft), rs::Vector{Reach})
-    ls = Tuple{Any,Bool}[(s, false) for r in rs for (s, _) in r.lacks if names_own(st, s)]
+function none_takes!(st::State, sv, @nospecialize(kft), rs::Vector{Reach}; certain::Bool = false)
+    ls = Tuple{Any,Bool}[(s, ends && certain) for r in rs for (s, ends) in r.lacks if names_own(st, s)]
     own_frame(st, sv) || filter!(l -> names_open(st, l[1]), ls)
     return note_lacks!(st, sv, kft, ls)
 end
@@ -4767,7 +4770,7 @@ _trip_stop(@nospecialize(y)) = isbits(y) || y isa Symbol || y isa String || y is
     y isa CC.InferenceState || y isa CC.InferenceResult
 is_standin_type(st::State, @nospecialize(y)) = y isa DataType && (TW.is_standin(y) || haskey(st.bound, y))
 function trip_holds(st::State, @nospecialize(x))::Bool
-    x isa DataType && (m = get(st.tmemo, x, nothing); m !== nothing) && return m
+    x isa DataType && (m = get(st.tmemo, x, nothing)::Union{Nothing,Bool}; m !== nothing) && return m
     seen = IdSet{Any}()
     work = Any[x]
     found = false
@@ -6084,9 +6087,15 @@ function net_residuals(r::BoundsReport)
     return out
 end
 # the faults of the entry `m` at the signature `cs`, which another package's types give it (the second net, rule 19): read as an entry where
-# they leave a variable open, asked as a build asks it where they do not
-faults_at(m::Method, cs::TW.CheckSignature) = !(CC.has_standin(cs.sig) || names_box(cs.sig)) ? known_faults(m, cs.sig) :
-    BoundsFault[f for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts for f in v.faults]
+# they leave a variable open, asked as a build asks it where they do not. (At a box a build asks at the members there are: where it says no, which it
+# does of an operation with no member yet, the entry is read at the box)
+function faults_at(m::Method, cs::TW.CheckSignature)
+    if !CC.has_standin(cs.sig)
+        fs = known_faults(m, cs.sig)
+        (isempty(fs) || !names_box(cs.sig)) && return fs
+    end
+    return BoundsFault[f for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts for f in v.faults]
+end
 const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
 read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
 discharged(m::Method) = passed(m.module) && read_by_check(m)
