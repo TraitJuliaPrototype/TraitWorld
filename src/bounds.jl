@@ -81,7 +81,7 @@ struct BoundsReport
     mod::Module
     verdicts::Vector{BoundsVerdict}
     seconds::Float64
-    surface::Vector{Any}        # at a module's end, the faults of its surface (rules 6, 8 and 12: `TraitWorld._surface_faults`)
+    surface::Vector{Any}        # at a module's end, the faults of its surface (rules 5, 6, 8 and 12: `surface_faults`)
 end
 passes(r::BoundsReport) = isempty(r.surface) && all(v -> v.verdict === :pass, r.verdicts)
 
@@ -6835,6 +6835,18 @@ function end_asking_code!(M::Module)
     return nothing
 end
 
+# The faults of the module's surface (rules 5, 6, 8 and 12), with the results the check found. **A constructor states its result by its
+# name** (rule 5, finding 584): `T(…)` needs no written result where each reading of it returns a `T`; any other needs one.
+function surface_faults(M::Module, r::BoundsReport)
+    vs = IdDict{Method,Vector{BoundsVerdict}}()
+    foreach(v -> push!(get!(Vector{BoundsVerdict}, vs, v.method), v), r.verdicts)
+    named(v) = (Base.unwrap_unionall(v.sig)::DataType).parameters[1].parameters[1]
+    constructs(m) = haskey(vs, m) && all(v -> v.sig !== nothing && v.rt <: named(v), vs[m])
+    return first(TW._surface_faults(M; own = true, constructs) do m
+        haskey(vs, m) && vs[m][1].sig !== nothing ? (first(check_signatures_of(m)), vs[m][1].rt) : nothing
+    end)
+end
+
 # (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
 # in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
@@ -6855,7 +6867,7 @@ function check_at_end(M::Module, mode::Int)
     r = try
         TW._outside_the_image() do
             r = check_bounds(M; ms, keep = K)
-            append!(r.surface, first(TW._surface_faults(_ -> nothing, M; own = true, rule5 = false)))
+            append!(r.surface, surface_faults(M, r))
             r
         end
     finally

@@ -397,8 +397,9 @@ end
 
 # The faults of a module's surface (rules 5, 6, 8 and 12), and the methods exempt from rule 5. `found(m)`: what the check of the
 # entries found at `m`, its check signature and the result there, for the proposal (`nothing`: it was not checked).
-# (`rule5 = false`: the bounds engine's, which does not ask for a declared signature yet, finding 584)
-function _surface_faults(found, M::Module; own::Bool = false, rule5::Bool = true)
+# (`constructs`: whether the check found that a constructor's method returns what its name states, a `T` of `T(…)`: it needs no
+# written result. Asked by the bounds engine, finding 584)
+function _surface_faults(found, M::Module; own::Bool = false, constructs = Returns(false))
     faults = SurfaceFault[]
     exempt = String[]
     public = _public_items(M)
@@ -414,8 +415,8 @@ function _surface_faults(found, M::Module; own::Bool = false, rule5::Bool = true
         # a written result over a signature that is not rule 6's declares nothing (refused at the definition in enforce
         # mode): a rule 6 fault, not a missing declaration
         by === nothing && _written_result(m) && !isempty(_signature_not_rule6(m.sig)) && (by = :implicit)
+        by === nothing && f isa Type && constructs(m)::Bool && (by = :implicit)
         if by === nothing
-            rule5 || continue
             why = String[]
             _written_result(m) || push!(why, "its result is not written")
             append!(why, _signature_not_rule6(m.sig))
