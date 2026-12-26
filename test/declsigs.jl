@@ -142,5 +142,5 @@ end
     r = check_declared(DV)
     @test length(r.faults) == 1 && r.faults[1].kind === :disjoint
     m = TraitWorld._verdict_message(r.faults[1])
-    @test occursin("vapply(f::Callable{Tuple{T}, S}", m) && occursin("outside S", m)
+    @test occursin(r"vapply\(f::(Core\.)?Callable\{Tuple\{T\}, S\}", m) && occursin("outside S", m)
 end
