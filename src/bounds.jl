@@ -4121,7 +4121,7 @@ function lacks_of(st::State, owner, es::Vector{Any})
     known && isempty(out) && union!(st.whole, seen)
     return out
 end
-# (the plainest first: an operation on values, then one on a type, at an argument not known, at a type a branch narrowed)
+# (the plainest first, all of that rank named: an operation on values, then one on a type, at an argument not known, at a type a branch narrowed)
 function farness(@nospecialize(sig))
     ps = (Base.unwrap_unionall(sig)::DataType).parameters[2:end]
     narrow(@nospecialize(p)) = p isa TypeVar && !(p.ub === Any || TW._istrait_type(p.ub))
@@ -4133,7 +4133,10 @@ function say_lacks!(st::State, sv, @nospecialize(kft), ls::Vector)
     f = kft isa DataType && isdefined(kft, :instance) ? kft.instance : kft isa DataType && kft.name === Type.body.name &&
         (X = Base.unwrap_unionall(kft.parameters[1])) isa DataType ? X.name.name : kft
     ls = sort(ls; by = l -> farness(l[1]))
-    text(xs) = Msg("`", f, "` calls ", CallText(xs[1][1]), (Msg(", ", CallText(x[1])) for x in xs[2:min(end, 3)])..., length(xs) > 3 ? Msg(" and ", length(xs) - 3, " more") : "")
+    function text(xs)
+        n = min(length(xs), max(3, count(x -> farness(x[1]) == farness(xs[1][1]), xs)))
+        return Msg("`", f, "` calls ", CallText(xs[1][1]), (Msg(", ", CallText(x[1])) for x in xs[2:n])..., length(xs) > n ? Msg(" and ", length(xs) - n, " more") : "")
+    end
     none = filter(last, ls)
     isempty(none) || return fault!(st, sv, :nomethod, fn_module(kft), Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : ""))
     fault!(st, sv, :lacks, fn_module(kft), Msg(text(ls), ", which the bound does not state"); residual = true)
