@@ -165,10 +165,11 @@ function asked_calls(A::Asking, v::BoundsVerdict)
     # An entry whose own types are known is what a build compiles: where a call alone does not build, at its types, the entry whole may, which knows
     # more of the value (a constant, what a constructor there put in a field). A call at a type that is not concrete may be made at a value the entry
     # caught, which a build knows to be one of the errors the program raises (compiler §7.6): there the entry is asked first
-    known = Base.isdispatchtuple(v.sig) && !names_box(v.sig)
+    one = Base.isdispatchtuple(v.sig)
+    known = one && !names_box(v.sig)
     whole = Ref{Any}(missing)
     function at(@nospecialize(s))
-        wide = known && !Base.isdispatchtuple(s) && concrete_calls(s) === nothing && !CC.has_standin(s) && !names_box(s)
+        wide = one && !Base.isdispatchtuple(s) && concrete_calls(s) === nothing && !CC.has_standin(s) && !names_box(s)
         wide || (a = answer!(A, s); known && a.state === :fails || return a)
         whole[] === missing && (whole[] = answer!(A, v.sig))
         w = whole[]::Answer
