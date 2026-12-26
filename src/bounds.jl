@@ -3066,10 +3066,13 @@ function by_declaration(interp::BoundsInterp, st::State, sv, @nospecialize(atype
     st.allow_inner = true
     return try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing finally st.allow_inner = prev end
 end
+# (stage `one`'s instrument, E-1015, not to be merged: every call the check types in the code it reads, `(instance, statement, call's type)`)
+const SEEN = Ref{Any}(nothing)
 function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                    @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
     st = interp.st
     st.sv = sv
+    SEEN[] === nothing || !get(kws, :operation, true) || !code_frame(st, sv) || push!(SEEN[]::Set{Any}, (CC.frame_instance(sv), sv.currpc, atype))
     # (the module's own function is read whether its result is used or not: `read_si`)
     function dflt(ai = arginfo, at = atype, si = si; allow::Bool = false, @nospecialize(read = nothing))
         st.sv = sv
