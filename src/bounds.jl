@@ -1,8 +1,7 @@
 # The bounds check (the architecture moves, move 2; the design `writeup/plans/2026-12-19-fta2-bounds-check.md`): a
 # package's method checked by one typing pass of its body at its check signature, with the stand-ins made opaque by the
-# transfer functions (form A, E-645). A clean-room engine beside the present check, compiled in where TraitWorld's
-# preference `bounds_engine = true` is set: there `check_bounds(M)`, and the engine of every module's end and later edit
-# (`bounds_engine!(false)` switches it off for a session's own modules).
+# transfer functions (form A, E-645). It is the one check of a fully typed module: at its end, at a later edit, and where it is asked for
+# (`check_bounds(M)`, `check_fully_typed(M)`).
 #
 # The pass reads only the module's own code. Its rules at a call:
 # - an operation, or a declared function: typed by the contract or the declaration; the callee is never read;
@@ -104,8 +103,8 @@ end
 FrameNotes() = FrameNotes(BoundsFault[], BoundsFault[], Obligation[], CallRow[], Any[], Tuple{Int,CC.InferenceResult}[], Any[], Tuple{Any,Bool}[], Tuple{Any,Bool}[])
 # A question whose answer a verdict rests on, and which Julia's edges do not hold: the engine's own lookups (`:lookup`: the
 # signature, the mode), results of Julia's it asked for (`:julia`: the call; `:known`: at its constants), tests of types that name an open set
-# (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:checked`, `:discharged`, `:residuals`,
-# `:trusted`), and the types an operation's method is read at (`:signature`); in a kept verdict also Julia's code (`:code`),
+# (`:subtype`, `:meet`: the two types), what it asked of another package's check (`:passed`, `:checked`, `:discharged`, `:residuals`),
+# and the types an operation's method is read at (`:signature`); in a kept verdict also Julia's code (`:code`),
 # a global (`:global`) and the method an `invoke` runs (`:invoke`). `answer_of` answers each.
 struct Ask
     kind::Symbol
@@ -3337,9 +3336,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         foreach(m -> owner_asks!(st, sv, fm, atype, m), stated[2])
         asked = call -> given_calls(call, interp, st, sv, stated[1], atype, max_methods)
     end
-    # a declared function at concrete types: its declaration where trusted, met with Julia's own result; never the callee
+    # a declared function at concrete types: its declaration where it is Julia's (Base's gate holds its methods to it), met with Julia's own result; never the callee
     tn = CC.declared_typename(kft)
-    tn === nothing || is_julias(tn.module) || asked!(st, :trusted, tn)
     drt = nothing
     if !open && tn !== nothing && isdefined(tn, :declared) && CC.declared_entries_trusted(tn)
         # (which signature holds the call is a question where none does, too)
@@ -5742,8 +5740,7 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                       keep = nothing, refusals::Bool = false, at::Union{Nothing,TW.CheckSignature} = nothing, builds::Bool = true)
     t0 = time()
     PROGRESS[] = get(ENV, "FTA2_PROGRESS", "") == "1"; TRACE[] = get(ENV, "FTA2_TRACE", "") == "1"
-    # (the build's replacements of Base defined before the world is taken, as the present check reads them: the review
-    # of ne4, D2)
+    # (the build's replacements of Base defined before the world is taken: the review of ne4, D2)
     base = TW._build_base()
     world = Base.get_world_counter()
     C = cache_of(world)
@@ -6040,14 +6037,16 @@ function net_residuals(r::BoundsReport)
         pat = F isa DataType && isdefined(F, :instance) && F <: Function ? TW._generalize(c.sig) : nothing
         pat === nothing && continue
         had = get!(Vector{Any}, by, F)
-        TW._listed(had, (v.method, F.instance, pat), 3) && continue
+        TW._has_residual(had, (v.method, F.instance, pat)) && continue
         x = (v.method, F.instance, pat, nothing)        # (its text is the pattern's, printed where a finding names it)
         push!(had, x); push!(out, x)
     end
     return out
 end
-# the faults of the entry `m` at the signature `cs`, which another package's types give it (the second net, rule 19)
-faults_at(m::Method, cs::TW.CheckSignature) = BoundsFault[f for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts for f in v.faults]
+# the faults of the entry `m` at the signature `cs`, which another package's types give it (the second net, rule 19): read as an entry where
+# they leave a variable open, asked as a build asks it where they do not
+faults_at(m::Method, cs::TW.CheckSignature) = !(CC.has_standin(cs.sig) || names_box(cs.sig)) ? known_faults(m, cs.sig) :
+    BoundsFault[f for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts for f in v.faults]
 const READ = IdDict{Module,IdSet{Method}}()     # the methods a package's check read: an obligation on another is not discharged
 read_by_check(m::Method) = m in get(READ, TW._package_root(m.module), IdSet{Method}())
 discharged(m::Method) = passed(m.module) && read_by_check(m)
@@ -6133,7 +6132,6 @@ function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt
     kind === :checked && return checked(a::Module)
     kind === :discharged && return discharged(a::Method)
     kind === :residuals && return residuals_of(a::Module) > 0
-    kind === :trusted && return CC.declared_entries_trusted(a::Core.TypeName)
     error("no question of a kept verdict: ", kind)
 end
 function same_answer(@nospecialize(a), @nospecialize(b))
@@ -6808,12 +6806,6 @@ function owners_asked(K::Kept)
 end
 const RECHECKED = Ref(0)                      # the entries checked again since a verdict of theirs ended, in the process
 
-# The engine at a module's end and an edit (the review of ne4, D1; open issue 329): where the library's preference
-# `bounds_engine` compiles the engine in, it is the engine of every module's end and edit, so that the preference, which
-# keys the library's image, keys every checked package's image through it: an image the present check wrote is never
-# loaded by a process with the engine, nor the reverse. `bounds_engine!(false)` switches it off for a session's own
-# modules only; a process that writes an image always checks with the engine its library was compiled with.
-const ENGINE = Ref(true)
 # (the knobs are read from the process's environment at each check, `check_bounds`, not from the image: a value read
 # while the library's image was written would stay in it)
 const PROGRESS = Ref(false)
@@ -6825,9 +6817,6 @@ function trace(kind::Symbol, @nospecialize(x))
     (n <= 400 || n % 1000 == 0) && (println(stderr, "[", kind, " ", n, "] ", first(string(x), 400)); flush(stderr))
     return nothing
 end
-bounds_engine!(on::Bool) = (ENGINE[] = on; nothing)
-use_bounds() = ENGINE[] || ccall(:jl_generating_output, Cint, ()) != 0
-
 # a fault's text in the words of the method checked: a stand-in by the name of the variable it stands for
 function in_its_words(m::Method, s::String)
     for v in check_signature_of(m).vars
@@ -6835,7 +6824,7 @@ function in_its_words(m::Method, s::String)
     end
     return s
 end
-function TW._show_refusal(io::IO, r::BoundsReport)
+function show_refusal(io::IO, r::BoundsReport)
     print(io, "the check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
           " of ", length(r.verdicts), " methods", isempty(r.surface) ? "" : string(", and ", length(r.surface), " of its surface's declarations"))
     foreach(f -> TW._show_surface_fault(io, f), r.surface)
@@ -6880,7 +6869,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::BoundsReport)
         t = given_text(own, carried)
         print(io, r.mod, ": fully typed", t, "; ", length(r.verdicts), " entries")
     else
-        TW._show_refusal(io, r)
+        show_refusal(io, r)
         all(iszero, own .+ carried) || print(io, "\n  beside these", given_text(own, carried))
     end
     foreach(x -> print(io, "\n  assumed: ", assumed_text(x)), used)
@@ -6922,7 +6911,7 @@ function drop_code!()
     return n
 end
 
-# The reach of a module's check (as the present check's, `_record_entry_reach!`): each function the entries' own code
+# The reach of a module's check (`_record_entry_reach!`): each function the entries' own code
 # calls, by the key a later method is looked up by (`_edit_keys`), with the entries that call it. A method defined after
 # the module's end is checked again where its key is reached (traits §14.3).
 function record_reach!(M::Module, r::BoundsReport)
@@ -6950,13 +6939,13 @@ end
 
 # Rule 10's judge (`TraitWorld._judge_results`, traits §6.8): each method read at the check signature of a meeting with a declared signature, as an
 # entry is at its own. A row: the request's number, the signature, the result, the number of faults (of a method that only raises there: whether
-# one makes it), no branch, the variables. `reach`: the functions its code calls, a later method of which has it judged again
+# one makes it). `reach`: the functions its code calls, a later method of which has it judged again
 function read_meetings!(rows::Vector{Any}, reqs::Vector{Tuple{Int,Method,TW.CheckSignature}}, reach)
     R = IdDict{Any,Vector{Method}}()
     TW._outside_the_image() do
         for (i, m, cs) in reqs
             for v in check_bounds(m.module; ms = Method[m], at = cs, builds = false).verdicts
-                push!(rows, (i, v.sig, v.rt, length(v.faults), "", cs.vars))
+                push!(rows, (i, v.sig, v.rt, length(v.faults)))
                 note_reach!(R, v, TW._package_root(m.module))
             end
         end
@@ -7015,8 +7004,8 @@ function settle_methods!(M::Module, r::BoundsReport, ms::Vector{Method})
     end
 end
 
-# (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
-# in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
+# (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time in it;
+# `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
 function check_at_end(M::Module, mode::Int)
     knob = haskey(ENV, "JULIA_TW_PACKAGE_CHECK")
@@ -7050,7 +7039,7 @@ function check_at_end(M::Module, mode::Int)
     if knob
         c1 = Base.cumulative_compile_time_ns()
         Base.cumulative_compile_timing(false)
-        println(stderr, "[package check] (bounds) ", M, ": ", length(r.verdicts), " methods in ", round(t1 - t0; digits = 2),
+        println(stderr, "[package check] ", M, ": ", length(r.verdicts), " methods in ", round(t1 - t0; digits = 2),
                 " s, of which compiling ", round((c1[1] - c0[1]) / 1e9; digits = 2), " s (recompiling ",
                 round((c1[2] - c0[2]) / 1e9; digits = 2), " s); the drop ", round(time() - t1; digits = 2), " s")
     end
@@ -7073,8 +7062,8 @@ function check_at_end(M::Module, mode::Int)
 end
 
 # A method `m` defined after the end of the checked module `M`, which changes the entries `again` (`_package_check_edit`):
-# they are checked again in the new world. The owner's own edit is refused in enforce mode (the method goes, as the
-# present check's); another module's method (a pirate, traits §12.2) is refused where its module is in
+# they are checked again in the new world. The owner's own edit is refused in enforce mode (the method
+# goes); another module's method (a pirate, traits §12.2) is refused where its module is in
 # `@enforce_fully_typed`, else reported to it.
 function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     root = TW._package_root(M)
@@ -7098,7 +7087,6 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
         settle_methods!(M, r, Method[m])
         return nothing
     end
-    PASSED[root] === false && TW._mark_check!(M, false)
     if m.module !== M
         msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
                      ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,
@@ -7119,5 +7107,5 @@ include("bounds_builds.jl")
 
 end # module Bounds
 
-using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict, check_fully_typed, FullyTypedModuleReport, program_report, promised
-export check_bounds, bounds_engine!, BoundsReport, builds_ahead, program_report, promised
+using .Bounds: check_bounds, BoundsReport, BoundsVerdict, check_fully_typed, FullyTypedModuleReport, program_report, promised
+export check_bounds, BoundsReport, program_report, promised

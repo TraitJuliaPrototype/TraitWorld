@@ -1,9 +1,8 @@
 # Where packages meet (the design of fully typed packages, rules 3, 17 and 19; traits §14.4).
 # - Rule 19, the second net: a package's precompile checks, at its own types, the checked packages' code its methods and
 #   memberships change: an entry that rests on Julia's undeclared function at a variable of its own (rule 14's residual),
-#   where the package adds a method of that function at its types; an entry whose code, followed into Julia's, tests its
-#   variable against an abstract type, where the package declares a type under it; and the methods at a checked
-#   package's trait, at the package's member. Reported to the type's owner; refused where the package is in
+#   where the package adds a method of that function at its types; and the methods at a checked package's trait, at the
+#   package's member. Reported to the type's owner; refused where the package is in
 #   `@enforce_fully_typed` (rule 1).
 # - Rule 17: an ambiguity between two packages' methods, met when they are loaded together, is reported to the one who
 #   loads them, who resolves it by defining the method (rule 3). A membership's is the runtime's report (compiler §5.4).
@@ -17,30 +16,22 @@
 const _RESIDUALS = IdDict{Any,Vector{Any}}()
 # the package roots whose modules ran the package check: their residuals are registered
 const _CHECKED_ROOTS = Base.IdSet{Module}()
-# A type test met in Julia's code at an entry's variable (rule 7's listed test, traits §14.4): `(entry, isa, S, what, k)`,
-# the tested abstract type `S` and the entry's variable `k`. Tested type => the residuals at it
-const _TESTED = IdDict{Any,Vector{Any}}()
 
 function _register_residuals!(root::Module, res::Vector{Any})
     push!(_CHECKED_ROOTS, root)
     for r in res
         f = getfield(r, 2)
-        if nfields(r) == 5 && f === isa
-            v = get!(Vector{Any}, _TESTED, getfield(r, 3))
-            _listed(v, r, 5) || push!(v, r)
-            continue
-        end
         f isa Function || continue           # a constructor's residual: no other package adds a method of it
         v = get!(Vector{Any}, _RESIDUALS, f)
-        _listed(v, r, 3) || push!(v, r)
+        _has_residual(v, r) || push!(v, r)
     end
     return nothing
 end
-# whether the entry has a residual of the same `k`-th part in `v` (each residual's type is its own, as its function's is: read by `getfield`,
+# whether the entry has a residual of the same call in `v` (each residual's type is its own, as its function's is: read by `getfield`,
 # in no closure, so that a load compiles nothing for it)
-function _listed(v::Vector{Any}, @nospecialize(r), k::Int)
+function _has_residual(v::Vector{Any}, @nospecialize(r))
     for x in v
-        getfield(x, 1) === getfield(r, 1) && getfield(x, k) == getfield(r, k) && return true
+        getfield(x, 1) === getfield(r, 1) && getfield(x, 3) == getfield(r, 3) && return true
     end
     return false
 end
@@ -94,7 +85,7 @@ _net_on() = ccall(:jl_generating_output, Cint, ()) == 1 && get(ENV, "JULIA_TW_SE
     AddedBehaviour
 
 What the second net (rule 19) found: a checked package's entry (`entry`), at the signature `sig` that the checking
-package's types give it, has the faults `faults`. `by` is the checking package's method or membership that reaches the
+package's types give it, has the faults `faults` (each a `BoundsFault`). `by` is the checking package's method or membership that reaches the
 entry there; `via`, how: rule 14's residual the entry rests on (the call of Julia's undeclared function at its own
 variable), or the membership.
 """
@@ -104,14 +95,14 @@ struct AddedBehaviour
     entry::Method
     sig::Any
     via::String
-    faults::Vector{StandInFault}
+    faults::Vector{Any}
 end
 
 function Base.show(io::IO, ::MIME"text/plain", a::AddedBehaviour)
     print(io, a.by, "\n    reaches ", _owner_name(_package_root(a.entry.module)), "'s ", _callform(a.sig), " (",
           a.entry.name, " at ", basename(string(a.entry.file)), ":", a.entry.line, ")\n    ", a.via)
     for f in a.faults
-        print(io, "\n    - ", f.what)
+        print(io, "\n    - ", f.what, " (", basename(string(f.file)), ":", f.line, ")")
     end
 end
 
@@ -165,7 +156,7 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
             own |= _names_own_type(v, root)
         end
         own || continue
-        cs = check_signature(entry; overrides, counts = _by_bounds())
+        cs = check_signature(entry; overrides, counts = true)
         cs.sig === nothing && continue
         any(it -> it[2] === entry && it[3].sig == cs.sig, items) && continue
         push!(items, (string("the method ", _callform(pm.sig), " (", basename(string(pm.file)), ":", pm.line, ")"), entry, cs,
@@ -175,36 +166,6 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
                              " (rule 14's residual), here at your type, where your method answers it"), pm))
     end
     return
-end
-
-# The entries a type `T` the package at `root` declares reaches: each entry of another checked package whose code, followed
-# into Julia's, tests its variable against an abstract type `T` is under. Checked at `T`, which takes the branch the
-# stand-in did not
-function _tested_items!(items, @nospecialize(T), root::Module)
-    for (S, recs) in _TESTED
-        T <: S || continue
-        for (entry, _, _, what, k) in recs
-            _package_root(entry.module) === root && continue
-            cs = try check_signature(entry; overrides = Dict{Int,Any}(k => T)) catch; continue end
-            cs.sig === nothing && continue
-            any(it -> it[2] === entry && it[3].sig == cs.sig, items) && continue
-            push!(items, (string("the type `", T, " <: ", S, "`"), entry, cs,
-                          string("which rests on ", replace(what, r"Opaque\{\d+\}" => "…"), ": a type test in Julia's code at a ",
-                                 "variable of its own (a residual), here at your type, which takes the branch the check did not"), nothing))
-        end
-    end
-    return
-end
-
-# the concrete types a module declares: rule 19's trigger at a tested type
-function _declared_types(M::Module)
-    out = Any[]
-    for nm in names(M; all = true)
-        Base.invokelatest(isdefinedglobal, M, nm) || continue
-        T = try Base.invokelatest(getglobal, M, nm) catch; continue end
-        (T isa DataType && isconcretetype(T) && parentmodule(T) === M) && push!(out, T)
-    end
-    return out
 end
 
 # The entries a membership `S` of the trait instance `inst` reaches: the methods at a checked package's trait, at `S`
@@ -233,9 +194,8 @@ Rule 19, the second net: the checked packages' code that `M`'s methods and membe
   `v::Vector{T}`): the entry, checked at the signature `M`'s types give that variable.
 - Each membership `M` declared in this session (while its package precompiles) in a checked package's trait: the
   methods at the trait, checked at the member.
-- Each concrete type `M` declares under an abstract type that a checked package's entry tests its variable against, in
-  Julia's code (`x isa Number` in Base's code at the entry's variable): the entry, checked at that type.
-Each is the closed check of a package at that signature, with the entry's own module as the owner of its code; a
+Each is checked at that signature: where the package's types leave a variable open, as the entry's own check reads it, and
+at known types, as a build asks it; a
 finding is an entry with a "no method" its owner answers for, or a call a closed build refuses. Run at the end of each
 module of a package that precompiles; `JULIA_TW_SECOND_NET=0` turns it off.
 """
@@ -253,38 +213,11 @@ function check_added_behaviour(M::Module; memberships::Vector{Any} = Any[])
     for (_, inst, S) in memberships
         _membership_items!(items, inst, S, world)
     end
-    if !isempty(_TESTED)
-        for T in _declared_types(M)
-            _tested_items!(items, T, root)
-        end
-    end
     out = AddedBehaviour[]
     isempty(items) && return out
-    # each item the closed check of a package at its signature (`fully_typed_by_type(…; package = true)`): the entry's
-    # module is the program's own code there, so a "no method" its owner answers for is refused or reported
-    for it in items
-        sig = it[3].sig
-        # (a variable the package's types leave open is at its stand-in, whose memberships only the bounds check assumes)
-        @static if _BOUNDS_COMPILED
-            if Bounds.use_bounds() && ccall(:jl_has_standin_type, Cint, (Any, Cint), sig, 0) != 0
-                fs = StandInFault[StandInFault(0, x.kind, string(x.what, " (", basename(string(x.file)), ":", x.line, ")"), "") for x in Bounds.faults_at(it[2], it[3])]
-                isempty(fs) || push!(out, AddedBehaviour(it[1], it[5], it[2], sig, it[4], fs))
-                continue
-            end
-        end
-        r = try fully_typed_by_type(sig; package = true) catch err
-            push!(out, AddedBehaviour(it[1], it[5], it[2], sig, it[4], [StandInFault(0, :note, string("the check failed: ", first(sprint(showerror, err), 300)), "")]))
-            continue
-        end
-        fs = StandInFault[]
-        for x in vcat(r.nomethods, r.nomethods_reported)
-            push!(fs, StandInFault(0, :nomethod, string(x.call, " has no method (", basename(string(x.file)), ":", x.line, ")"), ""))
-        end
-        for x in r.refusals
-            startswith(x, "no method") && continue        # the "no method"s above, as the verifier names them
-            push!(fs, StandInFault(0, :refusal, x, ""))
-        end
-        isempty(fs) || push!(out, AddedBehaviour(it[1], it[5], it[2], sig, it[4], fs))
+    for (by, entry, cs, via, m) in items
+        fs = Bounds.faults_at(entry, cs)
+        isempty(fs) || push!(out, AddedBehaviour(by, m, entry, cs.sig, via, fs))
     end
     return out
 end
@@ -329,7 +262,7 @@ function _second_net_at_end(M::Module)
         end
     end
     resize!(_NET_MEMBERSHIPS, j)
-    (isempty(_RESIDUALS) && isempty(_TESTED) && isempty(mine)) && return nothing
+    (isempty(_RESIDUALS) && isempty(mine)) && return nothing
     found = _outside_the_image() do
         t = time()
         r = check_added_behaviour(M; memberships = mine)

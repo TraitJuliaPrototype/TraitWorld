@@ -3,13 +3,15 @@
 # is asked as a build asks it: the closed check from it alone, with the build's replacements of Base. A no is the entry's fault, in a session as
 # while an image is written. The answers are kept with the world's verdicts: a call is asked once in a world.
 
+"A call that no method takes: its signature, how certain it is (`certain`), and the method and line that make it."
+const NoneTakes = Tuple{Any,Symbol,String}
 "What a build says of a call of another owner's code: `:builds` with 0 errors, `:fails`, or `:unbacked` (only a program's types say)."
 struct Answer
     state::Symbol
     why::String                             # the first call that does not build, and its place; or why only a program can say
-    none::Vector{Tuple{Any,Symbol}}         # the calls in its code that no method takes, each with how certain it is (`certain`)
+    none::Vector{NoneTakes}                 # the calls in its code that no method takes
 end
-Answer(state::Symbol, why) = Answer(state, why, Tuple{Any,Symbol}[])
+Answer(state::Symbol, why) = Answer(state, why, NoneTakes[])
 # The question, for the calls of one check: one state of the closed check for them all, for they reach the same code of Julia's
 mutable struct Asking
     C::WorldTables
@@ -47,7 +49,7 @@ function answer!(A::Asking, @nospecialize(sig))
         CC.has_standin(sig) && return Answer(:unbacked, "at a type the entry leaves open")
         names_box(sig) && return Answer(:unbacked, "at a value known only by its trait")
         # (at a type that is not concrete, `Any` in most: the method that covers it, at that type, as a build compiles it)
-        none, worst = Tuple{Any,Symbol}[], Answer(:builds, "")
+        none, worst = NoneTakes[], Answer(:builds, "")
         for c in something(concrete_calls(sig), Any[sig])
             a = ask_build(A, c)
             append!(none, a.none)
@@ -63,7 +65,7 @@ function ask_build(A::Asking, @nospecialize(sig))
     world, base = A.world, A.base
     mm = base === nothing ? nothing : first(CC._findsup(sig, base, world))
     mm === nothing && (mm = first(CC._findsup(sig, nothing, world)))
-    mm === nothing && return Answer(:unbacked, "no one method takes it", taken_by_none(sig) ? Tuple{Any,Symbol}[(sig, :ends)] : Tuple{Any,Symbol}[])
+    mm === nothing && return Answer(:unbacked, "no one method takes it", taken_by_none(sig) ? NoneTakes[(sig, :ends, "")] : NoneTakes[])
     ASKED[] += 1
     # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
     if A.keep === nothing
@@ -86,7 +88,7 @@ function ask_build(A::Asking, @nospecialize(sig))
     end
     A.used = true
     i === nothing || return Answer(:fails, failing_call(errors[i].second, parents))
-    none = Tuple{Any,Symbol}[(Tuple{e.types...}, certain(e)) for (_, e) in errors if e isa V.NoMethod]
+    none = NoneTakes[(Tuple{e.types...}, certain(e), frame_place(V.verify_create_stackframes(e.site.codeinst, e.site.stmtidx, parents))) for (_, e) in errors if e isa V.NoMethod]
     sets = sets_read(A.keep, mi, world)
     return isempty(sets) ? Answer(:builds, "", none) : Answer(:unbacked, string("it splits over the members of ", join(sets, ", ")), none)
 end
@@ -102,12 +104,13 @@ function sets_read(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
     end
     return sort!(unique!(sets))
 end
+frame_place(fs) = isempty(fs) ? "" : string(" in ", fs[1].func, " at ", fs[1].file, ":", fs[1].line)
 function failing_call(@nospecialize(e), parents)
     V = CC.TrimVerifier
     e isa V.CallMissing || return first(sprint(show, e), 300)
     call = replace(sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx)), r"\s+" => " ")
     fs = V.verify_create_stackframes(e.codeinst, e.stmtidx, parents)
-    return string(first(call, 200), isempty(fs) ? "" : string(" in ", fs[1].func, " at ", fs[1].file, ":", fs[1].line))
+    return string(first(call, 200), frame_place(fs))
 end
 # How certain a call that no method takes is to raise: `:checked`, in the code of a package whose check passed, which found the call served at the
 # bound or named it; `:ends`, every run of the frame that makes it ends there; `:maybe`, it may stand on a branch that no run takes (finding 362)
@@ -199,6 +202,17 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
     end
     isempty(v.faults) && return v
     return BoundsVerdict(v.method, v.sig, :refused, unique(v.faults), v.residuals, v.obligations, v.record, v.rt, v.read, v.rests)
+end
+
+# The faults of the entry `m` at types that are all known: what a build of it there refuses, and a call no method takes where it is certain and
+# the package's to answer for, or at a type that is not Julia's (as `settle_builds!` reads an entry's calls)
+function known_faults(m::Method, @nospecialize(sig))
+    A = Asking(Base.get_world_counter(), TW._build_base())
+    a = try answer!(A, sig) finally end_asking!(A) end
+    at(kind, what) = BoundsFault(kind, what, m.module, m.file, Int(m.line))
+    fs = BoundsFault[at(:nomethod, Msg("no method takes ", CallText(c), where_)) for (c, how, where_) in a.none if how === :checked || how === :ends && !all_julias(c)]
+    a.state === :fails && push!(fs, at(:dispatch, Msg("it does not build: ", a.why)))
+    return unique!(fs)
 end
 
 "An entry's verdict and what a build of it rests on: `state` is `:builds` or `:unbacked` of an entry that passes, else the verdict."
