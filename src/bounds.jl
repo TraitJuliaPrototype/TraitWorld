@@ -325,9 +325,6 @@ end
 # no length cut-off; a cycle is read once. A bits value, a string, a symbol hold no type object; a module's bindings hold
 # no stand-in (a stand-in is made with no binding); a type's name and a method were made before the check (their caches,
 # which a check's code fills, are no value the code computes with). Any other object with no fields to read: undecided.
-function holds_val(st::State, @nospecialize(v))
-    return _holds_value(st, v, 0) !== NONE
-end
 _bare(@nospecialize(x)) = x isa Symbol || x isa String || x isa Module || x isa Core.TypeName || x isa Method ||
     x isa Core.MethodTable
 function _holds_value(st::State, @nospecialize(v), depth::Int)
@@ -3914,6 +3911,7 @@ function Base.print(io::IO, x::StatingTrait)
     F = callee_type(x.sig)
     X = F === typeof(isless) ? TW.Comparable : F isa DataType && TW._is_operation_fn(F) ? TW._operation_of(F) : nothing
     X === nothing || print(io, " (a bound by `", X, "` states it)")
+    F in (typeof(<), typeof(<=), typeof(>), typeof(>=)) && print(io, " (a bound by `FloatLike` or `IntegerLike` states it; `Comparable`'s order is `isless`)")
 end
 # What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
 # the frames it inferred from the pass's `from`th on (a loop's first round leaves some that no edge names)

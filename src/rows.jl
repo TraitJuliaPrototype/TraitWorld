@@ -380,7 +380,8 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     J2 === nothing || (J = Zip{Tuple{J, J2}})
     LS = leaves!(Any[], J)
     all(L -> L isa DataType && isconcretetype(L) && !isa_name(L, Base.Generator) && !isa_name(L, Iterators.Filter), LS) || return nothing
-    julias_alone(st, atype) || return nothing
+    # (where Base's row states the result, another package's method is held to it)
+    julias_alone(st, atype) || by_declaration(interp, st, sv, atype, argtypes) !== nothing || return nothing
     q = Any[J, f, test]
     # the calls, one after the other, each from the results so far (`rs`): the next call (its arguments), or the result's type; `nothing`: not known
     function step(rs::Vector{Any})
@@ -424,6 +425,7 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         end
         what in (:collect, :map) && return collected(st, code_type(f), X, R, dims, max_methods)
         if what in (:count, :filter, :first, :findall)
+            R === Base.BoolLike && fault!(st, sv, :undeclared, widenconst(argtypes[1]), Msg("the test that ", CallText(atype), " is given returns `Bool` or `missing`; `==` returns a `Bool` at a type bounded by `Base.Equatable`, `isequal` at any"))
             return R !== Bool ? nothing : what === :count ? Int : what === :first ? Union{Nothing, Int} : what === :findall ? Vector{Int} : whole
         end
         isconcretetype(R) && !(R <: Type) || return nothing
@@ -459,12 +461,12 @@ end
 function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
     any(a -> a isa Core.TypeofVararg, argtypes) && return nothing
     a, b = length(argtypes) >= 3 ? (widenconst(argtypes[2]), widenconst(argtypes[3])) : (nothing, nothing)
-    # (the greater of two values of one type, by `isless`; a number's is its own)
-    if length(argtypes) == 3 && kft in (typeof(max), typeof(min)) || length(argtypes) == 4 && kft === typeof(clamp) && widenconst(argtypes[4]) === a
-        a === b && isconcretetype(a) && !(a <: Type) && julias_alone(st, atype) || return nothing
+    # (the greater of two values of one type, by `isless`, `cmp` too, and `clamp`, by `<`; Base's rows state the result, whoever has the method)
+    if length(argtypes) == 3 && kft in (typeof(max), typeof(min), typeof(cmp)) || length(argtypes) == 4 && kft === typeof(clamp) && widenconst(argtypes[4]) === a
+        a === b && isconcretetype(a) && !(a <: Type) || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        return in_turn(rs -> isempty(rs) ? Any[Const(isless), a, a] : rs[1] === Bool ? a : nothing, interp, st, sv, argtypes, atype, max_methods)
+        return in_turn(rs -> isempty(rs) ? Any[Const(kft === typeof(clamp) ? (<) : isless), a, a] : rs[1] === Bool ? (kft === typeof(cmp) ? Int : a) : nothing, interp, st, sv, argtypes, atype, max_methods)
     end
     # (`something(x, y)`: the first that is not `nothing`, where no `Some`, whose value is taken, is a value under the bound)
     if kft === typeof(something)
