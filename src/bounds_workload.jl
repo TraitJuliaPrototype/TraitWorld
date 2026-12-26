@@ -14,7 +14,7 @@ using ..TraitWorld
 using Base: Arithmetic, HasTLength
 @trait_module
 export wl_first, wl_count, wl_test, wl_lookup, wl_fold, wl_obligation, wl_declared, wl_length, wl_add, wl_bad,
-       wl_notyet, wl_known, wl_known_raise, wl_known_split, wl_sort
+       wl_notyet, wl_known, wl_known_raise, wl_known_split, wl_sort, wl_items, wl_assumed
 
 # a container at an open element type (the harness's trivial and typical entries)
 function wl_first(v::Vector{T}, i::Int)::T where {T}
@@ -64,6 +64,15 @@ wl_bad(x::T) where {T} = wl_int(x)
 wl_notyet(v::Vector{T}) where {T} = map(wl_test, v)
 # a declared function with keywords at an open value
 wl_sort(v::Vector{T}) where {T} = sort!(v; alg = Base.Sort.InsertionSort)
+# what Base makes of a container's items (`by_items`, `by_parts`, `by_shape`), and a call whose result the package assumes
+function wl_items(v::Vector{T}, x::T)::Int where {T <: Comparable}
+    y = max(maximum(v), x)
+    w = [isequal(z, y) for z in v if z !== x]
+    return count(z -> isequal(z, x), v) + (isempty(enumerate(v)) || v == reverse(v) ? 1 : length(w)) + length(string(x))
+end
+function wl_assumed(v::Vector{T})::T where {T}
+    return @assume rand(v)::T
+end
 end
 
 # Every table of the library (a constant `Dict`, `IdDict`, `Set`, `IdSet`, `Vector` or `Ref` of its modules): what it

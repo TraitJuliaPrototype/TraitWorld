@@ -359,8 +359,9 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         julias_alone(st, atype) || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        us = unique(Any[J.parameters...])
-        return in_turn(rs -> length(rs) < length(us) ? Any[f, us[length(rs)+1]] : Tuple{Any[rs[findfirst(==(p), us)] for p in J.parameters]...}, interp, st, sv, argtypes, atype, max_methods)
+        ps, q = Any[J.parameters...], Any[f]
+        us = unique(ps)
+        return in_turn(rs -> length(rs) < length(us) ? Any[q[1], us[length(rs)+1]] : Tuple{Any[rs[findfirst(==(p), us)] for p in ps]...}, interp, st, sv, argtypes, atype, max_methods)
     end
     J isa DataType && isconcretetype(J) || return nothing
     whole = J
@@ -382,10 +383,10 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     all(L -> L isa DataType && isconcretetype(L) && !isa_name(L, Base.Generator) && !isa_name(L, Iterators.Filter), LS) || return nothing
     # (where Base's row states the result, another package's method is held to it)
     julias_alone(st, atype) || by_declaration(interp, st, sv, atype, argtypes) !== nothing || return nothing
-    q = Any[J, f, test]
+    q = Any[J, f, test, dims, whole]
     # the calls, one after the other, each from the results so far (`rs`): the next call (its arguments), or the result's type; `nothing`: not known
     function step(rs::Vector{Any})
-        local J, f, test = q[1], q[2], q[3]
+        local J, f, test, dims, whole = q
         k = 0
         ask(call...) = (k += 1; k <= length(rs) ? rs[k] : Any[call...])
         xs = Any[]
@@ -439,14 +440,18 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
             what === :fold && return given(:init) in (nothing, R) ? R : nothing
             return kft in (typeof(sort), typeof(sort!)) ? whole : kft === typeof(issorted) ? Bool : kft === typeof(sortperm) ? Vector{Int} : kft === typeof(partialsort) || f !== nothing && n == 2 ? X : Int
         end
-        # (a sum of small integers is wider)
-        R <: SMALL && return nothing
         A = given(:init) === nothing ? R : given(:init)
         o = op isa Function ? Const(op) : op
         if what !== :left
             r = ask(o, R, R)
             r isa Vector{Any} && return r
             r === R || return nothing
+            # (small integers sum to an `Int`)
+            if kft in (typeof(sum), typeof(prod), typeof(cumsum)) && (B = isstandin(st, R) ? get(st.bound, R, Any) : R; any(S -> S <: B, Base.uniontypes(SMALL)))
+                w = kft === typeof(cumsum) ? "accumulate(+, …)" : kft === typeof(sum) ? "foldl(+, …)" : "foldl(*, …)"
+                fault!(st, sv, :undeclared, widenconst(argtypes[1]), Msg("nothing states what ", CallText(atype), " returns: small integers give an `Int`; write `", w, "`, which keeps the type, or bound the type by `FloatLike`"))
+                return nothing
+            end
             what === :scan && return whole
             A === R && return R
         end
@@ -466,7 +471,8 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         a === b && isconcretetype(a) && !(a <: Type) || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        return in_turn(rs -> isempty(rs) ? Any[Const(kft === typeof(clamp) ? (<) : isless), a, a] : rs[1] === Bool ? (kft === typeof(cmp) ? Int : a) : nothing, interp, st, sv, argtypes, atype, max_methods)
+        q = Any[Const(kft === typeof(clamp) ? (<) : isless), a, a, kft === typeof(cmp) ? Int : a]
+        return in_turn(rs -> isempty(rs) ? q[1:3] : rs[1] === Bool ? q[4] : nothing, interp, st, sv, argtypes, atype, max_methods)
     end
     # (`something(x, y)`: the first that is not `nothing`, where no `Some`, whose value is taken, is a value under the bound)
     if kft === typeof(something)
@@ -508,11 +514,12 @@ function by_steps(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     return nothing
 end
 # calls asked one after the other (as in `box_call`), each from the results so far; where `step` does not know, the call itself, unsaid
-function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int)
+# (compiled once: a step holds types in a list, not as its own parameters)
+function in_turn(@nospecialize(step), interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int)
     st.marking = false
     out = CC.Future{CC.CallMeta}()
     asked = CC.Future{CC.CallMeta}[]
-    q = Any[argtypes, atype, false]
+    q = Any[argtypes, atype, false, step]
     n = length(frame_notes(st, sv).faults)
     ask(interp, sv) = while true
         if !isempty(asked)
@@ -523,7 +530,7 @@ function in_turn(step, interp::BoundsInterp, st::State, sv, argtypes::Vector{Any
             CC.add_edges!(es, asked[end][].info)
             isempty(es) || link!(st, sv, es)
         end
-        r = step(Any[widenconst(c[].rt) for c in asked])
+        r = q[4](Any[widenconst(c[].rt) for c in asked])
         if r isa Vector{Any}
             push!(asked, CC.abstract_call(interp, CC.ArgInfo(nothing, r), CC.StmtInfo(true, false), sv, max_methods)::CC.Future)
         elseif r === nothing && length(frame_notes(st, sv).faults) > n
@@ -563,7 +570,8 @@ function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     elseif kft === typeof(isempty)
         isa_name(J, Base.SkipMissing) && return said(Bool)
         only_default(st, atype, default_method(isempty, Tuple{Any})) || return nothing
-        step = rs -> isempty(rs) ? Any[Const(iterate), c] : Nothing <: rs[1] ? Bool : nothing
+        q = Any[Const(iterate), c]
+        step = rs -> isempty(rs) ? q : Nothing <: rs[1] ? Bool : nothing
     elseif filled || any(f -> f === kft, OF_SIZE)
         exact(st, J) && J <: AbstractArray && !(J <: Array) && (filled || ndims(J) == 1) && !is_julias(J.name.module) || return nothing
         alone(axes, J) && alone(eachindex, J) && alone(eachindex, IndexLinear, J) && julias_alone(st, atype) || return nothing
@@ -571,7 +579,8 @@ function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         T = filled ? target_of(argtypes[2]) : Int
         R = filled ? Array{T, ndims(J)} : kft === typeof(eachindex) ? Base.OneTo{Int} : kft === typeof(axes) ? Tuple{Base.OneTo{Int}} : Int
         filled && T === Any && widenconst(argtypes[2]) !== Type{Any} && return nothing
-        step = rs -> isempty(rs) ? Any[Const(size), c] : rs[1] === NTuple{ndims(J), Int} ? R : nothing
+        q = Any[Const(size), c, NTuple{ndims(J), Int}, R]
+        step = rs -> isempty(rs) ? q[1:2] : rs[1] === q[3] ? q[4] : nothing
     else
         return nothing
     end
