@@ -4872,7 +4872,7 @@ function tripwire!(me::CC.InferenceState, st::State)
                 r = marks === nothing ? nothing : get(marks, pc, nothing)
                 # `:nostandin`: the types the entry read, and the statement's result (a call at no stand-in returns none:
                 # stand-ins exist only in the check); a statement no rule marked: its result and its operands' types
-                any_ = trip_holds(st, T)
+                any_ = trip_holds(st, T)::Bool
                 # (a result at a statement the entry saw at no stand-in may hold the fresh stand-ins a settled own call reads
                 # its abstract places at, open issue 325's rule, here or in a callee: those only)
                 if any_ && r === :nostandin
@@ -4884,12 +4884,12 @@ function tripwire!(me::CC.InferenceState, st::State)
                 if !any_
                     if r === :nostandin && views !== nothing && haskey(views, pc)
                         for t in views[pc]
-                            trip_holds(st, t) && (any_ = true; why = t; break)
+                            trip_holds(st, t)::Bool && (any_ = true; why = t; break)
                         end
                     else
                         for a in x.args
                             t = operand_type(me, a, cur)
-                            t === nothing || !trip_holds(st, t) || (any_ = true; why = t; break)
+                            t === nothing || !(trip_holds(st, t)::Bool) || (any_ = true; why = t; break)
                         end
                     end
                 end

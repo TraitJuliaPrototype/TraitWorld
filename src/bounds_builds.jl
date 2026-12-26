@@ -70,7 +70,8 @@ function ask_build(A::Asking, @nospecialize(sig))
     # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
     if A.keep === nothing
         A.keep = TW._empty_program_check(base, world)
-        A.keep.mode = CC.CompileMode(A.keep.mode; record = :none)          # (no report is made of it: as a build, it records no call)
+        # (no report is made of it: as a build, it records no call; the record's own test reads them, `JULIA_RECORD_SHADOW`)
+        CC.record_shadow_path() === nothing && (A.keep.mode = CC.CompileMode(A.keep.mode; record = :none))
     end
     mi = CC.specialize_method(mm::Core.MethodMatch)
     errors, parents = try
@@ -135,6 +136,10 @@ end
 function calls_out(v::BoundsVerdict, world::UInt)
     root = TW._package_root(v.method.module)
     out = Pair{Any,CallRow}[]; open = IdSet{Any}(); had = IdSet{Any}()
+    # (a store into a field by its name runs that field's conversion, a row of its own, `asks!`: the store's code at its types has every field's)
+    named = Set{Tuple{Method,Int}}((r.method, r.pc) for r in v.record if r.kind === :store)
+    stores = filter(r -> r.sig <: Tuple && callee_type(r.sig) === typeof(setproperty!), v.record)
+    foreach(r -> (r.method, r.pc) in named && all(q -> q.sig !== r.sig || (q.method, q.pc) in named, stores) && push!(had, r.sig), stores)
     add(@nospecialize(s), r) = s in had || (push!(had, s); push!(out, s => r))
     for r in v.record
         is_julias(r.method.module) && continue
@@ -194,7 +199,6 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
         ls = Tuple{Any,Bool}[]
         for (c, how) in a.none
             sure = how !== :maybe
-            sure || !(mm isa Core.MethodMatch && mm.method === default_setproperty()) || continue       # (a field's store: its own conversion is asked beside it, `asks!`)
             how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
             add_lack!(ls, c, sure)
         end
