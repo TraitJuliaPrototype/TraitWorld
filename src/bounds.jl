@@ -478,9 +478,22 @@ end
 # caller names the inference it used (`const_prop_call`: Julia's edge names the instance only).
 frame_key(sv) = sv isa CC.InferenceState && sv.result.overridden_by_const !== nothing ? sv.result : CC.frame_instance(sv)
 frame_notes(st::State, sv) = get!(FrameNotes, st.notes, frame_key(sv))
+# (`union_reading`'s: a variable's stand-ins, two types of one union. An arm where one of them holds the other, `Vector{Any}` for a
+# `Vector{Union{S1, S2}}`, or both at one type, is no union: the first reading's.)
+const JOINED = IdDict{Any,Vector{Any}}()
+joined_as_one(sub::IdDict{Any,Any}) = !isempty(JOINED) && any(keys(sub)) do S
+    haskey(JOINED, S) && any(R -> (X = sub[S]; Y = get(sub, R, R); X isa Type && Y isa Type && (X <: Y || Y <: X)), JOINED[S])
+end
+# (stage `uni`'s instrument, `union_reading`: the reading ends at the module's first fault; off in every check)
+const FIRST_ONLY = Ref(false)
+const ENDED = Ref(false)
+const UNTIL = Ref(Inf)                  # (and at this time, without an answer)
+ended() = ENDED[] || (UNTIL[] < Inf && time() > UNTIL[] && (ENDED[] = true))
 function fault!(st::State, sv, kind::Symbol, @nospecialize(owner), what; residual::Bool = false)
     sv === nothing && return nothing
     engine_frame(st, sv) || return nothing      # (another owner's code is never read at a stand-in)
+    ENDED[] && return nothing
+    FIRST_ONLY[] && !residual && own_frame(st, sv) && (ENDED[] = true)
     residual && julia_frame(st, sv) && return nothing       # (what Julia's code read rests on is said at the call of it)
     n = frame_notes(st, sv)
     file, line = place(sv)
@@ -1061,10 +1074,12 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     outs = Any[]
     for c in choices(Any[a[2] for a in alts])
         foreach((a, X) -> sub[a[1]] = X, alts, c)
+        joined_as_one(sub) && continue
         out = try substitute(sig, sub) catch; nothing end
         out === nothing && return nothing, "narrowing"
         push!(outs, out)
     end
+    isempty(outs) && return nothing, ""
     return outs, ""
 end
 # Whether some type of `G` (a type in the lookup's variables) may be a member of the trait `P` at its parameters: whether a
@@ -1919,6 +1934,7 @@ function CC.abstract_call_known(interp::BoundsInterp, @nospecialize(f), arginfo:
                                 sv::AbsIntState, max_methods::Int)
     st = interp.st
     entry_off() && return @invoke CC.abstract_call_known(interp::AbstractInterpreter, f, arginfo, si, sv, max_methods)
+    ended() && return done(Any)
     outer = claim!(st, sv)
     prev = st.marking
     st.marking = outer
@@ -2028,6 +2044,7 @@ function CC.abstract_call_unknown(interp::BoundsInterp, @nospecialize(ft), argin
                                   sv::AbsIntState, max_methods::Int)
     st = interp.st
     entry_off() && return @invoke CC.abstract_call_unknown(interp::AbstractInterpreter, ft, arginfo, si, sv, max_methods)
+    ended() && return done(Any)
     outer = claim!(st, sv)
     prev = st.marking
     st.marking = outer
@@ -7153,6 +7170,7 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
 end
 
 include("bounds_builds.jl")
+include("bounds_union.jl")
 
 end # module Bounds
 
