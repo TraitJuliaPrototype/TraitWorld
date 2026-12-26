@@ -24,17 +24,25 @@ const _TESTED = IdDict{Any,Vector{Any}}()
 function _register_residuals!(root::Module, res::Vector{Any})
     push!(_CHECKED_ROOTS, root)
     for r in res
-        if length(r) == 5 && r[2] === isa
-            v = get!(() -> Any[], _TESTED, r[3])
-            any(x -> x[1] === r[1] && x[5] == r[5], v) || push!(v, r)
+        f = getfield(r, 2)
+        if nfields(r) == 5 && f === isa
+            v = get!(Vector{Any}, _TESTED, getfield(r, 3))
+            _listed(v, r, 5) || push!(v, r)
             continue
         end
-        f = r[2]
         f isa Function || continue           # a constructor's residual: no other package adds a method of it
-        v = get!(() -> Any[], _RESIDUALS, f)
-        any(x -> x[1] === r[1] && x[3] == r[3], v) || push!(v, r)
+        v = get!(Vector{Any}, _RESIDUALS, f)
+        _listed(v, r, 3) || push!(v, r)
     end
     return nothing
+end
+# whether the entry has a residual of the same `k`-th part in `v` (each residual's type is its own, as its function's is: read by `getfield`,
+# in no closure, so that a load compiles nothing for it)
+function _listed(v::Vector{Any}, @nospecialize(r), k::Int)
+    for x in v
+        getfield(x, 1) === getfield(r, 1) && getfield(x, k) == getfield(r, k) && return true
+    end
+    return false
 end
 
 # At a checked module's end: its residuals, registered for this session and kept in the package's image as a binding of

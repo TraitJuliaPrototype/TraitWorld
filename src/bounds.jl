@@ -6004,7 +6004,7 @@ end
 # a method that leaves it to dispatch
 function net_residuals(r::BoundsReport)
     out = Any[]
-    seen = IdDict{Any,Method}()          # (a call read many times)
+    seen, by = IdDict{Any,Method}(), IdDict{Any,Vector{Any}}()      # (a call read many times; the function's residuals)
     for v in r.verdicts, c in v.record
         (c.kind in (:residual, :obligation) && !is_kwcall(v.method)) || continue
         F = (Base.unwrap_unionall(c.sig)::DataType).parameters[1]
@@ -6014,9 +6014,10 @@ function net_residuals(r::BoundsReport)
         seen[c.sig] = v.method
         pat = F isa DataType && isdefined(F, :instance) && F <: Function ? TW._generalize(c.sig) : nothing
         pat === nothing && continue
-        new = true          # (a loop: a closure that holds a type is a type of its own)
-        for x in out; x[1] === v.method && x[2] === F.instance && x[3] == pat && (new = false; break); end
-        new && push!(out, (v.method, F.instance, pat, string("Julia's `", F.instance, "` at ", TW._callform(c.sig))))
+        had = get!(Vector{Any}, by, F)
+        TW._listed(had, (v.method, F.instance, pat), 3) && continue
+        x = (v.method, F.instance, pat, string("Julia's `", F.instance, "` at ", TW._callform(c.sig)))
+        push!(had, x); push!(out, x)
     end
     return out
 end
