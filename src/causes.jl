@@ -578,7 +578,7 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
     elseif r.kind === :members
         n = (S = T; S isa DataType ? length(try members(S) catch; Any[] end) : 0)
         return RefusalCause(:members, file, line, what, string("is known by ", _kind_text(T), n > 0 ? ", which has $n members" : "",
-                            ": the build branches over at most $(CC.MAX_CLOSED_SPLITS)"),
+                            ": the build branches over at most $(CC.MAX_CLOSED_SPLITS) members, and over none of a set that grows without end"),
                             String["hold it as a `Dynamic{$(_type_text(T))}`, or give it a concrete type"], calls)
     end
     field = _field_of(sv, r)
