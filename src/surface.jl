@@ -398,7 +398,7 @@ end
 # The faults of a module's surface (rules 5, 6, 8 and 12), and the methods exempt from rule 5. `found(m)`: what the check of the
 # entries found at `m`, its check signature and the result there, for the proposal (`nothing`: it was not checked).
 # (`constructs`: whether the check found that a constructor's method returns what its name states, a `T` of `T(…)`: it needs no
-# written result. Asked by the bounds engine, finding 584)
+# written result. Asked by the check at a module's end, finding 584)
 function _surface_faults(found, M::Module; own::Bool = false, constructs = Returns(false))
     faults = SurfaceFault[]
     exempt = String[]

@@ -455,7 +455,7 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     f = _callee_object(F)
     f === nothing && return out, reqs
     own = _owners_method(m, f)
-    # a keyword call's method (`kwcall`), and a forwarder (the bounds engine reads the method it forwards to): the signature only; the result is
+    # a keyword call's method (`kwcall`), and a forwarder (the check reads the method it forwards to): the signature only; the result is
     # another method's, checked there
     others = msig !== m.sig || Bounds.is_forwarder(m)
     within_some = false
