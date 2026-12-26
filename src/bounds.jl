@@ -6867,13 +6867,19 @@ end
 bounds_engine!(on::Bool) = (ENGINE[] = on; nothing)
 use_bounds() = ENGINE[] || ccall(:jl_generating_output, Cint, ()) != 0
 
-const BoundsCheckError = TW.BoundsCheckError
-function show_bounds_error(io::IO, r::BoundsReport)
-    print(io, "BoundsCheckError: the bounds check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
+# a fault's text in the words of the method checked: a stand-in by the name of the variable it stands for
+function in_its_words(m::Method, s::String)
+    for v in check_signature_of(m).vars
+        v.standin isa Type && (s = replace(s, string(v.standin) => v.name))
+    end
+    return s
+end
+function TW._show_refusal(io::IO, r::BoundsReport)
+    print(io, "the check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
           " of ", length(r.verdicts), " methods", isempty(r.surface) ? "" : string(", and ", length(r.surface), " of its surface's declarations"))
     foreach(f -> TW._show_surface_fault(io, f), r.surface)
     for v in r.verdicts, f in v.faults
-        print(io, "\n  ", v.method.name, ": ", f.kind, ": ", f.what, " (", f.file, ":", f.line, ")")
+        print(io, "\n  ", v.method.name, ": ", f.kind, ": ", in_its_words(v.method, string(f.what)), " (", f.file, ":", f.line, ")")
     end
 end
 # the assumptions the verdicts rest on (`@assume`), and those the check does not need: each where it is written
@@ -6914,14 +6920,13 @@ function Base.show(io::IO, ::MIME"text/plain", r::BoundsReport)
         t = given_text(own, carried)
         print(io, r.mod, ": fully typed", isempty(t) ? "" : startswith(t, "given") ? ", " : "; ", t, "; ", length(r.verdicts), " entries")
     else
-        show_bounds_error(io, r)
+        TW._show_refusal(io, r)
         all(iszero, own .+ carried) || print(io, "\n  beside these: ", given_text(own, carried))
     end
     foreach(x -> print(io, "\n  assumed: ", assumed_text(x)), used)
     foreach(x -> print(io, "\n  lacks: ", x), unique(string(f.what, " (", f.file, ":", f.line, ")") for v in r.verdicts for f in v.residuals if f.kind === :lacks))
     foreach(x -> print(io, "\n  not needed, the check settles the call: @assume ", assumed_text(x)), idle)
 end
-Base.showerror(io::IO, e::BoundsCheckError) = e.report isa BoundsReport ? show_bounds_error(io, e.report) : print(io, "BoundsCheckError")
 
 # At a module's end and while an image is written, the check's code is not recorded for the image, and at the check's end
 # every code instance under the check's owners is ended and taken out of its instance's cache, with any code at a
@@ -7039,7 +7044,8 @@ function settle_methods!(M::Module, r::BoundsReport, ms::Vector{Method})
     read = IdSet{Method}(m for v in r.verdicts for m in v.read)
     foreach(v -> push!(read, v.method), r.verdicts)
     for m in union!(IdSet{Method}(ms), read)
-        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any, Cint), m, m in read)
+        # (what `@trait` writes, an operation's own methods and a kept form's, is the library's code, which leaves nothing unsettled)
+        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any, Cint), m, m in read || TW._is_trait_method(m) || is_forwarder(m))
     end
 end
 
@@ -7095,8 +7101,8 @@ function check_at_end(M::Module, mode::Int)
         all(iszero, own .+ carried) || @info string(M, ": fully typed; ", given_text(own, carried))
         return nothing
     end
-    mode == 2 && throw(BoundsCheckError(r))
-    @warn sprint(showerror, BoundsCheckError(r))
+    mode == 2 && throw(TW.PackageCheckError(r))
+    @warn sprint(showerror, TW.PackageCheckError(r))
     return nothing
 end
 
@@ -7130,16 +7136,16 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     if m.module !== M
         msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
                      ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,
-                     ":\n", sprint(showerror, BoundsCheckError(r)))
+                     ":\n", sprint(showerror, TW.PackageCheckError(r)))
         TW._method_mode(m) == 2 && throw(TW.DeclarationError(msg))
         TW._runtime_site(() -> @warn msg maxlog = 1 _id = Symbol(msg))
         return nothing
     end
     if mode == 2
         ccall(:jl_generating_output, Cint, ()) == 0 && Base.delete_method(m)
-        throw(BoundsCheckError(r))
+        throw(TW.PackageCheckError(r))
     end
-    TW._runtime_site(() -> @warn sprint(showerror, BoundsCheckError(r)))
+    TW._runtime_site(() -> @warn sprint(showerror, TW.PackageCheckError(r)))
     return nothing
 end
 

@@ -968,29 +968,21 @@ end
 
 Raised at the end of a module in `@enforce_fully_typed @trait_module` whose package check has a fault (traits §14.3):
 the package's precompile fails, with every fault in one report. Raised too where a method defined after the module's
-end fails the check; the method does not exist.
+end fails the check; the method does not exist. Its report is a `FullyTypedModuleReport`, or the bounds engine's
+`Bounds.BoundsReport`.
 """
 struct PackageCheckError <: Exception
-    report::FullyTypedModuleReport
+    report::Any
 end
-function Base.showerror(io::IO, e::PackageCheckError)
-    print(io, "PackageCheckError: the module ", e.report.mod, " is in `@enforce_fully_typed`, and its package check found ",
-          "faults (traits §14.3):\n")
-    show(io, MIME"text/plain"(), e.report)
+Base.showerror(io::IO, e::PackageCheckError) = (print(io, "PackageCheckError: "); _show_refusal(io, e.report))
+function _show_refusal(io::IO, r::FullyTypedModuleReport)
+    print(io, "the module ", r.mod, " is in `@enforce_fully_typed`, and its package check found faults (traits §14.3):\n")
+    show(io, MIME"text/plain"(), r)
 end
 
 # the modules whose package check ran at their end in this session: a method defined later is checked alone
 const _PACKAGE_CHECKED = IdDict{Module,Bool}()
 
-"""
-    BoundsCheckError
-
-The bounds check's refusal (move 2, behind its switch): of a module at its end in `@enforce_fully_typed`, or of a
-method defined after a checked module's end. Its report is a `Bounds.BoundsReport`.
-"""
-struct BoundsCheckError <: Exception
-    report::Any
-end
 const _BOUNDS_NOT_COMPILED = "JULIA_TW_ENGINE=bounds: the bounds engine is not compiled into this TraitWorld; set its preference `bounds_engine = true` (LocalPreferences.toml, or `[preferences.TraitWorld]` in an environment of the load path)"
 
 # At a module's end (the module-end hook, compiler §10.1; it runs while a package's image is written): a module in a

@@ -460,8 +460,9 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     f = _callee_object(F)
     f === nothing && return out, reqs
     own = _owners_method(m, f)
-    # a keyword call's method (`kwcall`): its signature only; its result is its positional method's, checked there
-    iskw = msig !== m.sig
+    # a keyword call's method (`kwcall`), and a forwarder (the bounds engine reads the method it forwards to): the signature only; the result is
+    # another method's, checked there
+    others = msig !== m.sig || @static(_BOUNDS_COMPILED ? Bounds.use_bounds() && Bounds.is_forwarder(m) : false)
     within_some = false
     for e in es
         e = e::Core.SimpleVector
@@ -473,10 +474,10 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
             # only the owner defines it, or who breaks a tie of two packages' methods there (§12.2); a plain module's method exists anyway (a pirate, §12.2), so its result is
             # judged too and a disjoint one reported where its author sees it (rule 18's exception reads it)
             push!(out, DeclaredVerdict(m, :owner, s, nothing, e[2], e))
-            iskw || push!(reqs, (e, s))
+            others || push!(reqs, (e, s))
             continue
         end
-        if iskw
+        if others
             msig <: esig && push!(out, DeclaredVerdict(m, :within, s, nothing, CC.declared_result_at(esig, e[2], s), e))
             continue
         end
@@ -485,7 +486,7 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     if !within_some && !own && !isempty(es) && owner(_callee_module(f)) !== owner(Base)
         push!(out, DeclaredVerdict(m, :outside, msig, nothing, nothing, es[1]))
     end
-    if !iskw
+    if !others
         owed = _trait_entries(m, msig)
         e = _owed_entry(msig)
         e === nothing || push!(owed, e)

@@ -128,7 +128,7 @@ function _bounds_workload()
         i === nothing || Bounds.read_again!(W, K, copy(K.entries), Int[i])
         # what a module's end asks of its report
         Bounds.surface_faults(W, r); Bounds.net_residuals(r); Bounds.assumed_places(r); Bounds.given_text(Bounds.given_of(r)...)
-        sprint(showerror, BoundsCheckError(r))      # the report, as a warning prints it
+        sprint(showerror, PackageCheckError(r))      # the report, as a warning prints it
     catch err
         # (the image is written without the workload's code: reported, never raised)
         @warn "TraitWorld: the bounds check's workload failed" exception = (err, catch_backtrace())
