@@ -100,7 +100,7 @@ end
 """
 Compile ahead for a membership, while a package image is written (lowering §12): at a method at the
 set, the instance a static call at `S` runs (compiler §6.2): compiled for `S`, or once at the set where
-the argument is `@nospecialize` (a forwarder's).
+the argument is `@nospecialize`.
 """
 function _compile_ahead!(@nospecialize(inst), @nospecialize(S), mod::Module)
     _ahead_on() || return 0
@@ -122,7 +122,7 @@ function _compile_ahead_now!(@nospecialize(inst), @nospecialize(S))
     world = Base.get_world_counter()
     for (T, bit) in ahead_requests(inst, S)
         # the instance Julia's dispatch runs at `T`: compiled for `S`, or at the declared type where the
-        # argument is `@nospecialize` (a forwarder's)
+        # argument is `@nospecialize`
         n += precompile(T) ? 1 : 0
     end
     return n

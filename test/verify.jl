@@ -27,9 +27,7 @@ sloppy(v::Vector{Any}) = sum(v)
     @test main1(2) == 3.0 + 4.0 + 4.0
     # a call folded where the program is compiled reaches no target: the wrapper's call
     @test !(Tuple{typeof(double), Float64} in verify_main(() -> applyf(compiled_for(double), 1.0), ()).targets)
-    # a function boxed by `Callable`'s default where its type is known: the forwarder is compiled per function (its
-    # signature's test folds, traits §9), so the box's call may be resolved where the program is compiled, as the
-    # wrapper's is; a target or none, the program's result is the same
+    # (a function given as it is: its call is resolved where the program is compiled, as the wrapper's is)
     r3 = verify_main(() -> applyf(double, 1.0), ())
     @test isempty(r3.holes) && applyf(double, 1.0) == 2.0
     r2 = verify_main(sloppy, (Vector{Any},))
@@ -217,7 +215,7 @@ end
 # own type and is no member; it is one where it reaches a place typed by the signature, an element here)
 two9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(F9b[inc9][1], n) + keep9(Holder9(triple9)).f(1)
 passed9(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(keep9(Holder9(triple9)).f::F9b, n)
-passed9m(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(keep9(Holder9m(triple9)).f::F9b, n)
+passed9m(n::Int) = sig9a(F9a[double9][1], Float64(n)) + sig9b(default_dynamic(F9b, keep9(Holder9m(triple9)).f), n)
 wrapped9(n::Int) = handon9(Dynamic{F9a}(double9)) + sig9b(inc9, n)
 viaany9(n::Int) = anyhand9(Any[quad9]) + sig9a(double9, Float64(n))
 
@@ -233,8 +231,8 @@ viaany9(n::Int) = anyhand9(Any[quad9]) + sig9a(double9, Float64(n))
     @test r.errors == 0
     @test get(r.members, F9a, nothing) == Any[typeof(double9)]
     @test get(r.members, F9b, Any[]) == Any[]
-    # read from a place typed `Function` (a mutable field) and narrowed to the signature: a member at it (the calls at
-    # the value typed `Function` are compiler C-180's)
+    # read from a place typed `Function` (a mutable field) and taken as dynamic at the signature: a member at it (the
+    # calls at the value typed `Function` are compiler C-180's)
     r = _closed_members(passed9m, (Int,))
     @test get(r.members, F9b, nothing) == Any[typeof(triple9)]
     # a callable family whose constructor is fed the first signature's members, handed on at the second: the
@@ -288,10 +286,10 @@ end
 # The call of a function known only by its signature (compiler §7.4, §7.6): in a closed build it branches over the
 # signature's members, as an operation's call does. A box of an intersection of two signatures, called at each (the
 # box's call method calls the object it holds); a box of one signature; a function passed to an argument declared
-# `@nospecialize`; a constructor whose method at two signatures erases by default, called with values known only by
-# bare `Callable` (its forwarder boxes each and tests `hasmethod(f, A)`: per member it folds).
+# `@nospecialize`; a library's entry that takes two functions at two signatures as dynamic, called with values known only
+# by bare `Callable` (each is tested where it enters, `hasmethod(f, A)`: per member it folds).
 const G10 = All{Callable{Tuple{Float64}, Float64}, Callable{Tuple{Int}, Float64}}
-const G10a = Callable{Tuple{Float64}, Float64}
+const G10a, G10b = Callable{Tuple{Float64}, Float64}, Callable{Tuple{Int}, Float64}
 hh10(x::Float64) = 2x
 hh10(x::Int) = 3.0 * x
 kk10(x::Float64) = x + 1
@@ -305,7 +303,9 @@ struct Pair10{C<:Callable{Tuple{Float64}, Float64}, A<:Callable{Tuple{Int}, Floa
     c::C
     a::A
 end
-mkpair10(c::Callable{Tuple{Float64}, Float64}, a::Callable{Tuple{Int}, Float64}) = Pair10{typeof(c), typeof(a)}(c, a)
+mkpair10(c::Callable{Tuple{Float64}, Float64}, a::Callable{Tuple{Int}, Float64}) =
+    keptpair10(default_dynamic(G10a, c), default_dynamic(G10b, a))
+keptpair10(c, a) = Pair10{typeof(c), typeof(a)}(c, a)
 struct Raw10
     c::Callable
     a::Callable
@@ -339,7 +339,7 @@ fixedboxes10(n::Int) = boxone10(Dynamic{G10a}[Dynamic{G10a}(hh10), Dynamic{G10a}
 @testset "closed check: a constant's fields hold members" begin
     r = _closed_members(fixed10, (Int,))
     @test r.errors == 0
-    @test Set(get(r.members, Callable, Any[])) == Set(Any[typeof(hh10), typeof(kk10)])
+    @test all(X -> Set(get(r.members, X, Any[])) == Set(Any[typeof(hh10), typeof(kk10)]), (G10a, G10b))
     r = _closed_members(fixedboxes10, (Int,))
     @test r.errors == 0
     @test Set(get(r.members, G10a, Any[])) == Set(Any[typeof(hh10), typeof(kk10)])
@@ -497,9 +497,8 @@ end
 
 # Past the bound of the product (compiler §7.6, C-156): a constructor at three `Callable` signatures, given values known
 # only by bare `Callable` (a record's fields, as the ODE port's `DiscreteCallback`), 15 functions forgotten there:
-# 15^3 branches. The method the members reach is a forwarder (§6.3), which boxes each argument by its own call
-# (`_forward_box`): the build's check runs the forwarder once, at the signatures, each argument's box a branch over its
-# own members, and the method as written once at the boxes; not the forwarder per member of the first argument.
+# 15^3 branches. The library takes each as dynamic where it reads it from the record (`default_dynamic`): each such call
+# branches over that argument's own members, and the constructor is called once, at the boxes.
 for (k, T) in enumerate((Float64, Int, Tuple{Int, Float64}))
     for j in 1:5
         nm = Symbol(:f16_, k, :_, j)
@@ -517,30 +516,27 @@ struct Trip16{C<:Callable{Tuple{Float64}, Float64}, A<:Callable{Tuple{Int}, Floa
 end
 mktrip16(c::Callable{Tuple{Float64}, Float64}, a::Callable{Tuple{Int}, Float64}, i::Callable{Tuple{Int, Float64}, Float64}) =
     Trip16{typeof(c), typeof(a), typeof(i)}(c, a, i)
+const C16, A16, I16 = Callable{Tuple{Float64}, Float64}, Callable{Tuple{Int}, Float64}, Callable{Tuple{Int, Float64}, Float64}
 struct Raw16; c::Callable; a::Callable; i::Callable; end
 use16(t::Trip16) = t.c(1.5) + t.a(2) + t.i(3, 0.5)
-@noinline enter16(rs::Vector{Raw16}) = (s = 0.0; for r in rs; s += use16(mktrip16(r.c, r.a, r.i)); end; s)
+@noinline enter16(rs::Vector{Raw16}) = (s = 0.0; for r in rs; s += use16(mktrip16(default_dynamic(C16, r.c), default_dynamic(A16, r.a), default_dynamic(I16, r.i))); end; s)
 const FS16 = ((f16_1_1, f16_1_2, f16_1_3, f16_1_4, f16_1_5), (f16_2_1, f16_2_2, f16_2_3, f16_2_4, f16_2_5),
               (f16_3_1, f16_3_2, f16_3_3, f16_3_4, f16_3_5))
 pick16(n::Int) = Raw16(FS16[1][mod1(n, 5)], FS16[2][mod1(n + 1, 5)], FS16[3][mod1(n + 2, 5)])
 trips16(n::Int) = enter16([pick16(n + k) for k in 1:5])
 
-@testset "closed check: past the product's bound, the forwarder boxes each argument apart" begin
+@testset "closed check: past the product's bound, each argument boxed apart" begin
     # (the check's code leaves the caches at its end, traits §14.1: a check kept between calls is read, then dropped)
     world = Base.get_world_counter()
     mi = _CC.specialize_method(Base._methods_by_ftype(Base.signature_type(trips16, (Int,)), 1, world)[1])
     keep = _CC.ClosedCheck(TraitWorld._build_base())
     res = _CC.closed_check(Any[mi], world, TraitWorld._build_base(); keep)
     @test count(e -> !e[1], res[1]) == 0
-    fwd = only(m for m in methods(mktrip16) if TraitWorld._is_forwarder(m))
-    specs = Any[_CC.get_ci_mi(ci).specTypes for ci in keep.codes if _CC.get_ci_mi(ci).def === fwd]
+    made = only(methods(mktrip16))
+    specs = Any[_CC.get_ci_mi(ci).specTypes for ci in keep.codes if _CC.get_ci_mi(ci).def === made]
     _CC.closed_drop!(keep, world)
-    sig = Tuple{typeof(mktrip16), Callable{Tuple{Float64}, Float64}, Callable{Tuple{Int}, Float64}, Callable{Tuple{Int, Float64}, Float64}}
-    @test sig in specs
-    @test !any(s -> s.parameters[2] <: Function, specs)       # no forwarder per member of the first argument
+    # compiled at the boxes, and for no function of its own: not once per combination of the members
+    @test Tuple{typeof(mktrip16), Dynamic{C16}, Dynamic{A16}, Dynamic{I16}} in specs
+    @test !any(s -> any(p -> p <: Function, s.parameters[2:end]), specs)
     @test trips16(0) == sum(k -> (s = mod1(k, 5); a = mod1(k + 1, 5); i = mod1(k + 2, 5); s * 1.5 + 2a + (3i + 0.5)), 1:5)
-    # the forwarder's body: each argument boxed by its own call
-    src = Base.uncompressed_ast(fwd)
-    names16(x) = x == GlobalRef(TraitWorld, :_forward_box) || (x isa Expr && any(names16, x.args))
-    @test count(names16, src.code) == 3
 end

@@ -71,14 +71,12 @@ module OnceLib
 using TraitWorld
 @trait_module
 @trait Model begin
-    @default_dynamic
     rate(m::Model, u::Float64)::Float64
 end
 struct Kept{K}; k::K; end
-# the trait's default as generated methods (W-151): a plain member is boxed by the forwarder
 inner(m::Model, u::Float64) = Kept(m)
-outer(m::Model, u::Float64) = inner(m, u)            # passes the kept form on
-withkw(m::Model, u::Float64; scale = 1.0) = Kept(m)  # a keyword method: its forwarder passes the keywords on
+outer(m::Model, u::Float64) = inner(default_dynamic(Model, m), u)            # an entry that takes its model as dynamic
+withkw(m::Model, u::Float64; scale = 1.0) = Kept(default_dynamic(Model, m))
 end
 struct Decay; k::Float64; end
 OnceLib.rate(d::Decay, u::Float64) = -d.k * u
@@ -88,9 +86,8 @@ once_outer() = OnceLib.outer(DECAY, 1.0)
 once_kw() = OnceLib.withkw(DECAY, 1.0; scale = 2.0)
 
 @testset "fully typed mode" begin
-    # a trait with a `Dynamic` default: in a session its methods are compiled once, and a call that passes
-    # the argument on is made when it runs; a build compiles for the type the call knows (compiler §7.6)
-    @test once_outer() isa OnceLib.Kept{Dynamic{OnceLib.Model}}            # the box, by the forwarder
+    # an entry that takes its model as dynamic: the code after it is compiled once
+    @test once_outer() isa OnceLib.Kept{Dynamic{OnceLib.Model}}            # the box, by the entry
     @test once_kw() isa OnceLib.Kept{Dynamic{OnceLib.Model}}
     @test isfullytyped(fully_typed(once_outer, ())) && isfullytyped(fully_typed(once_kw, ()))
     r = fully_typed(total, (Holder,))

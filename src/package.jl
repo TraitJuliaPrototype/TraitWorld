@@ -61,7 +61,7 @@ function _open_class(@nospecialize(a))
 end
 
 # The library's machinery and Core's kept forms act on any member: the box's own API (`unwrap`, `like`, `withfields`,
-# `compiled_for`, `Dynamic{X}(x)`) and the forwarders the library makes. A call of one is no call at the member's type.
+# `compiled_for`, `default_dynamic`, `Dynamic{X}(x)`). A call of one is no call at the member's type.
 function _trait_machinery(@nospecialize(f))
     o = f isa Type ? (u = Base.unwrap_unionall(f); u isa DataType ? u.name.module : nothing) :
         f isa Function ? parentmodule(typeof(f)) : nothing
@@ -176,7 +176,7 @@ _line_at(line::Int, ::Method) = line
 function _boundary_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), argtypes::Vector{Any})
     # the module's own code (the owner rule, traits §14.1): Base's and other packages' code is theirs
     _within_module(m.module, st.root) || return
-    (_is_trait_method(m) || _is_forwarder(m)) && return
+    _is_trait_method(m) && return
     # a call with keywords is the call of the function it names
     args = argtypes
     if f === Core.kwcall && length(argtypes) >= 3
@@ -283,7 +283,7 @@ function _boundary_abstract!(st::_BoundaryState, interp, @nospecialize(f), argty
 end
 function _boundary_abstract_at!(st::_BoundaryState, mi, m::Method, at, @nospecialize(f), argtypes::Vector{Any})
     _within_module(m.module, st.root) || return
-    (_is_trait_method(m) || _is_forwarder(m)) && return
+    _is_trait_method(m) && return
     args = argtypes
     if f === Core.kwcall && length(argtypes) >= 3
         g = CC.singleton_type(CC.widenconst(argtypes[3]))
@@ -415,7 +415,7 @@ function package_entries(M::Module; own::Bool = false, methods = _package_method
         own && m.module !== M && continue
         if kind in (:public, :foreign)
             push!(out, m)
-        elseif kind === :machinery && !_is_trait_method(m) && !_is_forwarder(m) && _serves_operation(m) &&
+        elseif kind === :machinery && !_is_trait_method(m) && _serves_operation(m) &&
                !startswith(string(m.name), "#")
             push!(out, m)
         elseif kind === :internal && (_serves_operation(m) || _declared_by(m, M))

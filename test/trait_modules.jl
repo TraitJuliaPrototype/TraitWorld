@@ -1,22 +1,23 @@
-# The trait's default and trait modules (traits §4.6, §7.1, §7.5, §7.8, §8.2, §13): a method is compiled for the
-# value it is given (a plain member, the box `Dynamic{X}`, the wrapper `compiled_for(x)`); a trait that declares
-# `@default_dynamic` boxes a plain member at its methods; no module option decides how a trait argument is compiled.
+# A library's entry and trait modules (traits §7.1, §7.5, §8.2, §13): a method is compiled for the value it is given (a
+# plain member, the box `Dynamic{X}`, the wrapper `compiled_for(x)`); an entry takes a value as dynamic by
+# `default_dynamic(X, m)`; neither a trait nor a module option decides how a trait argument is compiled.
 using TraitWorld, Test
 
 module Models                                # the trait's package
 using TraitWorld
-@trait Model begin                           # no default: a plain member as it is
+@trait Model begin
     rhs(m::Model, u::Float64)::Float64
 end
 form(x) = x isa Dynamic ? :box : x isa Compiled ? :wrapper : :plain
 kind(m::Model) = form(m)
 solve(m::Model, u0::Float64) = rhs(m, u0) + u0
-@trait EModel begin                          # erases by default: a method at it makes its forwarder
-    @default_dynamic
+@trait EModel begin
     erate(m::EModel, u::Float64)::Float64
 end
-eform(m::EModel) = form(m)
-esolve(m::EModel, u0::Float64) = erate(m, u0) + u0
+eform(m::EModel) = _eform(default_dynamic(EModel, m))     # entries that take their model as dynamic
+_eform(m::EModel) = form(m)
+esolve(m::EModel, u0::Float64) = _esolve(default_dynamic(EModel, m), u0)
+_esolve(m::EModel, u0::Float64) = erate(m, u0) + u0
 end
 using .Models: Model, rhs, solve, EModel, erate
 
@@ -36,9 +37,8 @@ erate(g::Growth, u::Float64) = g.k * u
 end
 using .UserModels: Decay, Growth
 
-@testset "the trait's default" begin
-    # `@default_dynamic`: a method at the trait makes its forwarder where it is defined: a plain member is boxed, a
-    # box and a wrapper pass as they are. A trait without the default takes a plain member as it is
+@testset "the entry decides, the caller has the last word" begin
+    # `default_dynamic`: a plain member is boxed, a box and a wrapper pass as they are. A method takes a member as it is
     @test Models.eform(Decay(1.0)) === :box && Models.eform(Growth(1.0)) === :box
     @test Models.eform(compiled_for(Decay(1.0))) === :wrapper
     @test Models.eform(Dynamic{EModel}(Growth(2.0))) === :box
@@ -47,13 +47,15 @@ using .UserModels: Decay, Growth
     @test Models.kind(compiled_for(Decay(1.0))) === :wrapper && Models.kind(Dynamic{Model}(Decay(1.0))) === :box
     @test solve(Decay(0.5), 2.0) == 1.0 && solve(Growth(0.5), 2.0) == 3.0
     @test solve(compiled_for(Decay(0.5)), 2.0) == solve(Dynamic{Model}(Decay(0.5)), 2.0) == 1.0
-    # `@default_compiled` is not an item of a trait's body: a trait without the default takes a member as it is
-    e = try Core.eval(Models, :(@trait CModel begin
-            @default_compiled
-            crate(m::CModel)::Float64
-        end)); nothing catch err; err end
-    while e isa LoadError; e = e.error; end
-    @test e isa ErrorException && occursin("@default_compiled", e.msg) && occursin("@default_dynamic", e.msg)
+    # a trait states no default: its body has no such item, and the message says what an entry writes
+    for item in (:(@default_compiled), :(@default_dynamic))
+        e = try Core.eval(Models, :(@trait CModel begin
+                $item
+                crate(m::CModel)::Float64
+            end)); nothing catch err; err end
+        while e isa LoadError; e = e.error; end
+        @test e isa ErrorException && occursin(string(item.args[1]), e.msg) && occursin("default_dynamic(CModel, m)", e.msg)
+    end
 end
 
 @testset "a struct parameter records the form" begin
@@ -63,9 +65,9 @@ end
     @test store(Decay(1.0)) isa Prob{Decay}
     @test store(Dynamic{Model}(Decay(1.0))) isa Prob{Dynamic{Model}} && unwrap(store(Dynamic{Model}(Decay(1.0))).m) === Decay(1.0)
     @test store(compiled_for(Decay(1.0))) isa Prob{Compiled{Decay}}
-    # at a trait that erases by default, the method's argument is a kept form
+    # where the entry takes its value as dynamic, a kept form
     struct EProb{M <: EModel}; m::M; end
-    kstore(m::EModel) = EProb{typeof(m)}(m)
+    kstore(m::EModel) = EProb(default_dynamic(EModel, m))
     @test kstore(Decay(1.0)) isa EProb{Dynamic{EModel}}
     @test kstore(compiled_for(Decay(1.0))) isa EProb{Compiled{Decay}}
 end
@@ -103,7 +105,7 @@ end
                 @trait_module $opt
             end)); nothing catch err; err end
         while e isa LoadError; e = e.error; end
-        @test e isa ErrorException && occursin("Dynamic{", e.msg) && occursin("@default_dynamic", e.msg) &&
+        @test e isa ErrorException && occursin("default_dynamic(Model, m)", e.msg) &&
               occursin("compiled_for(x)", e.msg)
     end
     e = try Core.eval(@__MODULE__, :(module WithOpt2; using TraitWorld; @trait_module typo = true; end)); nothing catch err; err end

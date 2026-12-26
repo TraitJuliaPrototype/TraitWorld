@@ -411,7 +411,7 @@ kind_of(st::State, m) = m isa Method ? get!(st.kinds, m) do
 end::Symbol : :none
 # (the library's forwarding method of a box, which `@trait` puts in the module: its call at the member is the box's, by design)
 is_kept_forwarding(m::Method) = TW._is_kept_forwarding(m)
-# a frame the engine reads: the module's own, or another's read at a stand-in (the library's machinery, a box's forwarder):
+# a frame the engine reads: the module's own, or another's read at a stand-in (the library's machinery):
 # the engine's rules hold in each, and each notes its faults
 engine_frame(st::State, sv) = own_frame(st, sv) || read_at_open(st, sv)
 read_at_open(st::State, sv) = (mi = CC.frame_instance(sv); holds_standin(st, mi.specTypes) || mi in st.tabs.arms)
@@ -1128,7 +1128,7 @@ function arms_of(st::State, sv, @nospecialize(sig), t::BoundsMT, limit::Int)
     end
     if !own
         # another owner's function at an open value: reached only from a call the entry's rule classified as a declared
-        # call or the library's machinery (a box's forwarder, a method at a box, the kept forms' method of an operation),
+        # call or the library's machinery (a method at a box, the kept forms' method of an operation),
         # which Julia's lookup at the call answers as the compiler's rules are; any other call at an open value is never
         # looked up at a stand-in (default deny)
         st.allow_inner && return CC.findall(sig, t.inner; limit)
@@ -1860,12 +1860,9 @@ function takes_box(@nospecialize(sig))
     end
     return false
 end
-# a call the library's machinery takes: every method Julia's lookup finds is the library's, a box's forwarder, or at a box
+# a call the library's machinery takes: every method Julia's lookup finds is the library's, or at a box
 library_call(ms) = ms isa Vector && !isempty(ms) &&
-    all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || at_box(x.sig) || is_forwarder(x)), ms)
-# whether a method is a forwarder a definition made (its source read once: a property of the method, kept per method)
-const FORWARDER = IdDict{Method,Bool}()
-is_forwarder(m::Method) = get!(() -> TW._is_forwarder(m), FORWARDER, m)
+    all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || at_box(x.sig)), ms)
 is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && is_box_type(widenconst(a))
 is_box_type(@nospecialize(t)) = t isa DataType && t.name === DYNAMIC
 
@@ -2239,22 +2236,9 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     return changed ? out : argtypes, nothing
 end
 
-# Whether every method that may take the call takes its argument `i` in a kept form alone (a definition with a trait argument: its
-# methods at the box and the wrapper, and the forwarder that boxes any other member): then the value is read at the box
-function at_kept(st::State, @nospecialize(atype), i::Int)
-    ms = matches(ask_lookup(st, atype, 60))
-    ms isa Vector && !isempty(ms) || return false
-    return all(ms) do mm
-        m = (mm::Core.MethodMatch).method
-        is_forwarder(m) && return true
-        ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
-        p = i <= length(ps) ? Base.unwrapva(ps[i]) : Any
-        p isa Union && all(x -> (u = Base.unwrap_unionall(x); u isa DataType && (u.name === DYNAMIC || u.name === COMPILED)), Base.uniontypes(p))
-    end
-end
 # A value known by a trait at the code's variables (`x::Tr{U}`, an item of a `Vector{Tr{U}}`) at a call of the module's own: some member,
 # read at a fresh stand-in under the trait, one for each place (two such values are of two types). (With no variable in its trait it is
-# read as every value known by its set, but at a definition with a trait argument, whose methods take it at the box.)
+# read as every value known by its set.)
 function members_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     out = argtypes
     for i in 2:length(argtypes)
@@ -2263,9 +2247,8 @@ function members_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         T = widenconst(a)
         # (no stand-in stands under an intersection, traits T-200: the value as it is)
         (T isa DataType && isabstracttype(T) && TW._istrait_type(T) && T.name !== ALL_NAME) || continue
-        kept = at_kept(st, atype, i)
-        (kept || holds_standin(st, T)) || continue
-        X = kept ? Core.Dynamic{T} : narrow_to!(st, (:place, (atype, i)), T)
+        holds_standin(st, T) || continue
+        X = narrow_to!(st, (:place, (atype, i)), T)
         X === nothing && continue
         out === argtypes && (out = copy(argtypes))
         out[i] = X
@@ -2320,8 +2303,6 @@ function boxes_opened(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @
     TW._is_operation_fn(atype_fn(atype)) && library_call(here) && return out
     for mm in ms
         m = (mm::Core.MethodMatch).method
-        # (what a definition with a trait argument makes of itself takes a plain member, or a wrapper, to the method as written)
-        is_forwarder(m) && continue
         for i in ks
             D, P = boxed_type(argtypes[i]), place_type(m, i)
             X = D.parameters[1]
@@ -2556,12 +2537,19 @@ function _given!(out::Vector{Any}, st::State, @nospecialize(t), d::Int)
     code = !is_julias(t.name.module) && (t <: Function || (isconcretetype(t) && !isstandin(st, t) && callable(st, t)))
     code && push!(out, t)
     # (a package's struct that is not callable, `Event{F <: Callable{A,R}}`, gives none that it keeps under a trait: only the package's
-    # own methods call it, each read at the trait; `Dynamic{Callable{A,R}}` in that place gives none either)
+    # own methods call it, each read at the trait; `Dynamic{Callable{A,R}}` in that place gives none either, nor a wrapper there)
     keeps = !code && !is_julias(t.name.module) && isconcretetype(t) && !isstandin(st, t)
-    for q in t.parameters
-        keeps && isstandin(st, q) || _given!(out, st, q, d + 1)
+    for (i, q) in enumerate(t.parameters)
+        keeps && (isstandin(st, q) || kept_at_signature(t, i, q)) || _given!(out, st, q, d + 1)
     end
     return
+end
+# whether a wrapper stands at a struct's parameter bounded by a `Callable{A, S}`: read at that signature where the struct is made
+function kept_at_signature(t::DataType, i::Int, @nospecialize(q))
+    q isa DataType && q.name === COMPILED || return false
+    b = Base.unwrap_unionall((Base.unwrap_unionall(t.name.wrapper)::DataType).parameters[i])
+    b isa TypeVar && (b = Base.unwrap_unionall(b.ub))
+    return b isa DataType && !isempty(TW._signatures_of(b))
 end
 callable(st::State, @nospecialize(t)) = (ms = matches(ask_lookup(st, Tuple{t, Vararg{Any}}, 60)); !(ms isa Vector && isempty(ms)))
 # whether a type names another at any depth of its parameters
@@ -2587,8 +2575,8 @@ holds_unseen(@nospecialize(t)) = !(isbitstype(t) || t === String || t === Symbol
 read_here(st::State, m::Method) = m in st.ms || read_by_check(m) ||
     m in (get!(() -> IdSet{Any}(bounds_entries(st.mod)), st.tabs.entries, st.mod)::IdSet{Any})
 
-# a method the library's macros wrote: a membership (`Core.implements`), a box's forwarder
-of_library(m::Method) = (Base.unwrap_unionall(m.sig)::DataType).parameters[1] === typeof(Core.implements) || is_forwarder(m)
+# a method the library's macros wrote: a membership (`Core.implements`)
+of_library(m::Method) = (Base.unwrap_unionall(m.sig)::DataType).parameters[1] === typeof(Core.implements)
 # **Julia's implicit constructors are Julia's code over the field types,** in whichever package the struct stands: they
 # convert each argument to its field's type and make the struct, so what a call of one rests on is those conversions, and
 # it is read at the call as Julia's code is. A constructor someone wrote is its owner's.
@@ -2907,7 +2895,7 @@ opaque_callee(@nospecialize(ft)) = !(ft isa CC.PartialOpaque) && (t = widenconst
 #   neither open nor concrete, settled (one covering method per split) and each abstract place read at a fresh stand-in
 #   under its type, else a fault;
 # - an operation or a declared function: its contract or declaration (the callee never read);
-# - the library's machinery (a box's forwarder, a method at a box): read as the compiler's rules are;
+# - the library's machinery (a method at a box): read as the compiler's rules are;
 # - the library's other functions, Julia's and another package's: at an open value under the bound (rule 14's residual for
 #   Julia's and the library's, typed at the bound by Julia's own inference; a fault for another package's; the module's
 #   code given to them not yet); at concrete types an obligation; at a value of no known type settled, else a fault.
@@ -3117,6 +3105,18 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :unknown)
         return other_owner_open_call(interp, st, sv, kft, nothing, atype, argtypes, max_methods, reader)
     end
+    # a function that enters a method at `Callable{A, Nothing}`: itself, its result dropped (entering.jl)
+    if kft === typeof(TW._for_effect) && length(argtypes) == 3
+        mark!(st, sv, :callable)
+        return CC.Future(CC.CallMeta(argtypes[3], Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
+    end
+    # a value of no known type taken as dynamic at a trait: it raises, or gives a value known by the trait (its box, or what its caller chose)
+    if kft === typeof(TW.default_dynamic) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa DataType &&
+       (T = widenconst(argtypes[3]); T === Any || T === Core.Callable)
+        mark!(st, sv, :machinery)
+        row!(st, sv, :library, atype)
+        return done(argtypes[2].val)
+    end
     # a function given to a box of a `Callable`
     boxed = boxed_callable(st, kft, argtypes)
     boxed === nothing || return box_call(interp, st, sv, boxed..., atype, max_methods)
@@ -3191,7 +3191,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         end
     end
     # an operation's call at a value typed by its set is typed by the contract (the box forwards it, lowering §2; a
-    # stand-in under the trait is a member): asked before the box's forwarder, which is never read for it, and before the
+    # stand-in under the trait is a member): asked before the
     # module's own methods, each of which is an entry (or a member's method, held to the contract) where the trait is the module's
     traitish = open || any(a -> is_box(a) || known_by_set(st, a), argtypes[2:end])
     isop = traitish && (try CC.declared_operation_result(interp, argtypes, atype, sv) catch; nothing end) !== nothing
@@ -3216,7 +3216,14 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :own)
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
-        own_read(ai, @nospecialize(at)) = was_read(dflt(ai, at, read_si(si)), interp, st, sv, fm, at)
+        # (a function given at a signature, `f::Callable{A, S}`, is read there against `S`, as one given to another package is: the
+        # call's result may be the declared one, and then the method's own test of it, at its entry, is not read)
+        given = open ? stated_code(st, kft, ft, atype, argtypes, open) : nothing
+        given === nothing || (given = (each_given(given[1]),))
+        function own_read(ai, @nospecialize(at))
+            call = was_read(dflt(ai, at, read_si(si)), interp, st, sv, fm, at)
+            return given === nothing ? call : given_calls(call, interp, st, sv, given[1], atype, max_methods)
+        end
         unboxed = boxes_opened(st, sv, fm, argtypes, atype)
         newargs = members_args(st, unboxed, atype)
         if open || newargs !== argtypes
@@ -3277,20 +3284,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         quiet || fault!(st, sv, :bymethods, fm, Msg("a test by methods, ", kft, ", at an open value"))
         return done(Bool)
     end
-    # the library's machinery: every method Julia's lookup finds at the call is a box's forwarder or a method at a box
+    # the library's machinery: every method Julia's lookup finds at the call is a method at a box
     # (at an open value), or the library's (at a box or a value known by its set): read, as the compiler's rules are
     lm = isop ? nothing : matches(ask_lookup(st, atype, 4))
-    # (a forwarder given code, at concrete types: read, for the box it makes of the code says at which types it runs)
-    if !open && lm isa Vector && !isempty(lm) && all(mm -> is_forwarder((mm::Core.MethodMatch).method), lm) && stated === nothing && first_given(st, kft, argtypes) !== nothing
-        mark!(st, sv, :machinery)
-        row!(st, sv, :library, atype)
-        was = Any[fm, first_given(st, kft, argtypes)]
-        return read_call(identity, interp, st, sv, kft, lm, reader, function (why)
-            st.sv = sv
-            fault!(st, sv, :notyet, was[1], Msg("not yet: a package's function given ", was[2], " for a box: ", atype, why))
-            return done(Any)
-        end)
-    end
     if open ? machinery_call(lm) : (traitish && library_call(lm))
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
@@ -3571,10 +3567,10 @@ by_trait(st::State, argtypes::Vector{Any}) = any(argtypes[2:end]) do a
     return is_box(a) || known_by_set(st, a) || (isstandin(st, t) && TW._istrait_type(st.bound[t]))
 end
 
-# a call the library's machinery takes at an open value: every method Julia's lookup finds is a box's forwarder, a method
+# a call the library's machinery takes at an open value: every method Julia's lookup finds is a method
 # at a box, or the kept forms' method of an operation (lowering §2), never the library's other functions
 machinery_call(ms) = ms isa Vector && !isempty(ms) &&
-    all(mm -> (x = (mm::Core.MethodMatch).method; at_box(x.sig) || is_forwarder(x) || takes_box(x.sig)), ms)
+    all(mm -> (x = (mm::Core.MethodMatch).method; at_box(x.sig) || takes_box(x.sig)), ms)
 
 # Another owner's call at an open value (the review of ne5, F5: one rule for an undeclared function of a known owner and for
 # a callee that holds a stand-in and names no owner, `fm === nothing`): rule 14's residual where the code is Julia's or
@@ -3973,7 +3969,7 @@ end
 # at. Else the reading says nothing, and the call is what it is without it (`fallback`, given the reading's first fault).
 const READ_ARMS = 8             # the methods of one call
 const READ_DEPTH = 32           # Julia's frames in progress, one read inside another
-readable_method(st::State, m::Method) = (is_forwarder(m) || julias_code(m) || within(m.module, st.root)) && !isdefined(m, :generator) && !CC.is_nospecializeinfer(m)
+readable_method(st::State, m::Method) = (julias_code(m) || within(m.module, st.root)) && !isdefined(m, :generator) && !CC.is_nospecializeinfer(m)
 function readable(st::State, sv, ms)
     (reads_here(st, sv) && ms isa Vector && 0 < length(ms) <= READ_ARMS) || return false
     return all(mm -> mm isa Core.MethodMatch && readable_method(st, mm.method), ms)      # (an ambiguity is marked in the list)
@@ -4406,10 +4402,10 @@ function first_given(st::State, @nospecialize(kft), argtypes::Vector{Any})
     return nothing
 end
 
-# A function given to a box of a `Callable{A, S}` (the library's `Dynamic{Z}(f)`, the forwarder's `_callable_box_check` and
-# `_forward_box`): the box calls it at arguments of `A` alone and holds its result to `S`. So it is read as one call at `A`,
-# in the frame that boxes it, and the result it has there must be an `S`. `(Z's signatures, the function, the call's result)`
-const BOX_FNS = Any[TW._callable_box_check, TW._callable_entry_check, TW._forward_box]
+# A function given to a box of a `Callable{A, S}` (`Dynamic{Z}(f)`, `default_dynamic(Z, f)`), and one that enters a method
+# there (`_callable_entry_check`): it is called at arguments of `A` alone and its result held to `S`. So it is read as one call
+# at `A`, in that frame, and the result it has there must be an `S`. `(Z's signatures, the function, the call's result)`
+const BOX_FNS = Any[TW._callable_box_check, TW._callable_entry_check]
 function boxed_callable(st::State, @nospecialize(kft), argtypes::Vector{Any})
     if isfn(kft, BOX_FNS)
         length(argtypes) >= 3 || return nothing
@@ -4424,12 +4420,12 @@ function boxed_callable(st::State, @nospecialize(kft), argtypes::Vector{Any})
     B = Base.unwrap_unionall(D)
     B isa DataType || return nothing
     box = B.name === DYNAMIC
-    (box || kft === typeof(TW._callable_entry_check)) || return nothing
+    (box || isfn(kft, BOX_FNS)) || return nothing
     Z = box ? B.parameters[1] : D
     sigs = try TW._signatures_of(Z) catch; () end
     isempty(sigs) && return nothing
     all(s -> s[1] isa DataType && s[2] isa Type && !Base.has_free_typevars(s[1]) && !Base.has_free_typevars(s[2]), sigs) || return nothing
-    return sigs, f, (kft === typeof(TW._forward_box) || kft isa DataType && kft.name === Type.body.name) ? D : Nothing
+    return sigs, f, kft isa DataType && kft.name === Type.body.name ? D : Nothing
 end
 function box_call(interp::BoundsInterp, st::State, sv, sigs, @nospecialize(f), @nospecialize(rt), @nospecialize(atype), max_methods::Int)
     mark!(st, sv, :callable)
@@ -4501,18 +4497,20 @@ function stated_code(st::State, @nospecialize(kft), @nospecialize(ft), @nospecia
         foreach(x -> ts[x[4]] = Core.Dynamic{Core.Callable{x[1], x[2]}}, xs)
         nk = length(ts) - length(vals)
         push!(boxed, kw ? Tuple{ft, NamedTuple{N, Tuple{Any[ts[findfirst(==(x), k.names)] for x in N]...}}, kft, ts[nk+1:end]...} : Tuple{ft, ts...})
-        of = is_forwarder(m) ? kept_of(st, m) : Method[m]
-        isempty(of) && return nothing
-        append!(methods, of)
+        push!(methods, m)
     end
     return isempty(code) ? nothing : (code, unique!(methods), unique!(boxed))
 end
 is_code(st::State, @nospecialize(a)) = (t = widenconst(a); t <: Function || !isempty(given_code(st, t)))
-# (the method whose definition made a forwarder: of the same function, at the same place)
-function kept_of(st::State, f::Method)
-    ms = matches(ask_lookup(st, Tuple{(Base.unwrap_unionall(f.sig)::DataType).parameters[1], Vararg{Any}}, 1000))
-    ms isa Vector || return Method[]
-    return Method[m for m in methods_of(ms) if m.file === f.file && m.line == f.line && m.nargs == f.nargs && m.module === f.module && !is_forwarder(m)]
+# such code, a value of several types taken type by type; a box holds its calls to its own signature
+function each_given(code::Vector{Any})
+    out = Any[]
+    for (A, R, f) in code
+        T = widenconst(f)
+        T isa Union || is_box_type(T) || (push!(out, (A, R, f)); continue)
+        foreach(u -> is_box_type(u) || push!(out, (A, R, u)), Base.uniontypes(T))
+    end
+    return out
 end
 # The code among a call's values at one method's places: each with the signature its place states, the method's variables
 # those of the call, read from the places that take no code
@@ -7036,7 +7034,7 @@ function settle_methods!(M::Module, r::BoundsReport, ms::Vector{Method})
     foreach(v -> push!(read, v.method), r.verdicts)
     for m in union!(IdSet{Method}(ms), read)
         # (what `@trait` writes, an operation's own methods and a kept form's, is the library's code, which leaves nothing unsettled)
-        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any, Cint), m, m in read || TW._is_trait_method(m) || is_forwarder(m))
+        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any, Cint), m, m in read || TW._is_trait_method(m))
     end
 end
 
@@ -7051,10 +7049,10 @@ function check_at_end(M::Module, mode::Int)
     t0 = time()
     trace && ccall(:jl_force_trace_compile_timing_enable, Cvoid, ())
     # rule 10's pending list (the methods of declared functions defined while the module was open, the review of ne5, F6):
-    # taken, and each judged as an entry of this check (but a forwarder, which is the library's code: `bounds_entries` has none either)
+    # taken, and each judged as an entry of this check
     ms = bounds_entries(M)
     for m in TW._take_pending!(M)
-        any(x -> x === m, ms) || is_forwarder(m) || push!(ms, m)
+        any(x -> x === m, ms) || push!(ms, m)
     end
     K = Kept()
     r = try

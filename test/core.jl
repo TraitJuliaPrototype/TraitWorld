@@ -199,7 +199,6 @@ module WFLib
 using TraitWorld
 @trait_module bounded
 @trait WPlaced begin
-    @default_dynamic                                 # its methods box a plain member (traits §7.8)
     x::Float64
 end
 nudged(p::WPlaced) = withfields(p; x = p.x + 1.0)    # no @unbounded: at the box, a box
@@ -233,10 +232,11 @@ mutable struct WCell{T}; v::T; end
     @test unwrap(withfields(c; v = 2.0)).v === 2.0
     @test_throws TypeError withfields(c; v = 2)
     @test withfields(WCell(1.0); v = 2) isa WCell{Int}                                 # at the member, as Julia builds it
-    # the method that rebuilds its argument is bounded (accepted in a `bounded` scope) and gives the box's rebuilt value
+    # the method that rebuilds its argument is bounded (accepted in a `bounded` scope): a member's rebuilt value, or the box's
     r = nudged(WSprite("n", 1.0))
+    @test r isa WSprite && r.x == 2.0 && r.name == "n" && nudged(WDot(1.0)).x == 2.0
+    r = nudged(Dynamic{WPlaced}(WSprite("n", 1.0)))
     @test r isa Dynamic{WPlaced} && unwrap(r) isa WSprite && unwrap(r).x == 2.0 && unwrap(r).name == "n"
-    @test unwrap(nudged(WDot(1.0))).x == 2.0
     @test unwrap(nudged(compiled_for(WDot(1.0)))).x == 2.0 && nudged(compiled_for(WDot(1.0))) isa Compiled{WDot}
 end
 

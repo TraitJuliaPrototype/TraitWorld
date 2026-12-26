@@ -1,7 +1,7 @@
 # Callable{A, S} (traits §9; lowering §9; compiler §7.4): Julia's `Core.Callable`, a contract at the box. Every
 # function is a member of every instance (Base declares `Function`'s entry); a callable type that is no `Function`
 # joins by `@implement Callable T`. The library declares the kept forms' memberships, checks the signature where a
-# function is boxed or a wrapper enters, and defines `Dynamic{Callable{A, S}}`'s call, which asserts the arguments
+# function enters a method or is boxed, and defines `Dynamic{Callable{A, S}}`'s call, which asserts the arguments
 # to `A` and the result to `S`.
 
 """
@@ -10,7 +10,7 @@
 The trait of functions called with arguments of the tuple type `A` and returning an `S`. Every function is a
 member of every `Callable{A, S}`; the signature is checked where the function is boxed or enters (a method at
 `A`, else the `MethodError` a call at `A` would raise), the result asserted to `S` on every call of the box.
-Neither `A` nor `S` selects a method. It erases by default. A callable type that is no `Function` joins by
+Neither `A` nor `S` selects a method. A callable type that is no `Function` joins by
 `@implement Callable T`.
 """
 const Callable = Core.Callable
@@ -105,11 +105,19 @@ end
 @inline _first_unmet(@nospecialize(f), ::Tuple{}) = nothing
 @inline _first_unmet(@nospecialize(f), sigs::Tuple) =
     hasmethod(f, sigs[1][1]) ? _first_unmet(f, Base.tail(sigs)) : sigs[1][1]
-# where the function is boxed by a forwarder: the MethodError of the call that passes it (the method's own call)
-@inline _callable_box_check(::Type{Dynamic{Z}}, @nospecialize(f), @nospecialize(self), args::Tuple) where {Z} =
-    (_callable_met(Z, f) || throw(MethodError(self, args)); nothing)
-# where a wrapper enters a method at `Callable{A, S}`: the same test, and (GT-24 (b), mine) a function whose result
-# inferred at `A` is outside `S` is refused there too, by the TypeError a call's result would raise
+# where a library's entry takes a function as dynamic (`default_dynamic`): the MethodError of a call at `A`
+@inline function _callable_box_check(::Type{Z}, @nospecialize(f)) where {Z}
+    A = _first_unmet(f, _signatures(Z))
+    A === nothing || throw(MethodError(f, A))
+    return nothing
+end
+@inline _callable_box_check(::Type{Z}, w::Compiled) where {Z} = _callable_box_check(Z, getfield(w, :object))
+# where a function enters a method at `Callable{A, S}` (entering.jl), alone or in a wrapper: it has a method at `A`, else
+# the MethodError of the call that passes it, and (GT-24 (b), mine) a function whose result inferred at `A` is outside `S`
+# is refused by the TypeError a call's result would raise. A box was checked where it was made.
+@inline _callable_entry_check(::Type{Z}, d::Dynamic, @nospecialize(self), args::Tuple) where {Z} = nothing
+@inline _callable_entry_check(::Type{Z}, w::Compiled, @nospecialize(self), args::Tuple) where {Z} =
+    _callable_entry_check(Z, getfield(w, :object), self, args)
 @inline function _callable_entry_check(::Type{Z}, @nospecialize(f), @nospecialize(self), args::Tuple) where {Z}
     _callable_met(Z, f) || throw(MethodError(self, args))
     for (A, S) in _signatures(Z)
@@ -121,22 +129,24 @@ end
     return nothing
 end
 
-# The wrapper a method at `Callable{A, Nothing}` is entered with: a wrapper's call is the function's own, compiled for its
-# type, so a function whose result at `A` is not known to be `nothing` enters in a function that drops it. One whose
-# result is `nothing` enters as it is, at its own type.
+# What a method at `Callable{A, Nothing}` is entered with: a call of a plain function or of a wrapper is the function's own,
+# compiled for its type, so a function whose result at `A` is not known to be `nothing` enters in one that drops it. One
+# whose result is `nothing` enters as it is, at its own type.
 struct _ForEffect{F} <: Function
     object::F
 end
 @inline (e::_ForEffect)(args...) = (getfield(e, :object)(args...); nothing)
-# (`A`: the arguments' tuple of one signature; a parameter at several enters through each, `_wrapper_entry`)
+# (`A`: the arguments' tuple of one signature; an argument at several enters through each, entering.jl)
+@inline _for_effect(::Type{A}, d::Dynamic) where {A <: Tuple} = d
 @inline _for_effect(::Type{A}, w::Core.Compiled{F}) where {A <: Tuple, F} =
     Core.Compiler.return_type(Tuple{F, A.parameters...}) <: Nothing ? w : Core.Compiled(_ForEffect{F}(getfield(w, :object)))
+@inline _for_effect(::Type{A}, f::F) where {A <: Tuple, F} =
+    Core.Compiler.return_type(Tuple{F, A.parameters...}) <: Nothing ? f : _ForEffect{F}(f)
 
 # `Dynamic{Callable{A, S}}(f)` written out: the signature checked, the MethodError of a call at `A` (traits §9)
 function (::Type{D})(f::Function) where {Z <: Core.Callable, D <: Dynamic{Z}}
     D isa DataType || throw(ArgumentError("Dynamic{X} needs the trait's parameters"))
-    A = _first_unmet(f, _signatures(Z))
-    A === nothing || throw(MethodError(f, A))
+    _callable_box_check(Z, f)
     return _new_box(D, f)
 end
 

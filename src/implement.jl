@@ -544,7 +544,10 @@ function _definition_checks(m::Method, after::Bool)
     _check_declared_method(m)            # a method of a declared function, against its declarations (traits §6.8)
     # a `where` variable only a `Callable`'s inputs name, used as a value (traits §9): read where the signature names
     # `Callable`, through a run-time site by intent (it reads the method's code)
-    _mentions_callable(m.sig) && _runtime_site(_check_callable_unbound, m)
+    if _mentions_callable(m.sig)
+        _runtime_site(_check_callable_unbound, m)
+        _runtime_site(_check_at_entry!, m)   # a function given at `Callable{A, S}` is checked where it enters (traits §9)
+    end
     _named_parts_asked_before(m) && _runtime_site(_named_parts_before, m)   # strict mode: a type a method names would lose its calls (traits §6.3)
     _strict_on_definition(m, false)      # strict mode: a pirate that would win at a fact (traits §12.3)
     try

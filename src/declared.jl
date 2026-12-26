@@ -460,9 +460,8 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     f = _callee_object(F)
     f === nothing && return out, reqs
     own = _owners_method(m, f)
-    # a keyword call's method (`kwcall`), and a forwarder (the bounds engine reads the method it forwards to): the signature only; the result is
-    # another method's, checked there
-    others = msig !== m.sig || _by_bounds() && Bounds.is_forwarder(m)
+    # a keyword call's method (`kwcall`): the signature only; the result is another method's, checked there
+    others = msig !== m.sig
     within_some = false
     for e in es
         e = e::Core.SimpleVector
@@ -719,7 +718,7 @@ function _verdict_message(v::DeclaredVerdict)
            Base.moduleroot(e[4]::Module) !== Base ? string("`", _written_decl(f, e[1], e[2]), "`, the method of ", e[4], " at its trait, which the trait's callers read (",
                                                            basename(string(e[5])), ":", e[6], ")") :
            string("`", nameof(f), "` of three or more values, that of two at a time (as its callers read `a ", nameof(f), " b ", nameof(f), " c`)")
-    where_ = string(_runtime_site(_written_of_form, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
+    where_ = string(_runtime_site(_written_method, m)::String, " at ", m.file, ":", m.line, " (", m.module, ")")
     if v.kind === :outside
         sigs = join((string("`", _written_decl(f, d[1], d[2]), "`") for d in _entries(f)), "; ")
         return string(where_, " lies in no declared signature of `", nameof(f), "` (", sigs, "): only ",
@@ -951,7 +950,7 @@ function _defined_by(m::Method)
         return nothing
     end
     (f isa Function && count(==('#'), string(typeof(f).name.name)) >= 2) || return nothing      # (a name lowering made)
-    ms = filter(x -> !_is_forwarder(x), collect(Method, methods(f)))
+    ms = collect(Method, methods(f))
     return length(ms) == 1 ? ms[1] : nothing
 end
 _methods_of_type(@nospecialize(F)) =
@@ -1284,45 +1283,4 @@ function _declared_supersets(@nospecialize(inst))
         end
     end
     return out
-end
-
-# the trait an argument's type is the kept forms of (`d::X` makes a method at `Union{Dynamic{<:X}, Compiled{<:X}}`), and how many; `nothing` of another type
-function _at_kept_forms(@nospecialize(p))
-    p = _upper(p); u = p isa Union ? Base.uniontypes(p) : Any[p]; X = nothing
-    for q in u
-        q = Base.unwrap_unionall(_upper(q))
-        (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || return nothing, 0
-        a = q.parameters[1]
-        X = a isa TypeVar ? a.ub : a
-    end
-    return X, length(u)
-end
-# The method as written, where `m` is a kept form an erasing method is made at (traits §7.4): each argument at a kept
-# form printed at its trait, and the form named ("where compiled for `f`", "where `f` is boxed or compiled")
-function _written_of_form(m::Method)
-    sig = Base.unwrap_unionall(m.sig)
-    sig isa DataType || return _written_method(m)
-    traits = Dict{Int,Any}(); forms = String[]
-    for k in 2:length(sig.parameters)
-        X, n = _at_kept_forms(sig.parameters[k])
-        X === nothing && continue
-        traits[k] = X
-        push!(forms, string(n))
-    end
-    isempty(traits) && return _written_method(m)
-    parts = _runtime_site(Base.arg_decl_parts, m)
-    decls = (parts[2]::Vector{Tuple{String,String}})[2:end]
-    gen(n) = startswith(n, "var\"#") || startswith(n, "#")
-    args = [(gen(d[1]) ? "" : d[1], haskey(traits, k + 1) ? string(traits[k + 1]) : d[2]) for (k, d) in enumerate(decls)]
-    argname(k) = (k - 1 <= length(args) && !isempty(args[k - 1][1])) ? string("`", args[k - 1][1], "`") : string("argument ", k - 1)
-    vars = String[]
-    for v in parts[1]::Vector{Any}
-        v isa TypeVar || continue
-        any(X -> occursin(string(v.name), string(X)), values(traits)) || any(d -> occursin(string(v.name), d[2]), args) || continue
-        push!(vars, string(v.name))
-    end
-    wh = isempty(vars) ? "" : " where " * (length(vars) == 1 ? vars[1] : "{" * join(vars, ", ") * "}")
-    fs = [string(forms[i] == "1" ? "where compiled for " : "where ", argname(k), forms[i] == "1" ? "" : " is boxed or compiled")
-          for (i, k) in enumerate(sort!(collect(keys(traits))))]
-    return string(m.name, "(", _written_args(args), ")", wh, " (", join(fs, ", "), ")")
 end

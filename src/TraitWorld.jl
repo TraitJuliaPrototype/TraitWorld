@@ -20,7 +20,7 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        @enforce_fully_typed, @warn_not_fully_typed, fully_typed, isfullytyped, FullyTypedReport, nomethod_counts,
        NotFullyTypedError, AbstractTypeError, @enforce_concrete_only, @warn_on_abstract,
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
-       Compiled, erases, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
+       Compiled, default_dynamic, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
        check_method, propose_declaration, package_entries, PackageCheckError,
        check_added_behaviour, AddedBehaviour, AddedBehaviourError, method_ambiguities
@@ -59,7 +59,7 @@ include("implement.jl")
 include("derive.jl")
 include("like.jl")
 include("classify.jl")
-include("erasing.jl")
+include("entering.jl")
 include("atbox.jl")
 include("scope.jl")
 include("callable.jl")
@@ -133,7 +133,7 @@ precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package lo
 precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
-precompile(_expand_definition, (Core.SimpleVector, Core.CodeInfo, Module))
+precompile(_check_at_entry!, (Method,))
 precompile(_image_methods_hook, (Vector{Any}, String))
 precompile(_module_end_hook, (Module,))
 precompile(_deletion_hook, (Method,))
@@ -167,9 +167,6 @@ function __init__()
     ccall(:jl_set_member_hook, Cvoid, (Any,), _member_hook)
     # the definition and module-end hooks (compiler §10.1): the override rule, a missing `@implement`
     ccall(:jl_set_method_definition_hook, Cvoid, (Any,), _definition_hook)
-    # the expansion hook (compiler §10.1; lowering §5): a method at a trait that erases by default is defined at
-    # the kept forms, with a forwarder that boxes a plain member
-    ccall(:jl_set_method_expansion_hook, Cvoid, (Any,), _expand_definition)
     ccall(:jl_set_module_end_hook, Cvoid, (Any,), _module_end_hook)
     ccall(:jl_set_image_methods_hook, Cvoid, (Any,), _image_methods_hook)
     _ENTRY_CURSOR[] = 0                  # the image's records are made again from the runtime's list

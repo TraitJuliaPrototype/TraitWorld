@@ -36,7 +36,7 @@ using Base: Additive, Arithmetic, Floatable, FloatLike, Elementary, Comparable, 
 # for both.
 let N = Union{IntegerLike, FloatLike}
     for K in (Dynamic, Compiled)
-        kept(call, back) = Core.eval(@__MODULE__, Expr(:function, call, Expr(:block, Expr(:meta, :no_forwarder), Expr(:meta, :kept_forwarding), back)))
+        kept(call, back) = Core.eval(@__MODULE__, Expr(:function, call, Expr(:block, Expr(:meta, :kept_forwarding), back)))
         for f in (+, -, *, <, <=)
             kept(:((::$(typeof(f)))(a::$K{<:$N}, n::Int)), :($f(getfield(a, :object), n)))
             kept(:((::$(typeof(f)))(n::Int, a::$K{<:$N})), :($f(n, getfield(a, :object))))

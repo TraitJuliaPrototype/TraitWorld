@@ -8,6 +8,15 @@ const NOFWD = NoForward()
 # §5.5), else NOFWD. `@implement X S by f` adds a method for S; Dynamic forwards to its object.
 # Inference resolves it at a member's type, so the trait's method takes one branch.
 _fwd(@nospecialize(t), @nospecialize(X::Type)) = NOFWD
+# whether an expression of lowered code names `_fwd`: a trait's own method reads its receiver through it (lowering §2)
+function _names_fwd(@nospecialize(a))
+    a isa GlobalRef && return a.mod === TraitWorld && a.name === :_fwd
+    a isa Expr || return false
+    for b in a.args
+        _names_fwd(b) && return true
+    end
+    return false
+end
 
 """
     @trait X
@@ -138,12 +147,10 @@ function _trait(mod::Module, head, body)
     push!(out.args, :($(lib(:_set_contract!))($name, $(lib(:Contract))($name, $mod,
         Symbol[$(QuoteNode.(params)...)], Any[$(QuoteNode.(bounds)...)], Symbol[$(QuoteNode.(items.inputs)...)],
         Any[$(QuoteNode.(supers)...)], $(lib(:OperationDecl))[$(opdecls...)],
-        $(lib(:FieldDecl))[$(fielddecls...)], Pair{Symbol,Any}[$(eqs...)], $(QuoteNode(items.attribute)),
+        $(lib(:FieldDecl))[$(fielddecls...)], Pair{Symbol,Any}[$(eqs...)],
         Pair{Symbol,Symbol}[$([:($(QuoteNode(n)) => $(QuoteNode(l))) for (n, l) in items.concrete]...)]))))
     # its operations open to its members from the declaration (traits §12.2)
     push!(out.args, :($(lib(:_open_operations!))($mod, $name)))
-    # the trait's default (traits §4.6): `@default_dynamic` is recorded on the contract, where the expansion hook
-    # reads it to make the forwarders (erasing.jl)
     # the declared fields' names and types, read by inference (compiler §7.1)
     isempty(items.fields) || push!(out.args, :($(lib(:_set_declared_fields!))($name, $mod,
         Symbol[$([QuoteNode(f[1]) for f in items.fields]...)], Any[$([QuoteNode(f[2]) for f in items.fields]...)],
@@ -213,7 +220,6 @@ function _parse_body(name::Symbol, params::Vector{Symbol}, body)
     fields = Tuple{Symbol,Any,Bool}[]
     equations = Pair{Symbol,Any}[]
     inputs = Symbol[]
-    attribute = :none
     concrete = Pair{Symbol,Symbol}[]
     if body !== nothing
         Meta.isexpr(body, :block) || error("@trait $name: the body is a begin … end block")
@@ -248,11 +254,10 @@ function _parse_body(name::Symbol, params::Vector{Symbol}, body)
                             error("@trait $name: $m names the trait's parameters and Self; got $a")
                         push!(concrete, a => level)
                     end
-                elseif m === Symbol("@default_dynamic")
-                    attribute = :dynamic
-                elseif m === Symbol("@default_compiled")
-                    error("@trait $name: a trait without `@default_dynamic` takes a plain member as it is, compiled for ",
-                          "its type (traits §4.6, §7.5); `@default_compiled` is not an item of a trait's body")
+                elseif m in (Symbol("@default_dynamic"), Symbol("@default_compiled"))
+                    error("@trait $name: $m is not an item of a trait's body: a method takes a value as it is, compiled for ",
+                          "its type; a library's entry that takes it as dynamic says so by one call, ",
+                          "`f(m::$name) = _f(default_dynamic($name, m))` (traits §7.5)")
                 else
                     error("@trait $name: $m is not an item of a trait's body")
                 end
@@ -287,8 +292,7 @@ function _parse_body(name::Symbol, params::Vector{Symbol}, body)
         # a parameter defined by an equation and by a field is defined twice
         _mentions(f[2], p) && f[2] === p && error("@trait $name: $p is defined by a field and by an equation")
     end
-    return (ops = ops, fields = fields, equations = equations, inputs = inputs, attribute = attribute,
-            concrete = concrete)
+    return (ops = ops, fields = fields, equations = equations, inputs = inputs, concrete = concrete)
 end
 
 function _parse_op(trait::Symbol, sig, body)
@@ -459,11 +463,9 @@ function _trait_method(trait::Symbol, params::Vector{Symbol}, bounds::Vector{Any
     op.vararg && (boxargs[end] = Expr(:..., boxargs[end]))
     boxcall = Expr(:call, op.fname, boxargs...)
     resultself && (boxcall = :($boxcall::typeof($object)))
-    # a method `@trait` makes is not forwarded where its trait erases by default (compiler §6.3): a plain member
-    # served by a default runs it as itself. (The test names the trait: `x isa Dynamic` at a box's type is not folded,
-    # its positive answer read as resting on a membership.)
+    # (the test names the trait: `x isa Dynamic` at a box's type is not folded, its positive answer read as resting on a
+    # membership)
     body = quote
-        $(Expr(:meta, :no_forwarder))
         if $rname isa $(lib(:Dynamic)){<:$trait}
             $boxcall
         else
@@ -482,7 +484,7 @@ end
 # `Dynamic{<:R}` and at `Compiled{<:R}`, `R` the declared receiver type, the operation called on its object,
 # `getfield(d, :object)`: read so, a closed build knows the value for the object a box holds, never a box (compiler
 # §7.6). Marked `:kept_forwarding`, so that the library's readers take them as the contract's own, as a trait's
-# method that reads its receiver through `_fwd` (not checked at the box, no forwarder).
+# method that reads its receiver through `_fwd` (not checked at the box).
 # The signature is the operation's declared signature (lowering §2): `Self` the kept form at the receiver and the
 # trait at every further argument declared `Self` (at a kept form such an argument is any member, answered by the
 # member's method when it runs). A further argument keeps its declared type where that type names neither the
@@ -530,7 +532,7 @@ function _kept_forwarders(trait::Symbol, params::Vector{Symbol}, bounds::Vector{
         end
         isempty(wheres) || (sig = Expr(:where, sig, wheres...))
         # (a line of this file: `_at_source!` puts the user's `@trait` there)
-        body = Expr(:block, LineNumberNode(@__LINE__, Symbol(@__FILE__)), Expr(:meta, :no_forwarder),
+        body = Expr(:block, LineNumberNode(@__LINE__, Symbol(@__FILE__)),
                     Expr(:meta, :kept_forwarding), Expr(:call, op.fname, callargs...))
         push!(out, Expr(:function, sig, body))
     end
@@ -556,17 +558,16 @@ function _kept_equation(p::Symbol, e)
     lib(s) = GlobalRef(@__MODULE__, s)
     f = e.args[1]
     Z, W, T, v, x = gensym(:Z), gensym(:W), gensym(:T), gensym(:v), gensym(:x)
-    meta = Expr(:meta, :no_forwarder)
     here() = LineNumberNode(@__LINE__, Symbol(@__FILE__))
     fsig(args...) = Expr(:call, Expr(:(::), Expr(:call, :typeof, f)), args...)
-    boxtype = Expr(:function, Expr(:where, fsig(Expr(:(::), T, :(Type{$(lib(:Dynamic)){$Z}}))), Z), Expr(:block, here(), meta,
+    boxtype = Expr(:function, Expr(:where, fsig(Expr(:(::), T, :(Type{$(lib(:Dynamic)){$Z}}))), Z), Expr(:block, here(),
         :(local $v = $(lib(:_equation_value))($f, $Z)),
         :($v isa $(lib(:NoEquation)) ? invoke($f, Tuple{Type}, $T) : $v)))
     wraptype = Expr(:function, Expr(:where, fsig(Expr(:(::), :(Type{$(lib(:Compiled)){$W}}))), W),
-        Expr(:block, here(), meta, Expr(:call, f, W)))
-    boxval = Expr(:function, fsig(Expr(:(::), x, lib(:Dynamic))), Expr(:block, here(), meta, Expr(:call, f, :(typeof($x)))))
+        Expr(:block, here(), Expr(:call, f, W)))
+    boxval = Expr(:function, fsig(Expr(:(::), x, lib(:Dynamic))), Expr(:block, here(), Expr(:call, f, :(typeof($x)))))
     wrapval = Expr(:function, fsig(Expr(:(::), x, lib(:Compiled))),
-        Expr(:block, here(), meta, Expr(:call, f, :(getfield($x, :object)))))
+        Expr(:block, here(), Expr(:call, f, :(getfield($x, :object)))))
     known = f isa Symbol ? Expr(:isdefined, f) : true     # a function the module defines after the trait: none
     return Any[Expr(:if, :($known && !$(lib(:_kept_answers))($f)), Expr(:block, boxtype, wraptype,
         Expr(:if, :(!hasmethod($f, Tuple{Any})), Expr(:block, boxval, wrapval))))]
@@ -598,7 +599,7 @@ function _equation_value_method(trait::Symbol, params::Vector{Symbol}, bounds::V
     (isempty(eqs) && isempty(supers)) && return nothing
     full = isempty(params) ? trait : Expr(:curly, trait, params...)
     F, f, v = gensym(:F), gensym(:f), gensym(:v)
-    body = Expr(:block, LineNumberNode(@__LINE__, Symbol(@__FILE__)), Expr(:meta, :no_forwarder))
+    body = Expr(:block, LineNumberNode(@__LINE__, Symbol(@__FILE__)))
     for (p, g) in eqs
         push!(body.args, :($f === $g && return $p))
     end

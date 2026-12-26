@@ -32,7 +32,6 @@ struct Contract
     operations::Vector{OperationDecl}
     fields::Vector{FieldDecl}
     equations::Vector{Pair{Symbol,Any}}  # a parameter => an expression of `Self`
-    attribute::Symbol             # :none, or :dynamic for a trait that erases by default (traits §4.6)
     concrete::Vector{Pair{Symbol,Symbol}}  # a parameter or :Self => :enforce or :warn (traits §14)
 end
 
@@ -54,12 +53,12 @@ end
 
 # A set Base declares in its image (`Base.IntegerLike`, `Base.HasTLength`; traits §10.4, lowering §10) keeps its
 # contract as data, in the layout `base/declared.jl` writes: `svec(:trait_contract, mod, params, bounds, inputs,
-# supers, ops, fields, equations, attribute, concrete)`, each operation `svec(name, f, args, vararg, receiver, result,
+# supers, ops, fields, equations, concrete)`, each operation `svec(name, f, args, vararg, receiver, result,
 # wherevars, hasdefault)` with `args` a `svec` of `svec(name, type)`. Read once per set into the library's `Contract`.
 const _IMAGE_CONTRACTS = IdDict{Core.TypeName,Contract}()
 const _IMAGE_CONTRACTS_LOCK = ReentrantLock()
 function _image_contract(tn::Core.TypeName, c::Core.SimpleVector)
-    (length(c) == 11 && c[1] === :trait_contract && ccall(:jl_is_open_set, Cint, (Any,), tn.wrapper) != 0) ||
+    (length(c) == 10 && c[1] === :trait_contract && ccall(:jl_is_open_set, Cint, (Any,), tn.wrapper) != 0) ||
         return nothing
     lock(_IMAGE_CONTRACTS_LOCK)
     try
@@ -76,10 +75,10 @@ function _image_contract(tn::Core.TypeName, c::Core.SimpleVector)
         end
         fields = FieldDecl[FieldDecl((f::Core.SimpleVector)[1]::Symbol, f[2], f[3]::Bool) for f in c[8]::Core.SimpleVector]
         eqs = Pair{Symbol,Any}[(e::Core.SimpleVector)[1]::Symbol => e[2] for e in c[9]::Core.SimpleVector]
-        conc = Pair{Symbol,Symbol}[(e::Core.SimpleVector)[1]::Symbol => e[2]::Symbol for e in c[11]::Core.SimpleVector]
+        conc = Pair{Symbol,Symbol}[(e::Core.SimpleVector)[1]::Symbol => e[2]::Symbol for e in c[10]::Core.SimpleVector]
         k = Contract(tn.wrapper, c[2]::Module, Symbol[(c[3]::Core.SimpleVector)...], Any[(c[4]::Core.SimpleVector)...],
                      Symbol[(c[5]::Core.SimpleVector)...], Any[(c[6]::Core.SimpleVector)...], ops, fields, eqs,
-                     c[10]::Symbol, conc)
+                     conc)
         _IMAGE_CONTRACTS[tn] = k
         return k
     finally

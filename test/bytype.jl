@@ -1,22 +1,19 @@
 # Values carry, by type (traits §7.4 to §7.8): the two kept forms, the box `Dynamic{X}` and the wrapper `Compiled`
-# that the library's `compiled_for(x)` returns; a trait's default as methods made where a method is defined (the
-# method at the kept forms, a forwarder that boxes a plain member); `convert` into storage typed `Dynamic{X}`; the
-# definition-time check as a reading of the method at the box.
+# that the library's `compiled_for(x)` returns; a library's entry that takes a value as dynamic (`default_dynamic`);
+# `convert` into storage typed `Dynamic{X}`; the definition-time check as a reading of the method at the box.
 using Test, TraitWorld
 
 module BT
 using TraitWorld
 @trait_module
 @trait Shape begin
-    @default_dynamic
     area(s::Shape)::Float64
     describe(s::Shape)::String = "a shape of area $(area(s))"
 end
-@trait Named begin                                   # no default: Julia's rule
+@trait Named begin
     name(s::Named)::String
 end
 @trait Col{T} begin
-    @default_dynamic
     cget(c::Col{T}, i::Int)::T
 end
 mutable struct Circle; r::Float64; end
@@ -32,18 +29,24 @@ cget(c::FC, i::Int) = c.v[i]
 @implement Col{Float64} FC
 
 form(x) = x isa Dynamic ? :box : x isa Compiled ? :wrapper : :plain
-kind(s::Shape) = form(s)
-total(s::Shape, k::Int = 2) = k * area(s)
-scaled(s::Shape; by = 1.0) = by * area(s)
+# a library's entries, each taking its value as dynamic unless its caller says `compiled_for`; the inner code after it
+total(s::Shape, k::Int = 2) = _total(default_dynamic(Shape, s), k)
+_total(s::Shape, k::Int) = (form(s), k * area(s))
+scaled(s::Shape; by = 1.0) = (e = default_dynamic(Shape, s); (form(e), by * area(e)))
+kwentry(x::Float64; s::Shape = Sq(2.0)) = (e = default_dynamic(Shape, s); (form(e), x * area(e)))     # a keyword's value
+pair(a::Shape, b::Shape) = _pair(default_dynamic(Shape, a), default_dynamic(Shape, b))
+_pair(a, b) = (form(a), form(b))
+first2(c::Col{T}) where {T} = (e = default_dynamic(Col{T}, c); (form(e), cget(e, 1)))
+both(s::All{Shape, Named}) = (e = default_dynamic(All{Shape, Named}, s); (form(e), area(e), name(e)))
+sums(ss::Shape...) = sum(area, map(s -> default_dynamic(Shape, s), ss))
+plainkind(n::Named) = form(n)                        # a method takes a value as it is
 typed(s::C) where {C <: Shape} = C
-pair(a::Shape, b::Shape) = (form(a), form(b))
-first2(c::Col{T}) where {T} = (form(c), cget(c, 1))
-bare(c::Col) = form(c)                               # a parametric trait written bare: boxed at the member's instance
-bare2(c::Col{<:Real}) = form(c)                      # with a parameter left open, the same
-anyf(f::Callable, x) = (form(f), f(x))               # an input left open (Callable's): the plain member as it is
-plainkind(n::Named) = form(n)                        # a trait without the default
+anyf(f::Callable, x) = (form(f), f(x))
 apply(f::Callable{Tuple{Float64}, Float64}, x::Float64) = (form(f), f(x))
-struct Prob{S <: Shape}; s::S; end                   # Julia's default outer constructor forwards too
+applydyn(f::Callable{Tuple{Float64}, Float64}, x::Float64) =
+    (e = default_dynamic(Callable{Tuple{Float64}, Float64}, f); (form(e), e(x)))
+opendyn(f, x) = default_dynamic(Callable{Tuple{Float64}, Float64}, f)(x)
+struct Prob{S <: Shape}; s::S; end
 struct Scene; items::Vector{Dynamic{Shape}}; end
 struct Holder; s::Dynamic{Shape}; end
 end
@@ -67,37 +70,43 @@ using .BT: Circle, Sq, FC, Shape, Named
     @test compiled_for(sin)(0.5) == sin(0.5) && compiled_for(sin) isa Callable{Tuple{Float64}, Float64}
 end
 
-@testset "the trait's default as generated methods" begin
-    c = Circle(1.0)
-    @test BT.kind(c) === :box && BT.kind(compiled_for(c)) === :wrapper && BT.kind(Dynamic{Shape}(c)) === :box
-    @test BT.total(c) == 6.0 && BT.total(c, 3) == 9.0 && BT.total(compiled_for(c)) == 6.0
-    @test BT.scaled(c; by = 2.0) == 6.0 && BT.scaled(compiled_for(c)) == 3.0
-    @test BT.typed(c) === Dynamic{Shape} && BT.typed(compiled_for(c)) === Compiled{Circle}
+@testset "a library's entry: default_dynamic" begin
+    c, wc = Circle(1.0), compiled_for(Circle(1.0))
+    @test BT.total(c) === (:box, 6.0) && BT.total(c, 3) === (:box, 9.0) && BT.total(wc) === (:wrapper, 6.0)
+    @test BT.scaled(c; by = 2.0) === (:box, 6.0) && BT.scaled(wc) === (:wrapper, 3.0)
+    @test BT.kwentry(2.0) === (:box, 8.0) && BT.kwentry(2.0; s = compiled_for(Sq(1.0))) === (:wrapper, 2.0)
     @test BT.pair(c, compiled_for(Sq(1.0))) === (:box, :wrapper) && BT.pair(c, c) === (:box, :box)
     @test BT.first2(FC([4.0])) === (:box, 4.0) && BT.first2(compiled_for(FC([4.0]))) === (:wrapper, 4.0)
-    @test BT.bare(FC([1.0])) === :box && BT.bare2(FC([1.0])) === :box       # boxed at Col{Float64} (open issue 204)
-    @test BT.bare(compiled_for(FC([1.0]))) === :wrapper
-    @test BT.anyf(sin, 0.0) === (:plain, 0.0)                               # Callable's inputs: no forwarder
-    @test BT.plainkind(c) === :plain && BT.plainkind(compiled_for(c)) === :wrapper
-    @test BT.apply(x -> 2x, 1.5) === (:box, 3.0) && BT.apply(compiled_for(x -> 2x), 1.5) === (:wrapper, 3.0)
-    # one forwarder per arity that holds the trait argument; the method at the kept forms, documented
-    fw = [m for m in methods(BT.total) if TraitWorld._is_forwarder(m)]
-    @test length(fw) == 2 && length(methods(BT.total)) == 4
-    @test isempty([m for m in methods(BT.plainkind) if TraitWorld._is_forwarder(m)])
-    # the forwarder is compiled once where the trait's parameters are fixed, per member type where only the member fixes them
-    @test only(m for m in methods(BT.kind) if TraitWorld._is_forwarder(m)).nospecialize != 0
-    @test only(m for m in methods(BT.first2) if TraitWorld._is_forwarder(m)).nospecialize == 0
-    # with several arguments that erase, each is boxed by its own call (`_forward_box`, compiler §6.3), inlined where
-    # the forwarder is compiled for the members' types: the box made by `new`, no call left
-    ci = code_typed(BT.pair, (Circle, Sq))[1][1]
-    # (a box the body only tests with `isa` is not made: the test at the kept form folds, and the answer is a constant)
-    @test count(st -> Meta.isexpr(st, :new) && st.args[1] in (Dynamic{Shape}, QuoteNode(Dynamic{Shape})), ci.code) in (0, 2)
-    @test !any(st -> Meta.isexpr(st, :invoke) || (Meta.isexpr(st, :call) && occursin("_forward_box", string(st))), ci.code)
-    # a struct whose parameter is bounded by the trait: its default outer constructor boxes; its own constructor does not
-    @test BT.Prob(c) isa BT.Prob{Dynamic{Shape}} && BT.Prob(compiled_for(c)) isa BT.Prob{Compiled{Circle}}
-    @test BT.Prob{Circle}(c) isa BT.Prob{Circle}
-    @test erases(Shape) && !erases(Named) && erases(Callable{Tuple{Int}, Int}) && erases(All{Shape, Named}) && !erases(Int)
+    @test BT.both(c) === (:box, 3.0, "circle") && BT.both(wc) === (:wrapper, 3.0, "circle")
+    @test BT.sums(c, wc, Sq(2.0)) === 10.0
+    d = Dynamic{Shape}(c)
+    @test default_dynamic(Shape, d) === d && default_dynamic(Shape, wc) === wc     # a box and a wrapper as they are
+    @test default_dynamic(Shape, c) isa Dynamic{Shape} && unwrap(default_dynamic(Shape, c)) === c
+    di = Dynamic{All{Shape, Named}}(c)                                          # a box at more than the trait asked for: a member
+    @test default_dynamic(Shape, di) === di
+    @test_throws TypeError default_dynamic(Shape, 1.0)                          # no member, plain, wrapped, or a box of another trait
+    @test_throws TypeError default_dynamic(Shape, compiled_for(1.0))
+    @test_throws ArgumentError default_dynamic(BT.Col, FC([1.0]))                  # the box needs the trait's parameters
+    # the choice is by the argument's type, by dispatch: nothing is left of it where the type is known
+    for T in (Circle, Dynamic{Shape}, Compiled{Circle})
+        ci = only(code_typed(x -> default_dynamic(Shape, x), (T,)))[1]
+        @test !any(st -> Meta.isexpr(st, (:invoke, :call)), ci.code)
+    end
+    # no method is made where one is defined: a plain member is a method's own
+    @test length(methods(BT.total)) == 2 && BT.plainkind(c) === :plain && BT.plainkind(wc) === :wrapper
+    @test BT.typed(c) === Circle && BT.typed(wc) === Compiled{Circle}
+    @test BT.Prob(c) isa BT.Prob{Circle} && BT.Prob(wc) isa BT.Prob{Compiled{Circle}}
     @test isempty(detect_ambiguities(BT))
+    # a function, at `Callable{A, S}`: as it is in a method, a box where the entry says so
+    f = x -> 2x
+    @test BT.anyf(sin, 0.0) === (:plain, 0.0) && BT.apply(f, 1.5) === (:plain, 3.0) && BT.apply(compiled_for(f), 1.5) === (:wrapper, 3.0)
+    @test BT.applydyn(f, 1.5) === (:box, 3.0) && BT.applydyn(compiled_for(f), 1.5) === (:wrapper, 3.0)
+    # and its signature: checked where it enters and where it is boxed
+    e = try BT.apply(uppercase, 1.5); nothing catch err; err end
+    @test e isa MethodError && e.f === BT.apply && e.args === (uppercase, 1.5)
+    e = try BT.opendyn(uppercase, 1.5); nothing catch err; err end
+    @test e isa MethodError && e.f === uppercase
+    @test_throws MethodError BT.opendyn(compiled_for(uppercase), 1.5)
 end
 
 module BTEq
@@ -182,7 +191,6 @@ end
         using TraitWorld
         @trait_module bounded = false
         @trait T2 begin
-            @default_dynamic
             n2(t::T2)::Int
         end
         helper(x) = length(x)
@@ -199,34 +207,6 @@ end
         m = only(m for m in methods(getglobal(M, Symbol(name))) if TraitWorld._at_box_checked(m))
         @test any(p -> startswith(p, "`" * name * "(") && occursin(":$(m.line):", p) && occursin(what, p), ps)
     end
-end
-
-# Deleting a method at the kept forms takes its forwarders with it (compiler §6.3, traits §7.8): no method is
-# left that calls a method that is gone (Revise deletes the methods of a removed definition)
-module BTD
-using TraitWorld
-@trait_module
-@trait DShape begin
-    @default_dynamic
-    darea(s::DShape)::Float64
-end
-struct DC; r::Float64; end
-darea(c::DC) = c.r
-@implement DShape DC
-twice(s::DShape, k::Int = 2) = k * darea(s)
-end
-@testset "deleting a method takes its forwarders" begin
-    @test Base.invokelatest(BTD.twice, BTD.DC(1.5)) == 3.0
-    ws = [m for m in methods(BTD.twice) if !TraitWorld._is_forwarder(m)]
-    fw = [m for m in methods(BTD.twice) if TraitWorld._is_forwarder(m)]
-    @test length(ws) == 2 && length(fw) == 2              # the positional default: two arities
-    one = only(m for m in ws if m.nargs == 2)
-    @test length(TraitWorld._forwarders_of(one)) == 1
-    Base.delete_method(one)
-    rest = collect(methods(BTD.twice))
-    @test length(rest) == 2 && all(m -> m.nargs == 3, rest)
-    @test Base.invokelatest(BTD.twice, BTD.DC(1.5), 3) == 4.5
-    @test_throws MethodError Base.invokelatest(BTD.twice, BTD.DC(1.5))
 end
 
 # A later method at a member's wrapper that takes a call the wrapper's forwarding methods serve is refused (traits

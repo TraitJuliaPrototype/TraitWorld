@@ -69,7 +69,7 @@ end
 _substv(@nospecialize(t), v::TypeVar, @nospecialize(x)) =
     t === v ? x : t isa Type && Base.has_free_typevars(t) && _names_var(t, v) ? (try (UnionAll(v, t)){x} catch; t end) : t
 function _names_var(@nospecialize(t), v::TypeVar)       # whether `v` itself is free in `t` (one that only bounds such a variable is not)
-    for w in _free_vars(t)       # erasing.jl
+    for w in _free_vars(t)       # entering.jl
         w === v && return true
     end
     return false
@@ -77,7 +77,7 @@ end
 
 # whether `v` is the type of one argument, and occurs in no other
 function _types_one_only(v::TypeVar, ps)
-    _types_one(v, ps) || return false       # erasing.jl
+    _types_one(v, ps) || return false       # entering.jl
     for i in 1:length(ps)
         p = ps[i]
         p !== v && _names_var(p, v) && return false
@@ -466,8 +466,8 @@ function _box_instance(@nospecialize(sig), world::UInt)
     return src
 end
 
-# whether a method is checked at the box: an argument at a trait, or a kept form of a forwarded method; not a trait's own
-# method for an operation, not a forwarder
+# whether a method is checked at the box: an argument at a trait, or a kept form of one; not a trait's own
+# method for an operation
 function _at_box_checked(m::Method)
     _is_trait_method(m) && return false
     sig = Base.unwrap_unionall(m.sig)
@@ -477,7 +477,7 @@ function _at_box_checked(m::Method)
     for k in 2:length(sig.parameters)                       # by index: `svec[2:end]` (W-170)
         p = sig.parameters[k]
         Base.isvarargtype(p) && (p = Base.unwrapva(p))      # a vararg of members: its element (traits §7.3)
-        _box_trait(p) === nothing || return !_is_forwarder(m)
+        _box_trait(p) === nothing || return true
     end
     return false
 end

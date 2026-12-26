@@ -744,39 +744,15 @@ end
 # --- deletions (compiler §10.2) ---------------------------------------------------------------
 
 """
-The deletion hook (compiler §10.2): strict mode's check, then the method's forwarders. Deleting a pirate that
-code compiled by facts dispatches to is refused; an owned method's deletion is its owner's change. A method
-at the kept forms takes its forwarders with it (compiler §6.3, traits §7.8); a declaration's mark, its membership
-(traits §5.13).
+The deletion hook (compiler §10.2): strict mode's check. Deleting a pirate that
+code compiled by facts dispatches to is refused; an owned method's deletion is its owner's change. A
+declaration's mark takes its membership with it (traits §5.13).
 """
 function _deletion_hook(m::Method)
     _strict_deletion_check(m)
-    _delete_forwarders(m)
     _delete_marked_membership(m)
     return nothing
 end
-
-"""
-The forwarders of `m`, a method as written at the kept forms (compiler §6.3): the methods its definition entered
-after it, of the same function, at the same definition (file and line) and arity, marked as forwarders.
-"""
-function _forwarders_of(m::Method)
-    out = Method[]
-    _is_forwarder(m) && return out
-    ft = Base.unwrap_unionall(m.sig).parameters[1]
-    ft isa Type || return out
-    ms = Base._methods_by_ftype(Tuple{ft, Vararg{Any}}, -1, Base.get_world_counter())
-    ms isa Vector || return out
-    for mm in ms
-        f = (mm::Core.MethodMatch).method
-        f === m && continue
-        (f.file === m.file && f.line == m.line && f.nargs == m.nargs && f.module === m.module) || continue
-        _is_forwarder(f) && push!(out, f)
-    end
-    return out
-end
-
-_delete_forwarders(m::Method) = foreach(Base.delete_method, _forwarders_of(m))
 
 function _strict_deletion_check(m::Method)
     STRICT[] || return nothing

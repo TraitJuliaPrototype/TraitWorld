@@ -40,8 +40,8 @@ macro trait_module(opts...)
         o isa Symbol && (o = Expr(:(=), o, true))        # `bounded` is `bounded = true` (traits §2)
         if Meta.isexpr(o, :(=)) && o.args[1] in (:dynamic, :first_seen)
             error("@trait_module: no option decides how a trait argument is compiled (traits §7.5, §13); got $o. ",
-                  "The value's type decides: a library erases at its door, `f(m::Model) = _f(Dynamic{Model}(m))`; ",
-                  "a trait whose methods erase every plain member declares `@default_dynamic`; ",
+                  "The value's type decides: a library takes a value as dynamic at its entry, ",
+                  "`f(m::Model) = _f(default_dynamic(Model, m))`; ",
                   "a caller asks for code per type with `compiled_for(x)`")
         end
         (Meta.isexpr(o, :(=)) && o.args[1] isa Symbol && o.args[2] isa Bool &&
