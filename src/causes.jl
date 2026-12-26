@@ -577,8 +577,9 @@ function _cause(tr::_Tracer, r::_Root, calls::Vector{Int})
                             String["convert each to one type where it is assigned"], calls)
     elseif r.kind === :members
         n = (S = T; S isa DataType ? length(try members(S) catch; Any[] end) : 0)
+        unlisted = CC.closed_saturated_reason(T)
         return RefusalCause(:members, file, line, what, string("is known by ", _kind_text(T), n > 0 ? ", which has $n members" : "",
-                            ": the build branches over at most $(CC.MAX_CLOSED_SPLITS) members, and over none of a set that grows without end"),
+                            unlisted === nothing ? ": the build branches over at most $(CC.MAX_CLOSED_SPLITS) members" : string(", whose members the build cannot list: ", unlisted...)),
                             String["hold it as a `Dynamic{$(_type_text(T))}`, or give it a concrete type"], calls)
     end
     field = _field_of(sv, r)
