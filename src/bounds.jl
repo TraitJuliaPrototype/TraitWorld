@@ -2701,6 +2701,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         fms = matches(ask_lookup(st, at, 8))
         # (each method's code, or the store is asked as any call)
         (fms isa Vector && !isempty(named) && length(named) == length(fms)) || (F = nothing)
+        open || row!(st, sv, :obligation, at)
     end
     ok = true
     julias = false

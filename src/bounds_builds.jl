@@ -23,6 +23,7 @@ const ASKED = Ref(0)                        # the closed checks run, in the proc
 end_asking!(A::Asking) = (A.keep === nothing || TW._in_compiler(CC.closed_drop!, A.world, A.keep, A.world); A.keep = nothing; A.used = false; nothing)
 
 # the calls at one type per argument that a call at unions makes; `nothing`: more than 16, or a type that is not one
+# (no comprehension over the types, and no `[c; u]`: each is compiled again for every type)
 function concrete_calls(@nospecialize(sig))
     sig isa DataType || return nothing
     out = Any[Any[]]
@@ -30,10 +31,15 @@ function concrete_calls(@nospecialize(sig))
         p isa Core.TypeofVararg && return nothing
         us = Base.uniontypes(p)
         length(out) * length(us) > 16 && return nothing
-        out = Any[Any[c; u] for c in out for u in us]
+        next = Any[]
+        for c in out, u in us; push!(next, push!(copy(c::Vector{Any}), u)); end
+        out = next
     end
-    sigs = Any[Tuple{c...} for c in out]
-    return all(Base.isdispatchtuple, sigs) ? sigs : nothing
+    for i in eachindex(out)
+        out[i] = Tuple{(out[i]::Vector{Any})...}
+        Base.isdispatchtuple(out[i]) || return nothing
+    end
+    return out
 end
 
 function answer!(A::Asking, @nospecialize(sig))
@@ -41,13 +47,14 @@ function answer!(A::Asking, @nospecialize(sig))
         CC.has_standin(sig) && return Answer(:unbacked, "at a type the entry leaves open")
         names_box(sig) && return Answer(:unbacked, "at a value known only by its trait")
         # (at a type that is not concrete, `Any` in most: the method that covers it, at that type, as a build compiles it)
-        none = Tuple{Any,Symbol}[]
+        none, worst = Tuple{Any,Symbol}[], Answer(:builds, "")
         for c in something(concrete_calls(sig), Any[sig])
             a = ask_build(A, c)
             append!(none, a.none)
-            a.state === :builds || return Answer(a.state, a.why, none)
+            a.state === :fails && return a
+            a.state === :builds || (worst = a)
         end
-        return Answer(:builds, "", none)
+        return Answer(worst.state, worst.why, none)
     end::Answer
 end
 
@@ -56,29 +63,44 @@ function ask_build(A::Asking, @nospecialize(sig))
     world, base = A.world, A.base
     mm = base === nothing ? nothing : first(CC._findsup(sig, base, world))
     mm === nothing && (mm = first(CC._findsup(sig, nothing, world)))
-    mm === nothing && return Answer(:unbacked, "no one method takes it")      # (the check's own fault where none does)
+    mm === nothing && return Answer(:unbacked, "no one method takes it", taken_by_none(sig) ? Tuple{Any,Symbol}[(sig, :ends)] : Tuple{Any,Symbol}[])
     ASKED[] += 1
     # (a program's build knows the errors it can raise, compiler §7.6, and Base's replacements for a build rest on that)
-    A.keep === nothing && (A.keep = TW._empty_program_check(base, world))
-    errors, parents, members, _ = try
-        TW._with_build_settings(() -> TW._in_compiler(Core.kwcall, world, (; keep = A.keep), CC.closed_check, Any[CC.specialize_method(mm::Core.MethodMatch)], world, base))
+    if A.keep === nothing
+        A.keep = TW._empty_program_check(base, world)
+        A.keep.mode = CC.CompileMode(A.keep.mode; record = :none)          # (no report is made of it: as a build, it records no call)
+    end
+    mi = CC.specialize_method(mm::Core.MethodMatch)
+    errors, parents = try
+        TW._with_build_settings(() -> TW._in_compiler(Core.kwcall, world, (; keep = A.keep), CC.closed_check, Any[mi], world, base))
     catch e
         end_asking!(A)
         return Answer(:fails, string("the closed check raised ", first(sprint(showerror, e), 200)))
     end
-    members = filter(p -> !(p.first in (Exception, AbstractString, CC.ClosedRaised)), members)      # no trait's: any program's errors print
     V = CC.TrimVerifier
     # what a build accepts: a call that only raises, a call no method takes (it raises as a session does), a member's result it asserts
     i = findfirst(((warn, e),) -> !(warn || e isa V.DeclaredWider || e isa V.NoMethod), errors)
-    if i !== nothing || !isempty(members)
-        used = A.used
-        used || (a = i === nothing ? Answer(:unbacked, string("it splits over the members of ", join(sort!([string(p.first) for p in members]), ", "))) :
-                                     Answer(:fails, failing_call(errors[i].second, parents)))
+    if i !== nothing && A.used
         end_asking!(A)
-        return used ? ask_build(A, sig) : a
+        return ask_build(A, sig)
     end
     A.used = true
-    return Answer(:builds, "", Tuple{Any,Symbol}[(Tuple{e.types...}, certain(e)) for (_, e) in errors if e isa V.NoMethod])
+    i === nothing || return Answer(:fails, failing_call(errors[i].second, parents))
+    none = Tuple{Any,Symbol}[(Tuple{e.types...}, certain(e)) for (_, e) in errors if e isa V.NoMethod]
+    sets = sets_read(A.keep, mi, world)
+    return isempty(sets) ? Answer(:builds, "", none) : Answer(:unbacked, string("it splits over the members of ", join(sets, ", ")), none)
+end
+# the sets whose members the code of a call reads (no trait's: any program's errors print)
+function sets_read(keep::CC.ClosedCheck, mi::Core.MethodInstance, world::UInt)
+    read = keep.tables.members_read
+    isempty(read) && return String[]
+    sets = String[]
+    for ci in TW._reached_codes(keep, mi, world)
+        r = get(read, CC.get_ci_mi(ci), nothing)
+        r === nothing && continue
+        for X in keys(r); X === Exception || X === AbstractString || X === CC.ClosedRaised || push!(sets, string(X)); end
+    end
+    return sort!(unique!(sets))
 end
 function failing_call(@nospecialize(e), parents)
     V = CC.TrimVerifier
@@ -164,6 +186,7 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
         ls = Tuple{Any,Bool}[]
         for (c, how) in a.none
             sure = how !== :maybe
+            sure || !(mm isa Core.MethodMatch && mm.method === default_setproperty()) || continue       # (a field's store: its own conversion is asked beside it, `asks!`)
             how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
             add_lack!(ls, c, sure)
         end
