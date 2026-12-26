@@ -402,6 +402,8 @@ function frame_method(sv)
     mi = CC.frame_instance(sv)
     return mi.def isa Method ? mi.def : nothing
 end
+# (Julia's own code is read so where a module of Julia's is asked too, rule 10's judge at `LinearAlgebra`'s methods)
+package_method(st::State, m::Method) = within(m.module, st.root) && !is_julias(m.module)
 own_frame(st::State, sv) = kind_of(st, frame_method(sv)) === :own
 # whose code a method is: the checked package's, Julia's (none of the library's), or another's
 kind_of(st::State, m) = m isa Method ? get!(st.kinds, m) do
@@ -951,7 +953,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
     for i in 1:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && return nothing, "a vararg call"
-        i == 1 && !within(m.module, st.root) && !(p isa DataType && p.name === Type.body.name && is_box_type(p.parameters[1])) && continue
+        i == 1 && !package_method(st, m) && !(p isa DataType && p.name === Type.body.name && is_box_type(p.parameters[1])) && continue
         if p isa Type && isstandin(st, p)
             I = ask_meet(st, haskey(met, p) ? met[p] : bound_of(st, p), place_type(m, i, fixed))
             met[p] = I
@@ -997,7 +999,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
         I === Union{} && return nothing, ""         # (the method takes no type under the bound here: no arm)
         ask_below(st, bound_of(st, S), I) && continue                # the method takes every type under the bound: the stand-in itself
         # (Julia's code is read at an abstract type, not at each struct a method of it names: its reading would open a type for each)
-        family = within(m.module, st.root)
+        family = package_method(st, m)
         # (at an intersection, a value alone is read at its box, where each of the traits is known of it)
         J = family && is_all(I) && all(p -> p === S || !holds_type(p, S), ps) && !TW._same_type_trait(st.bound[S]) ? foldl((t, i) -> ask_meet(st, t, place_type(m, i, fixed)), (i for i in 2:length(ps) if ps[i] === S); init = st.bound[S]) : nothing
         v = is_all(J) && J isa DataType ? Core.Dynamic{J} : narrow_to!(st, S, tied(st, st.bound[S], I); family)
