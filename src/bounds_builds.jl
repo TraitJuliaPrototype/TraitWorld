@@ -279,3 +279,16 @@ function Base.show(io::IO, ::MIME"text/plain", r::ProgramReport)
               string("\n  the packages' checks do not promise this build: ", b, " of ", length(r.entries),
                      " entries pass and build; the errors above are the program's own check's, at its types only"))
 end
+
+function sole_test(M::Module, r)
+    ts = Float64[]
+    say(x...) = open(io -> println(io, "SOLE ", x...), ENV["SOLE_TEST"], "a")
+    for (n, base) in (("laid", TW._laid_base()), ("none", nothing))
+        world = Base.get_world_counter(); C = WorldTables(); t0 = time(); n0 = ASKED[]
+        for v in r.verdicts
+            e = ahead_entry(C, v, world, base)
+            say(n, "|", M, "|", entry_name(v.method), "|", e.state, "|", first(replace(ahead_reason(e), r"\\s+" => " "), 300))
+        end
+        say(n, " time|", M, "|", round(time() - t0; digits = 2), " s, asked ", ASKED[] - n0, ", check ", round(r.seconds; digits = 2))
+    end
+end

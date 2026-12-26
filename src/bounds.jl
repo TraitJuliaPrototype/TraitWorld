@@ -7066,6 +7066,7 @@ function check_at_end(M::Module, mode::Int)
     finally
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
+    get(ENV, "SOLE_TEST", "") == "" || TW._outside_the_image(() -> sole_test(M, r))
     t1 = time()
     TW._outside_the_image(() -> (keep_verdict!(M, r, K); TW._record_residuals!(M, net_residuals(r))))
     # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)
