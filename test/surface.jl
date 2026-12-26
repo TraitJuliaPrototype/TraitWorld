@@ -44,7 +44,7 @@ end
 
 r = check_fully_typed(S1)
 show(stdout, MIME"text/plain"(), r); println()
-rule(n) = filter(f -> f.rule == n, r.faults)
+rule(n) = filter(f -> f.rule == n, r.check.surface)
 @testset "check_fully_typed: one violation of each rule" begin
     @test r.mode === :warn
     @test !isfullytyped(r)
@@ -66,13 +66,12 @@ rule(n) = filter(f -> f.rule == n, r.faults)
     f5 = only(filter(f -> occursin("f5", f.what), r5))
     @test occursin("f5(x::Int64)::Int64", f5.fix)
     # rule 7 at each entry
-    c = only(filter(c -> c.method.name === :idv, r.methods))
-    @test isfullytyped(c) && c.verdicts[1] === :parametric
+    @test only(v for v in r.check.verdicts if v.method.name === :idv).verdict === :pass
 end
 
 @testset "rule 12" begin
-    r12 = check_fully_typed(S12; methods = false)
-    @test any(f -> f.rule == 12, r12.faults)
+    r12 = check_fully_typed(S12)
+    @test any(f -> f.rule == 12, r12.check.surface)
     ex = :(module S12e; using TraitWorld; @enforce_fully_typed @trait_module no_pirates = false; end)
     @test_throws Exception Core.eval(@__MODULE__, ex)
     @test (try Core.eval(@__MODULE__, ex); "" catch e; sprint(showerror, e) end) |> s -> occursin("no_pirates", s)

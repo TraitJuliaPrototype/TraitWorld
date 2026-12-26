@@ -58,11 +58,6 @@ function _entries_at(@nospecialize(F))
     return length(out) == length(es) ? es : Core.svec(out...)
 end
 _has_declared(@nospecialize(F)) = !isempty(_entries_at(F))
-# Julia declares a part of what its functions take, `copy(::Array)`: a declaration states that part, and what lies beside it, a
-# package's own method or a call, is an undeclared function's. (A package's declarations are the whole of its function, traits §6.8; `convert`
-# too: its missing method is Julia's failure signal, §10.6.)
-_declared_in_part(@nospecialize(f)) = f !== convert && owner(_callee_module(f)) === owner(Base)
-
 # What a method owes its callers beside the declared signatures: entries of the same form, whose third part is `:owed`.
 # - By what its function means: `convert(T, x)` is a `T`; a sum or a product of three or more values is that of two at a time, as its callers
 #   read it, so its declared result is what the calls of two return, inferred where it is judged (`_owed_at`).
@@ -507,107 +502,44 @@ Rule 10's judgement of results (traits §6.8), for meetings `(method, entry, mee
 the declared signature, against the declared result there.
 - Where the declared result names no `where` variable: inference at the meeting with its variables free, which reads a
   result that holds every instance's, in the world it runs in.
-- Where it names one: the package check's walk of the method at the meeting's check signature (traits §14.1): each
-  variable at a fresh opaque stand-in, the same in the method and the declaration; each type test met in the package's
-  own code, a callee's too, and each test by dispatch narrowed, every narrowed branch read in the same way. Each reading's
-  result is judged against the declared result at its stand-ins. A reading whose result is `Union{}` is within only
+- Where it names one: the method read at the meeting's check signature (traits §14.1), as an entry is at its own (`Bounds.read_meetings!`), each
+  variable at a stand-in, the same in the method and the declaration. A reading whose result is `Union{}` is within only
   where it raises on purpose (no fault of the check makes it raise); otherwise it is not within (`:vacuous`). The worst
   reading is the verdict: disjoint, vacuous, wider, within.
-`prior`: the rows of a check already made (the package check's own, `(tag of each method, rows)`), read for a method
-checked there at the same check signature. `reach`: a function's type => the methods whose judgement rested on it.
+`reach`: a function's type => the methods whose judgement rested on it.
 """
 function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world::UInt = Base.get_world_counter(),
-                        prior::Union{Nothing,Tuple{IdDict{Method,Any},Vector{Any}}} = nothing,
                         reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
-    by_bounds = _by_bounds()
     out = Vector{Any}(undef, length(reqs))
-    walkreq = Tuple{Int,CheckSignature}[]
+    read_at = Tuple{Int,CheckSignature}[]
     for (i, (m, e, s)) in enumerate(reqs)
         e = _owed_at(e, s, world)
         esig, ert = e[1], e[2]
         names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
-        cs = names_var ? (try check_signature(m; sig = s, counts = by_bounds) catch; nothing end) : nothing
+        cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
         if cs === nothing || cs.sig === nothing
             out[i] = _judge_free(m, e, s, world, reach)
         else
-            push!(walkreq, (i, cs))
+            push!(read_at, (i, cs))
         end
     end
-    isempty(walkreq) && return DeclaredVerdict[out...]
+    isempty(read_at) && return DeclaredVerdict[out...]
+    # (read at the meeting's check signature as an entry is at its own)
     rows = Any[]
-    todo = Tuple{Int,CheckSignature}[]
-    # (the bounds engine reads the method at the meeting as it reads an entry at its own signature)
-    @static if _BOUNDS_COMPILED
-        by_bounds && (Bounds.read_meetings!(rows, Tuple{Int,Method,CheckSignature}[(i, reqs[i][1], cs) for (i, cs) in walkreq], reach); @goto judged)
-    end
-    for (i, cs) in walkreq
-        m = reqs[i][1]
-        # (an entry is checked at the check signature of its own signature: the same reading where the meeting is it)
-        if prior !== nothing && haskey(prior[1], m) && (try reqs[i][3] == m.sig catch; false end)
-            t = prior[1][m]
-            base = findfirst(r -> r[1] == t && isempty(r[5]), prior[2])
-            if base !== nothing
-                for r in prior[2]
-                    r[1] == t && push!(rows, (i, r[2], r[3], r[4], r[5], r[6]))
-                end
-                continue
-            end
-        end
-        push!(todo, (i, cs))
-    end
-    # one package check of the rest, per package
-    byroot = IdDict{Module,Vector{Tuple{Int,CheckSignature}}}()
-    for (i, cs) in todo
-        push!(get!(() -> Tuple{Int,CheckSignature}[], byroot, _package_root(reqs[i][1].module)), (i, cs))
-    end
-    for (root, rs) in byroot
-        rr = Any[]
-        R = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
-        res = reach === nothing ? nothing : Any[]
-        _check_methods(Method[reqs[i][1] for (i, _) in rs]; root, css = CheckSignature[cs for (_, cs) in rs],
-                       ats = Any[reqs[i][3] for (i, _) in rs], tags = Any[i for (i, _) in rs], results = rr, reach = R,
-                       boundary = false, residuals = res)
-        append!(rows, rr)
-        if R !== nothing
-            # the residual's Base calls can change a verdict too (rule 14's residual, the review of FT-S1, §4)
-            for r in res
-                (r[2] isa Function || r[2] isa Type) || continue
-                F = r[2] isa Function ? typeof(r[2]) : r[2]
-                v = get!(() -> Method[], R, F)
-                any(x -> x === r[1], v) || push!(v, r[1])
-            end
-            _merge_reach!(reach, R)
-        end
-    end
-    @label judged
-    for (i, cs) in walkreq
+    Bounds.read_meetings!(rows, Tuple{Int,Method,CheckSignature}[(i, reqs[i][1], cs) for (i, cs) in read_at], reach)
+    for (i, cs) in read_at
         m, e, s = reqs[i]
         esig, ert = e[1], e[2]
+        # (the method is read at the meeting whatever dispatch selects there: a row for each)
         worst = nothing
-        for r in rows
-            r[1] == i || continue
-            sig, rt, nf, wh, vars = r[2], r[3], r[4], r[5], r[6]
+        for (n, sig, rt, nf) in rows
+            n == i || continue
             d = CC.declared_result_at(esig, ert, sig)
             k = rt === Union{} ? (nf > 0 ? :vacuous : :within) : _verdict_kind(rt, d)
-            if worst === nothing || _verdict_rank(k) > _verdict_rank(worst[1])
-                worst = (k, rt, d, wh, vars)
-            end
+            (worst === nothing || _verdict_rank(k) > _verdict_rank(worst[1])) && (worst = (k, rt, d))
         end
-        if worst === nothing
-            # the check signature selects another method, or none (a kept form beside the method as written): the method
-            # itself inferred at its check signature, not narrowed; `Union{}` within where it raises at the bound too
-            d = CC.declared_result_at(esig, ert, cs.sig)
-            lr = reach === nothing ? nothing : IdDict{Any,Vector{Method}}()
-            rt = _infer_new_method(m, cs.sig, world; reach = lr === nothing ? nothing : (m, lr))
-            lr === nothing || _merge_reach!(reach, lr)
-            k = rt === Union{} ? (_may_return_at_bound(cs.sig, world) ? :vacuous : :within) : _verdict_kind(rt, d)
-            out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, cs.vars), _standins_named(d, cs.vars), e)
-            continue
-        end
-        k, rt, d, wh, vars = worst
-        named_rt = _standins_named(rt, vars)
-        named_rt = isempty(wh) ? named_rt : string(named_rt, " (where ", wh, ")")
-        out[i] = DeclaredVerdict(m, k, s, named_rt, _standins_named(d, vars), e)
+        k, rt, d = worst
+        out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, cs.vars), _standins_named(d, cs.vars), e)
     end
     return DeclaredVerdict[out...]
 end
@@ -960,7 +892,7 @@ _methods_of_type(@nospecialize(F)) =
 # where none is written, or it names a variable `m`'s arguments leave open
 function _stated(m::Method)
     isdefined(m, :declared_result) && (rt = m.declared_result; rt isa Type || rt isa TypeVar) && return (rt, nothing)
-    b = _by_bounds() ? _defined_by(m) : nothing      # (the present check reads no keyword's type: T-167)
+    b = _defined_by(m)
     b === nothing && return nothing
     r = _stated(b)
     r === nothing && return nothing
@@ -1252,11 +1184,13 @@ function _declared_set_problems(@nospecialize(X), @nospecialize(member))
         for e in _entries(f)
             e = e::Core.SimpleVector
             _names_set(e[1], tn) || continue
-            sig = _member_for_set(e[1], tn, member)
+            # (the result beside the arguments, `Tuple{F, Box{T}, T} where {T<:Equatable}`: its variables too are the member)
+            u = Base.unwrap_unionall(e[1])::DataType
+            sig = _member_for_set(Base.rewrap_unionall(Tuple{u.parameters[1], e[2], u.parameters[2:end]...}, e[1]), tn, member)
             sig isa DataType || continue          # a member that is a family: checked at its instances' first use
-            args = Tuple{(sig::DataType).parameters[2:end]...}
+            args = Tuple{sig.parameters[3:end]...}
             rt = Base.infer_return_type(f, args; world)
-            declared = e[2] isa TypeVar ? Any : e[2]
+            declared = Base.has_free_typevars(e[2]) ? sig.parameters[2] : e[2]
             if !(rt <: declared)
                 m = try which(f, args) catch; nothing end
                 push!(problems, string("`", nameof(f), "` at ", args, " infers ", rt, ", outside ", declared,

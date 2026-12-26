@@ -13,16 +13,11 @@ value's type does (traits §7.5, §13). The options are Julia's module options (
 `surface = M` (off unless written): the module sees of Base, Core and the standard libraries only what the surface `M`
 exports (`TraitBase`, traits §10.5), and the option binds those names in the module (`using M`); a name it uses outside
 it is a fault at the module's end (`SurfaceError` in `@enforce_fully_typed`, a warning otherwise).
-
-`check = bounds` (after `@enforce_fully_typed` or `@warn_not_fully_typed`): the mode is the bounds check's (`check_bounds`).
-Where the library is compiled without that check, the module is a trait module like any other: the check that runs there
-knows neither `@assume` nor what Base declares, and would refuse code that passes.
 """
 macro trait_module(opts...)
     given = Dict{Symbol,Bool}()
     fully_typed = nothing
     surface = nothing
-    by_bounds = false
     for o in opts
         if Meta.isexpr(o, :(=)) && o.args[1] === :surface
             surface = o.args[2]                # the fully typed surface the module sees (traits §13, §10.5)
@@ -30,11 +25,6 @@ macro trait_module(opts...)
         end
         if Meta.isexpr(o, :(=)) && o.args[1] === :fully_typed && o.args[2] isa QuoteNode
             fully_typed = o.args[2].value      # from @enforce_fully_typed or @warn_not_fully_typed (traits §14)
-            continue
-        end
-        if Meta.isexpr(o, :(=)) && o.args[1] === :check
-            o.args[2] === :bounds || error("@trait_module: the check to name is `check = bounds`; got $o")
-            by_bounds = true
             continue
         end
         o isa Symbol && (o = Expr(:(=), o, true))        # `bounded` is `bounded = true` (traits §2)
@@ -49,8 +39,6 @@ macro trait_module(opts...)
             error("@trait_module: an option is facts, bounded, no_pirates or owner_only = true or false, or surface = M; got $o")
         given[o.args[1]] = o.args[2]
     end
-    by_bounds && fully_typed === nothing && error("@trait_module check = bounds: write it after `@enforce_fully_typed` or `@warn_not_fully_typed`, whose check it names")
-    by_bounds && !_BOUNDS_COMPILED && (fully_typed = nothing)
     # a fully typed module runs under `no_pirates` (the design of fully typed packages, rule 12): a pirate is refused,
     # not followed
     if fully_typed !== nothing && get(given, :no_pirates, true) == false

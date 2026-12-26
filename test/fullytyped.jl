@@ -345,16 +345,19 @@ end
 
 # A package's check (traits §14): a trait with no member yet passes no code vacuously. An operation's call at it is
 # typed by its declared result, and the code after it is checked; a program's check takes the call as raising
+module UnmetUse
+using TraitWorld
+public Unmet, unmetval, unmet_use, unmet_ok
 @trait Unmet begin
     unmetval(x::Unmet)::Float64
 end
 unmet_hole(v) = Base.inferencebarrier(v) + 1
 unmet_use(x::Unmet) = unmet_hole(unmetval(x))
 unmet_ok(x::Unmet) = unmetval(x) + 1.0
+end
 @testset "a package's check at a trait with no member" begin
-    r = fully_typed(unmet_use, (Dynamic{Unmet},); package = true)
-    @test !isfullytyped(r) && r.package && any(s -> occursin("+", s.call), r.sites)
-    @test !any(s -> occursin("unmetval", s.call), r.sites)
-    @test isfullytyped(fully_typed(unmet_ok, (Dynamic{Unmet},); package = true))
-    @test isfullytyped(fully_typed(unmet_use, (Dynamic{Unmet},)))
+    r = check_fully_typed(UnmetUse)
+    verdict(f) = only(v.verdict for v in r.check.verdicts if v.method === only(methods(f)))
+    @test verdict(UnmetUse.unmet_use) === :refused && verdict(UnmetUse.unmet_ok) === :pass
+    @test isfullytyped(fully_typed(UnmetUse.unmet_use, (Dynamic{UnmetUse.Unmet},)))
 end

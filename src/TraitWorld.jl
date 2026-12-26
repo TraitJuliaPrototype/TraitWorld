@@ -22,21 +22,11 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        OwnershipError, @joint_owners, @owner_only, delete_membership, PirateError, verify_main, VerifyReport, add_entrypoints, make_executable, make_library, BuildError,
        Compiled, default_dynamic, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
-       check_method, propose_declaration, package_entries, PackageCheckError,
+       propose_declaration, package_entries, PackageCheckError,
        check_added_behaviour, AddedBehaviour, AddedBehaviourError, method_ambiguities
-public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, MethodCheck, StandInFault, StandInVar,
-       CheckSignature, SurfaceFault, DeclarationProposal, BoundaryUse
+public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, StandInVar,
+       CheckSignature, SurfaceFault, DeclarationProposal
 
-# The bounds check (move 2; `src/bounds.jl`) is compiled into the library only where TraitWorld's preference
-# `bounds_engine = true` is set (`LocalPreferences.toml`, or `[preferences.TraitWorld]` in an environment of the load
-# path). The preference is read at compile time and keys the library's image, so a user who never switches the engine on
-# loads none of its code and runs none of its workload (the review of the new engine, D).
-const _BOUNDS_COMPILED = let id = Base.PkgId(@__MODULE__)
-    id.uuid === nothing ? false :
-        (Base.record_compiletime_preference(id.uuid, "bounds_engine");
-         get(Base.get_preferences(id.uuid), "bounds_engine", false) === true)
-end
-_by_bounds() = @static _BOUNDS_COMPILED ? Bounds.use_bounds() : false      # whether the bounds engine checks
 export NamedPartError
 
 # Intersections All{X, Y, …} (traits §3.6): Core does not export the name, and the library does,
@@ -83,12 +73,9 @@ include("kept_store.jl")
 include("standin.jl")
 include("surface.jl")
 include("package.jl")
-include("recordshadow.jl")
 include("composing.jl")
 include("assume.jl")
-@static if _BOUNDS_COMPILED
-    include("bounds.jl")
-end
+include("bounds.jl")
 
 # BaseTraits (traits §10): a module of the library, its names exported with the library's
 include("BaseTraits.jl")
@@ -99,7 +86,7 @@ export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, Flo
 
 # TraitBase (traits §10.5): the fully typed surface of Base and the standard libraries, and the option `surface` (traits §13)
 include("traitbase.jl")
-export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms, surface_calls
+export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms
 
 # The hooks the runtime and Base call through `invokelatest` or `jl_apply`: precompiled, so that no session
 # compiles them at its first package load (W-121, E-286: `_strict_at_load!` took half of TraitWorld's load)
@@ -228,11 +215,8 @@ end
 # build, a system image), where it defers every other module's `__init__` to the output's start.
 ccall(:jl_set_library_module, Cvoid, (Any,), @__MODULE__)
 
-# The bounds check's code compiled into the library's image where the engine is: a workload, run where the library is
-# precompiled (GT-39)
-@static if _BOUNDS_COMPILED
-    include("bounds_workload.jl")
-end
+# The check's code compiled into the library's image: a workload, run where the library is precompiled (GT-39)
+include("bounds_workload.jl")
 include("report_workload.jl")
 
 end # module

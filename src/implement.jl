@@ -531,10 +531,8 @@ function _definition_checks(m::Method, after::Bool)
         # the checks below compile the library's own machinery: kept out of the image of the package that defines
         # the method, as the end's checks are (traits §14.1, T-194)
         return _outside_the_image() do
-            by_bounds = _by_bounds()        # (the engine's edit asks what follows from the result, so after it)
-            by_bounds || _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
             _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
-            by_bounds && _edit_needed(m) && _runtime_site(_package_check_edit, m)
+            _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3): it asks what follows from the result, so after it
             _in_ambiguity_scope(m) && _runtime_site(_ambiguities_at_definition!, m)  # rule 17: a method at a trait, against other packages'
             _named_parts_needed(m) && _runtime_site(_named_parts_after, m)           # a type a method names loses its calls to another (traits §6.3)
             _check_bounded(m)

@@ -73,7 +73,6 @@ struct FullyTypedReport
     refusals::Vector{String}  # the build's own refusals, one per error, as its verifier names them (traits §14)
     unread::Int               # the records the query had queued and did not read, where it stopped at its bound
     nomethods::Vector{NoMethodSite}            # refused: the calls no method takes at the types they know, or that are ambiguous there
-    package::Bool             # the check of a package (`fully_typed(…; package = true)`), not of a program
     nomethods_reported::Vector{NoMethodSite}   # in code in `@warn_not_fully_typed`
     nomethods_elsewhere::Vector{NoMethodSite}  # in code of no mode that is not the program's: counted per owner
     asserted::Vector{String}  # the members by use whose result the build asserts within an operation's declaration (compiler §7.6)
@@ -81,6 +80,7 @@ struct FullyTypedReport
     by_name::Vector{Any}      # the exceptions the program prints by type and message, each with the call in its `showerror` that is refused
     raising::Vector{Any}      # the calls of the program's own code that can only raise, each a `RaisingCall`
     evaluates::Vector{RuntimeSite}   # the calls that evaluate code at run time: assumed to make no member the program does not name
+    given::Vector{Any}        # the calls of the checked packages' code it reaches whose types their check read from Julia's code (`Bounds.read_calls`)
 end
 
 """
@@ -117,11 +117,14 @@ in a session either (traits §14).
 """
 isfullytyped(r::FullyTypedReport; session::Bool = false) =
     _resolved(r) && isempty(r.raising) && (!session || isempty(r.session_sites))
+_methods_of(codes) = IdSet{Method}(CC.get_ci_mi(ci).def for ci in codes if CC.get_ci_mi(ci).def isa Method)
+"What a pass rests on, in a line: the calls whose types a checked package's check read from Julia's code, which declares nothing there."
+_given(r::FullyTypedReport) = (n = length(r.given); n == 0 ? "" : string(", given ", n, n == 1 ? " call" : " calls", " read from Julia's code"))
 # (what a method's own mode asks: a call that can only raise raises there, as in any session)
 _resolved(r::FullyTypedReport) = isempty(r.sites) && isempty(r.nomethods)
 
 """
-    fully_typed(f, argtypes; package = false) -> FullyTypedReport
+    fully_typed(f, argtypes) -> FullyTypedReport
 
 The calls in `f` at `argtypes`, and in what it calls, that a closed build from that signature cannot
 resolve (traits §14, §16), each with its root cause through any number of layers, and the calls that no
@@ -137,14 +140,10 @@ build's own, run in the session with every member the session has: a call on a v
 trait is resolved by the members. The report lists apart the calls a build resolves and a session leaves
 to run time (`isfullytyped(report; session = true)` asks for none), and the calls that select a pirate's method.
 
-With `package = true`, the check of a package's code rather than a program's (traits §14): a trait with no
-member yet passes no code vacuously. An operation's call at it is typed by its declared result, and the
-code after it is checked.
+A package's own check is `check_fully_typed(M)`.
 """
-fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple); package::Bool = false) =
-    fully_typed_by_type(Base.signature_type(f, argtypes); package)
-fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple}); package::Bool = false) =
-    fully_typed(f, Tuple(argtypes.parameters); package)
+fully_typed(@nospecialize(f), @nospecialize(argtypes::Tuple)) = fully_typed_by_type(Base.signature_type(f, argtypes))
+fully_typed(@nospecialize(f), @nospecialize(argtypes::Type{<:Tuple})) = fully_typed(f, Tuple(argtypes.parameters))
 
 # `verify_main` reads a whole program
 const _VERIFY_BOUND = 100_000
@@ -169,30 +168,31 @@ end
 const _START = Tuple{typeof(Start.__init__),Base.RefValue{Any}}
 
 # (`beside`: signatures a build compiles beside the program, for its driver)
-function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, package::Bool = false, beside::Vector{Any} = Any[])
+function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = nothing, beside::Vector{Any} = Any[])
     _build_base()                                   # (read before the world is taken)
-    package || (beside = Any[beside; _START])
-    package || world !== nothing || _forget_by_name!()
+    beside = Any[beside; _START]
+    world !== nothing || _forget_by_name!()
     latest = world === nothing
     world === nothing && (world = Base.get_world_counter())
     # the session's calls left to run time and their root causes, from the record of each inferred call (compiler §3.4)
     q = _record_sites(sig, world)
-    got = _build_sites(sig, world, q; package, beside)
+    got = _build_sites(sig, world, q; beside)
     # an error whose `showerror` the build cannot compile prints by its type and its message, and the check is asked again:
     # each time for the errors the code below them hid
-    while latest && !package && got !== nothing && !isempty(got[8])
+    while latest && got !== nothing && !isempty(got[8])
         foreach(_print_by_name!, got[8])
-        got = _build_sites(sig, Base.get_world_counter(), q; package, beside)
+        got = _build_sites(sig, Base.get_world_counter(), q; beside)
     end
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
-                                               String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[],
-                                               _causes_unread(q.sites), Any[], Any[], RuntimeSite[])
+                                               String[], q.unread, NoMethodSite[], NoMethodSite[], NoMethodSite[], String[],
+                                               _causes_unread(q.sites), Any[], Any[], RuntimeSite[], Any[])
     sites, used, refusals, nm, asserted, pirates = got[1:6]
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
-                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10], package ? RuntimeSite[] : _evaluating_sites(got[7]))
+                            nm[1], nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10], _evaluating_sites(got[7]),
+                            Bounds.read_calls(_methods_of(got[7])))
 end
 
 # The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
@@ -210,7 +210,7 @@ function _in_compiler(f, world::UInt, args...)
 end
 
 const _NO_PARENTS = CC.TrimVerifier.ParentMap()
-const _CHECKS_KEPT = Dict{Any,Any}()     # (entry signature, build Base, package, modular) => a package's closed check kept for the entry; build Base => the programs' one
+const _CHECKS_KEPT = Dict{Any,Any}()     # build Base => the programs' closed check; (build Base, :empty) => one that started with nothing
 # The kept checks ended, their code taken out of the caches: a session keeps them for the next call; a process that writes
 # an image has none, and the image would hold their code (traits §14.1, the check leaves nothing in the world)
 function _drop_kept_checks!()
@@ -268,7 +268,7 @@ function _add_calls!(c::_Calls, mi::Core.MethodInstance, edges)
 end
 # (`kept`: it reads what the checks before it left for every program, and leaves such code itself)
 function _empty_program_check(@nospecialize(base), world::UInt; kept::Bool = false)
-    keep = CC.ClosedCheck(base; package = false, modular = false, kept)
+    keep = CC.ClosedCheck(base; kept)
     _in_compiler(CC.closed_errors!, world, keep.tables)         # the errors the program can raise are known, as in its build (traits §16)
     return keep
 end
@@ -544,9 +544,9 @@ A call that no method takes at the types it knows (the verifier's "no method", t
 calls that reach it, by who answers for it (rule 15): refused, reported, elsewhere.
 Returns the sites, the indices of the session's sites they name, the refusals' texts, the "no method" sites' three
 lists, the asserted results, the calls that select a pirate's method (`_pirate_sites`) and the check's code the entry reaches;
-`nothing` where `sig` selects no one method. `package`: the check of a package, not of a program (traits §14).
+`nothing` where `sig` selects no one method.
 """
-function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false, beside::Vector{Any} = Any[], empty::Bool = false, tries::Int = 0)
+function _build_sites(@nospecialize(sig), world::UInt, q; beside::Vector{Any} = Any[], empty::Bool = false, tries::Int = 0)
     ms = Base._methods_by_ftype(sig, 1, world)
     (ms isa Vector && length(ms) == 1) || return nothing
     mi = CC.specialize_method(ms[1]::Core.MethodMatch)
@@ -558,16 +558,13 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     # definitions after it, and the code that read the program's members is inferred again at each call. Kept by the
     # entry's signature, not its instance: an edit that redefines the entry's method ends the code that reached it,
     # and keeps the rest
-    # (a package's check stops at declarations unless asked not to: an obligation's discharge reads the callee's code)
-    modular = package && _MODULAR[]
-    reused = !package && _PROGRAM_ENTRY[] === sig && haskey(_CHECKS_KEPT, base)
+    reused = _PROGRAM_ENTRY[] === sig && haskey(_CHECKS_KEPT, base)
     # (`empty`: a check of its own that starts with nothing, beside the programs' one; it is kept for no other question)
-    alone = !package && (empty || _EMPTY_ENTRY[] == (sig, world))
-    key = package ? (sig, base, package, modular) : alone ? (base, :empty) : base
+    alone = empty || _EMPTY_ENTRY[] == (sig, world)
+    key = alone ? (base, :empty) : base
     empty && _end_kept_check!(key, world)
     # (a program's is taken out while it is used, see above)
-    keep = package ? get!(() -> CC.ClosedCheck(base; package, modular), _CHECKS_KEPT, key)::CC.ClosedCheck :
-        alone ? something(pop!(_CHECKS_KEPT, key, nothing), _empty_program_check(base, world))::CC.ClosedCheck : _take_program_check!(sig, world, base)
+    keep = alone ? something(pop!(_CHECKS_KEPT, key, nothing), _empty_program_check(base, world))::CC.ClosedCheck : _take_program_check!(sig, world, base)
     held = IdSet{Any}(keep.codes)         # (its own from the question before; what is kept for every program is under another owner)
     empty!(keep.uncached)
     whole = false
@@ -575,36 +572,35 @@ function _build_sites(@nospecialize(sig), world::UInt, q; package::Bool = false,
     # The reader is the check's, not an option of the call: the compiler's method for the options is one, in the library's image
     keep.reader = function (errors, parents, interp)
         reached = _reached_codes(keep, mi, world, interp)
-        return _read_refusals(errors, parents, interp, q, program, pm, package, () -> reached, world),
-            package ? Any[] : _raising_calls(reached, pm, interp, world), reached
+        return _read_refusals(errors, parents, interp, q, program, pm, () -> reached, world),
+            _raising_calls(reached, pm, interp, world), reached
     end
     read, raising, codes = try
         found = _with_build_settings(() -> _in_compiler(Core.kwcall, world, (; keep, beside = _instances(beside, world)), CC.closed_check, Any[mi], world))
         whole = true
         found[5]
     finally
-        package || _keep_program_check!(keep, sig, world, key, whole)
+        _keep_program_check!(keep, sig, world, key, whole)
     end
     # an answer that rests on kept code is the one an empty check gives, but where a recursion's types grow
     if !alone
         if _hidden_recursion(keep, held, world)
-            package && return _build_sites(sig, world, q; package, beside, empty = true)
             _PROGRAM_ENTRY[] = nothing                   # (without the kept code that hid it: each time there is less, and after three with none)
             return _build_sites(sig, world, q; beside, empty = tries == 3, tries = tries + 1)
         end
-        package || _leave!(keep, world)
+        _leave!(keep, world)
     end
     sites, used, refusals, nomethods, asserted, by_name, causes = read
     # The program's own code, kept since the last question, may hold members that the program no longer makes: those that only an edited
     # program made, or that the code which split over them makes itself. A yes that counts more members is still right, a no may not be. So a
     # plain yes stands, and anything else is asked again with the members counted from nothing, now and at the next question
-    if _a_no_asks_again() && !(package || isempty(refusals) && all(isempty, nomethods[1:2]) && isempty(asserted) && isempty(raising))
+    if _a_no_asks_again() && !(isempty(refusals) && all(isempty, nomethods[1:2]) && isempty(asserted) && isempty(raising))
         _PROGRAM_ENTRY[] = nothing
         reused && !alone && return _build_sites(sig, world, q; beside)
     end
     return sites, used, refusals, nomethods, asserted, _pirate_sites(codes, world), codes, by_name, causes, raising
 end
-function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, package::Bool, codes, world::UInt)
+function _read_refusals(errors, parents, interp, q, program::Module, pm::Module, codes, world::UInt)
     known = q.sites
     sites = RuntimeSite[]
     nomethods = (NoMethodSite[], NoMethodSite[], NoMethodSite[])   # refused, reported, elsewhere
@@ -628,7 +624,6 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
             continue
         end
         warn && continue                       # a call that only raises: the build accepts it
-        e isa V.CallMissing && _in_replaced(e, parents) && continue     # (where an image is written: a session answers)
         push!(refusals, e isa V.CallMissing ?
               string(e.desc, " from statement ", sprint(io -> V.verify_print_stmt(io, e.codeinfo, e.sptypes, e.stmtidx))) :
               sprint(show, e))
@@ -698,7 +693,7 @@ function _read_refusals(errors, parents, interp, q, program::Module, pm::Module,
         end
         push!(sites, RuntimeSite(kind, code, file, line, call, cause)); push!(places, _chain_places(e, parents))
     end
-    by_name = package || isempty(refusals) ? Any[] : _unprintable(errors, parents)
+    by_name = isempty(refusals) ? Any[] : _unprintable(errors, parents)
     return sites, used, refusals, nomethods, asserted, by_name, _causes(sites, places, world, pm, codes, interp)
 end
 _causes_unread(sites) = Any[_plain_cause(sites, Int[i]) for i in eachindex(sites)]
@@ -1471,9 +1466,10 @@ end
 
 function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if isfullytyped(r)
-        print(io, "fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
+        print(io, "fully typed", _given(r), ": ", _callform(r.sig))
+        Bounds.show_reads(io, r.given)
     else
-        print(io, "not fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
+        print(io, "not fully typed: ", _callform(r.sig))
         isempty(r.sites) || print(io, "\n  ", _refused_count(r), ":")
         _show_causes(io, r)
         _show_nomethods(io, r.nomethods, " no method at the types known, and can only raise `MethodError` (refused):")
@@ -1588,7 +1584,7 @@ function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
     m > 12 && print(io, "\n  … ", m - 12, " more")
 end
 Base.show(io::IO, r::FullyTypedReport) =
-    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed" : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
+    print(io, isfullytyped(r) ? string("FullyTypedReport(fully typed", _given(r)) : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
           isempty(r.raising) ? "" : ", $(length(r.raising)) can only raise",
           isempty(r.nomethods_reported) ? "" : ", $(length(r.nomethods_reported)) reported",
           isempty(r.nomethods_elsewhere) ? "" : ", $(length(r.nomethods_elsewhere)) counted elsewhere", ")")
