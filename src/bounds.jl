@@ -4766,7 +4766,7 @@ _trip_stop(@nospecialize(y)) = isbits(y) || y isa Symbol || y isa String || y is
     y isa Method || y isa Core.MethodTable || y isa Core.MethodInstance || y isa Core.CodeInstance ||
     y isa CC.InferenceState || y isa CC.InferenceResult
 is_standin_type(st::State, @nospecialize(y)) = y isa DataType && (TW.is_standin(y) || haskey(st.bound, y))
-function trip_holds(st::State, @nospecialize(x))
+function trip_holds(st::State, @nospecialize(x))::Bool
     x isa DataType && (m = get(st.tmemo, x, nothing); m !== nothing) && return m
     seen = IdSet{Any}()
     work = Any[x]
