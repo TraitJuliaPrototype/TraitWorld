@@ -1092,7 +1092,8 @@ function _drop_standin_code!()
             ci = mi.cache
             drop = Any[]
             while ci isa Core.CodeInstance
-                ci.owner isa CC.ClosedCheck || push!(drop, ci)
+                # (the bounds check's own, under its owner, is what its kept verdicts read their frames from, in the process)
+                ci.owner isa CC.ClosedCheck || ci.owner isa Base.RefValue{UInt} || push!(drop, ci)
                 ci = isdefined(ci, :next) ? ci.next : nothing
             end
             for c in drop
