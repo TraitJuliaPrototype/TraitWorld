@@ -13,10 +13,6 @@ value's type does (traits §7.5, §13). The options are Julia's module options (
 `surface = M` (off unless written): the module sees of Base, Core and the standard libraries only what the surface `M`
 exports (`TraitBase`, traits §10.5), and the option binds those names in the module (`using M`); a name it uses outside
 it is a fault at the module's end (`SurfaceError` in `@enforce_fully_typed`, a warning otherwise).
-
-`check = bounds` (after `@enforce_fully_typed` or `@warn_not_fully_typed`): the mode is the bounds check's (`check_bounds`).
-Where the library is compiled without that check, the module is a trait module like any other: the check that runs there
-knows neither `@assume` nor what Base declares, and would refuse code that passes.
 """
 macro trait_module(opts...)
     given = Dict{Symbol,Bool}()
