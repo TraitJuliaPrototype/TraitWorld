@@ -324,3 +324,64 @@ end)
         end))
     @test e isa OwnershipError && occursin("`ohelper` is an owner-only function of Main.OOTr (neither exported nor declared `public`)", msg(e))
 end
+
+# The arguments that count (traits §12.2; compiler §1.2): `@owner_only store!(place, _, _...)` lets the owner of the place's
+# type define a method, and nobody by the value's or an index's type. So a call is a fact where the place is known.
+toplevel(quote
+    module OOArgs
+    using TraitWorld
+    @trait_module
+    export store!, both, Box1
+    mutable struct Box1{T}; x::T; end
+    store!(b::Box1, v, i...) = 1
+    both(a, b, rest...) = 1
+    @owner_only store!(place, _, _...)
+    @owner_only both(a, _, rest...)
+    put(b::Box1{Int}, v::Vector{Any}) = store!(b, v[1], v[1])
+    end
+    module OOValue
+    import ..OOArgs
+    struct V end
+    struct P end
+    end
+end)
+
+@testset "the arguments that count" begin
+    OOArgs, OOValue = getglobal(Main, :OOArgs), getglobal(Main, :OOValue)
+    CC = Base.Compiler
+    F, B = typeof(OOArgs.store!), OOArgs.Box1
+    @test CC.owner_arguments(F) == 0x01 && CC.owner_arguments(typeof(OOArgs.both)) == 0xfd
+    @test !CC.is_owner_only(F)
+    @test CC.is_fact_sig(Tuple{F, B{Int}, Any}) && CC.is_fact_sig(Tuple{F, B{Int}, Any, Vararg{Any}})
+    @test !CC.is_fact_sig(Tuple{F, B, Any}) && !CC.is_fact_sig(Tuple{F, Any, Int}) && !CC.is_fact_sig(Tuple{F, Vararg{Any}})
+    @test CC.is_fact_sig(Tuple{F, Union{B{Int},B{Float64}}, Any}) && CC.is_fact_sig(Tuple{F, Tuple{Any,B}, Any})
+    @test CC.is_fact_sig(Tuple{typeof(OOArgs.both), Int, Any, Int}) && !CC.is_fact_sig(Tuple{typeof(OOArgs.both), Int, Int, Any})
+    v = Any[1.0]
+    @test latest(OOArgs.put, B{Int}(1), v) == 1
+    @test code_of(OOArgs.put, Tuple{B{Int}, Vector{Any}}) == (Int, true)
+
+    # whose method it is: by the place's type its owner's, by the value's or a tuple of one's own a pirate's
+    V, P = G(:OOValue, :V), G(:OOValue, :P)
+    @test TraitWorld.sig_owners(Tuple{F, B{Int}, V}) == Base.IdSet{Any}([OOArgs])
+    @test TraitWorld.sig_owners(Tuple{F, Vector{P}, V}) == Base.IdSet{Any}([OOArgs, :Julia, OOValue])
+    own(sig) = (m = latest(which, OOArgs.store!, sig); r = TraitWorld.owned_method(m); Base.delete_method(m); r)
+    @eval OOValue OOArgs.store!(b::P, v) = 2
+    @test own((P, Int))
+    @eval OOValue OOArgs.store!(b::Vector{P}, v) = 2
+    @test own((Vector{P}, Int))
+    @eval OOValue OOArgs.store!(b::Tuple{P}, v) = 2
+    @test !own((Tuple{P}, Int))
+    TraitWorld.strict!(true)
+    try
+        e = thrown(:(@eval OOValue OOArgs.store!(b::OOArgs.Box1, v::V) = 2))
+        @test e === nothing || e isa PirateError              # (no code calls it at a `V`: nothing to refuse)
+        e === nothing && Base.delete_method(latest(which, OOArgs.store!, (B, V)))
+        e = thrown(:(@eval OOValue OOArgs.store!(b::OOArgs.Box1{Int}, v::Float64) = 2))
+        @test e isa PirateError && occursin("only by a type at its first argument", sprint(showerror, e))
+    finally
+        TraitWorld.strict!(false)
+    end
+    for bad in (:(@owner_only store!(1)), :(@owner_only store!(a..., b)), :(@owner_only "x"))
+        @test thrown(:(@eval OOArgs $bad)) isa ErrorException
+    end
+end

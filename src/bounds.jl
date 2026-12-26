@@ -171,10 +171,11 @@ mutable struct State
     nested::IdSet{Any}              # the module's methods another owner's code runs, read now (`read_own!`)
     interp::Any                     # the entry's interpreter
     kinds::IdDict{Method,Symbol}    # a method => whose code it is (`kind_of`)
+    unsaid::Bool                    # the next call is asked without `by_items`, which could not say it (rows.jl)
 end
 State(root, world, bound, memo, gmemo, notes, tabs, sv) =
     State(root, world, bound, memo, gmemo, notes, tabs, sv, IdDict{Any,Dict{Int,Symbol}}(), false, nothing, 0, false, 0,
-          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[], root, IdSet{Any}(), IdSet{Any}(), nothing, nothing, IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), nothing, IdDict{Method,Symbol}())
+          IdDict{Any,Dict{Int,Vector{Any}}}(), IdDict{Any,Bool}(), Any[], Any[], nothing, Any[], root, IdSet{Any}(), IdSet{Any}(), nothing, nothing, IdSet{Any}(), IdSet{Any}(), IdSet{Any}(), nothing, IdDict{Method,Symbol}(), false)
 
 # What a verdict rests on is noted where it is asked, never read off the kinds of calls: each of the engine's own
 # questions goes through one of these (`ask_lookup`, `ask_below`, `ask_meet`, `julia_rtx`, `julia_known`, `raise_kind`, `asked!`), and each frame it
@@ -1131,9 +1132,12 @@ function arms_of(st::State, sv, @nospecialize(sig), t::BoundsMT, limit::Int)
         # call or the library's machinery (a method at a box, the kept forms' method of an operation),
         # which Julia's lookup at the call answers as the compiler's rules are; any other call at an open value is never
         # looked up at a stand-in (default deny)
+        # (but one of Julia's whose methods there are the module's own: read as the module's own function is, below)
         st.allow_inner && return CC.findall(sig, t.inner; limit)
-        fault!(st, sv, :openvalue, fm, Msg("another owner's function looked up at a stand-in outside the engine's rules: ", sig))
-        return MethodLookupResult(Any[], CC.WorldRange(), false, nothing)
+        if !(ft === kft && is_julias(fm) && own_there(st, sig))
+            fault!(st, sv, :openvalue, fm, Msg("another owner's function looked up at a stand-in outside the engine's rules: ", sig))
+            return MethodLookupResult(Any[], CC.WorldRange(), false, nothing)
+        end
     end
     # the module's own function at an open value: every method under the bound, each arm narrowed
     TRACE[] && trace(:lookup, sig)
@@ -2881,7 +2885,8 @@ function unknown_callee(@nospecialize(ft))
     (ft isa Const || ft isa CC.PartialOpaque) && return false
     t = widenconst(ft)
     t === Union{} && return false
-    CC.callable_set_type(t) && return false
+    # (its signature is known, also where an intersection says more: `All{Function, Callable{A, S}}`)
+    (CC.callable_set_type(t) || !isempty(TW._signatures_of(t))) && return false
     return !(t isa DataType && (isconcretetype(t) || t.name === Type.body.name)) && typeintersect(t, Core.Builtin) !== Union{}
 end
 unknown_callee!(st::State, sv, @nospecialize(ft), argtypes) =
@@ -3111,6 +3116,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :callable)
         return CC.Future(CC.CallMeta(argtypes[3], Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
     end
+    # what a kept form holds: a wrapper's object, of its type; a box's, a value known by the trait
+    if kft === typeof(TW.unwrap) && length(argtypes) == 2 && (Ks = Base.uniontypes(widenconst(argtypes[2]));
+       all(K -> K isa DataType && (K.name === COMPILED || K.name === DYNAMIC) && isconcretetype(K), Ks) && any(K -> K.name === COMPILED, Ks))
+        mark!(st, sv, :machinery)
+        row!(st, sv, :library, atype)
+        return done(Union{Any[K.parameters[1] for K in Ks]...})
+    end
     # a value of no known type taken as dynamic at a trait: it raises, or gives a value known by the trait (its box, or what its caller chose)
     if kft === typeof(TW.default_dynamic) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa DataType &&
        (T = widenconst(argtypes[3]); T === Any || T === Core.Callable)
@@ -3139,6 +3151,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :fault, atype)
         return done(target_of(argtypes[2]))
     end
+    # (an array to an array type, each item stated: Julia's own method makes one)
+    if open && kft === typeof(convert) && nargs(argtypes) == 3 && array_to_array(target_of(argtypes[2]), widenconst(argtypes[3])) && julias_alone(st, atype)
+        mark!(st, sv, :obligation)
+        row!(st, sv, :declared, atype)
+        settles!(interp, st, sv, fm, atype)
+        return done(target_of(argtypes[2]))
+    end
     if open && kft === typeof(convert) && converts_to_own(st, atype, argtypes)
         mark!(st, sv, :residual)
         fault!(st, sv, :residual, fm, Msg("rests on Base's undeclared convert at ", atype); residual = true)
@@ -3156,6 +3175,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
        !within(fm, st.root) && TW._kept_answers(kft.instance)
         W = K.parameters[1]
         if K.name === COMPILED && isstandin(st, W)
+            v = haskey(st.bound, W) && TW._istrait_type(st.bound[W]) ? Base.invoke_in_world(st.world, TW._equation_value, kft.instance, st.bound[W]) : TW.NoEquation()
+            v isa TW.NoEquation || (mark!(st, sv, :machinery); row!(st, sv, :library, atype); return done(Const(v), Union{}))
             b = widenconst(argtypes[2]) === K ? W : Type{W}
             return CC.abstract_call_gf_by_type(interp, func, CC.ArgInfo(nothing, Any[argtypes[1], b]), si, Tuple{ft, b}, sv, max_methods)
         elseif K.name === DYNAMIC && !Base.has_free_typevars(W)
@@ -3212,8 +3233,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             return done(d)
         end
     end
-    # the module's own function: read (its lookup under the bound in `findall`)
-    if within(fm, st.root) && !(isop && by_trait(st, argtypes) && first_given(st, kft, argtypes) === nothing)
+    # the module's own function, or one of Julia's at a type of the module's own, whose methods there are the module's own (rows.jl): read
+    # (its lookup under the bound in `findall`)
+    if (within(fm, st.root) || (open && !isop && ft === kft && is_julias(fm) && own_there(st, atype))) &&
+       !(isop && by_trait(st, argtypes) && first_given(st, kft, argtypes) === nothing)
         mark!(st, sv, :own)
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
@@ -3305,6 +3328,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # it, so it is the function's undeclared call, below)
     declared_here = isop || (has_contract_fn(kft) &&
         (!open || by_declaration(interp, st, sv, atype, argtypes) !== nothing))
+    # (a row of Base's that states where the code goes, `any(::Callable{Tuple{T}, Bool}, ::Array{T})`: the code is read there. A row that
+    # does not say it adds what it states of the result, and refuses nothing: Julia's code is read as without it)
+    row = traitish && declared_here && !isop && ft === kft && is_julias(fm) ? stated_by_row(st, kft, atype, argtypes) : nothing
+    declared_here && !open && !isop && row === nothing && is_julias(fm) && first_given(st, kft, argtypes) !== nothing && (declared_here = false)
     TRACE[] && trace(:class, (atype, open, traitish, isop, declared_here))
     if traitish && declared_here
         mark!(st, sv, :declared)
@@ -3312,7 +3339,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         ask_owner!(st, sv, fm, atype)
         given = first_given(st, kft, argtypes)
         given !== nothing && open && !isop && called_by_none(st, fm, atype) && (given = nothing)
-        if given !== nothing && !open
+        if given !== nothing && !open && row === nothing
             fault!(st, sv, :notyet, fm, Msg("not yet: a declared function given the module's code (a Callable bound): ", atype))
             return done(Any)
         end
@@ -3342,14 +3369,12 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             return done(Union{})
         end
         row!(st, sv, :declared, atype)
-        open || return inner(:declared)
+        open || return row === nothing ? inner(:declared) : given_calls(inner(:declared), interp, st, sv, row, atype, max_methods)
         declared(_) = (st.sv = sv; bottom_checked(interp, st, sv, inner(:declared), atype, fm))
         # given code, or typed by a declaration that states no concrete result: read, and the narrower result taken
         d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : by_declaration(interp, st, sv, atype, argtypes)) catch; Any end
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
-        # (a declaration that states where the code goes, `any(::Callable{Tuple{T}, Bool}, ::Array{T})`: read there, Julia's own too)
-        row = open && !isop && ft === kft ? stated_by_row(st, kft, atype, argtypes) : nothing
         row === nothing || return given_calls(done(d), interp, st, sv, row, atype, max_methods)
         ((given === nothing || own) && (isop || isconcretetype(d)) && !tests_union(argtypes, d)) && return declared("")
         ms = matches(under_bound(st, atype)[3])
@@ -3831,11 +3856,17 @@ function places_of(@nospecialize(T))
     (u isa DataType && u <: Tuple && !any(p -> p isa Core.TypeofVararg, u.parameters)) || return nothing
     return names, Any[u.parameters...]
 end
+# (`Vector{E} where E<:T`: what a comprehension gives is typed by what it holds)
+function items_of(@nospecialize(S))
+    u = Base.unwrap_unionall(S)
+    return u isa DataType && u.name === Array.body.body.name && u.parameters[1] isa TypeVar ? open_vars(u.parameters[1]) : eltype(S)
+end
+array_to_array(@nospecialize(T), @nospecialize(S)) = (u = Base.unwrap_unionall(S); T isa DataType && u isa DataType && T.name === u.name === Array.body.body.name && T.parameters[2] === u.parameters[2])
 # the types of the items of two containers of one kind, place by place; none where they are not
 function item_types(T::DataType, @nospecialize(S))
     out = Tuple{Any,Any}[]
     if T <: AbstractArray ? S <: AbstractArray : T <: AbstractSet ? S <: AbstractSet : false
-        push!(out, (eltype(T), eltype(S)))
+        push!(out, (eltype(T), items_of(S)))
     elseif T <: AbstractDict && S <: AbstractDict
         push!(out, (keytype(T), keytype(S)), (valtype(T), valtype(S)))
     elseif (a = places_of(T)) !== nothing && (b = places_of(S)) !== nothing && a[1] == b[1] && length(a[2]) == length(b[2])
