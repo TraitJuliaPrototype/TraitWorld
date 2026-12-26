@@ -522,13 +522,14 @@ checked there at the same check signature. `reach`: a function's type => the met
 function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world::UInt = Base.get_world_counter(),
                         prior::Union{Nothing,Tuple{IdDict{Method,Any},Vector{Any}}} = nothing,
                         reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
+    by_bounds = @static _BOUNDS_COMPILED ? Bounds.use_bounds() : false
     out = Vector{Any}(undef, length(reqs))
     walkreq = Tuple{Int,CheckSignature}[]
     for (i, (m, e, s)) in enumerate(reqs)
         e = _owed_at(e, s, world)
         esig, ert = e[1], e[2]
         names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
-        cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
+        cs = names_var ? (try check_signature(m; sig = s, counts = by_bounds) catch; nothing end) : nothing
         if cs === nothing || cs.sig === nothing
             out[i] = _judge_free(m, e, s, world, reach)
         else
@@ -538,6 +539,10 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
     isempty(walkreq) && return DeclaredVerdict[out...]
     rows = Any[]
     todo = Tuple{Int,CheckSignature}[]
+    # (the bounds engine reads the method at the meeting as it reads an entry at its own signature)
+    @static if _BOUNDS_COMPILED
+        by_bounds && (Bounds.read_meetings!(rows, Tuple{Int,Method,CheckSignature}[(i, reqs[i][1], cs) for (i, cs) in walkreq], reach); @goto judged)
+    end
     for (i, cs) in walkreq
         m = reqs[i][1]
         # (an entry is checked at the check signature of its own signature: the same reading where the meeting is it)
@@ -577,6 +582,7 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
             _merge_reach!(reach, R)
         end
     end
+    @label judged
     for (i, cs) in walkreq
         m, e, s = reqs[i]
         esig, ert = e[1], e[2]

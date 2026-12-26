@@ -6793,24 +6793,41 @@ end
 # the module's end is checked again where its key is reached (traits §14.3).
 function record_reach!(M::Module, r::BoundsReport)
     R = IdDict{Any,Vector{Method}}()
-    for v in r.verdicts, row in v.record
-        v.verdict === :pass || continue         # (what the check refused itself, no later method breaks)
+    foreach(v -> v.verdict === :pass && note_reach!(R, v, TW._package_root(M)), r.verdicts)         # (what the check refused itself, no later method breaks)
+    TW._record_entry_reach!(M, R)
+    return nothing
+end
+function note_reach!(R::IdDict{Any,Vector{Method}}, v::BoundsVerdict, root::Module)
+    for row in v.record
         u = Base.unwrap_unionall(row.sig)
         (u isa DataType && !isempty(u.parameters)) || continue
         F = u.parameters[1]
-        keys_ = Any[]
-        k = TW._reach_lookup_key(F)
-        k === nothing || push!(keys_, k)
-        if F === typeof(Core.kwcall) && length(u.parameters) >= 3
-            k = TW._reach_lookup_key(u.parameters[3]); k === nothing || push!(keys_, k)
-        end
-        k = TW._property_key(row.sig, TW._package_root(M)); k === nothing || push!(keys_, k)
+        keys_ = Any[TW._reach_lookup_key(F), TW._property_key(row.sig, root)]
+        F === typeof(Core.kwcall) && length(u.parameters) >= 3 && push!(keys_, TW._reach_lookup_key(u.parameters[3]))
         for key in keys_
+            key === nothing && continue
             es = get!(() -> Method[], R, key)
             any(x -> x === v.method, es) || push!(es, v.method)
         end
     end
-    TW._record_entry_reach!(M, R)
+    return nothing
+end
+
+# Rule 10's judge (`TraitWorld._judge_results`, traits §6.8): each method read at the check signature of a meeting with a declared signature, as an
+# entry is at its own. A row: the request's number, the signature, the result, the number of faults (of a method that only raises there: whether
+# one makes it), no branch, the variables. `reach`: the functions its code calls, a later method of which has it judged again
+function read_meetings!(rows::Vector{Any}, reqs::Vector{Tuple{Int,Method,TW.CheckSignature}}, reach)
+    R = IdDict{Any,Vector{Method}}()
+    TW._outside_the_image() do
+        for (i, m, cs) in reqs
+            for v in check_bounds(m.module; ms = Method[m], at = cs, take = false).verdicts
+                push!(rows, (i, v.sig, v.rt, length(v.faults), "", cs.vars))
+                note_reach!(R, v, TW._package_root(m.module))
+            end
+        end
+        ccall(:jl_generating_output, Cint, ()) == 0 || drop_code!()
+    end
+    reach === nothing || TW._merge_reach!(reach, R)
     return nothing
 end
 
