@@ -2034,8 +2034,9 @@ function unknown_at(interp::BoundsInterp, st::State, @nospecialize(ft), arginfo:
     # a callee known by a `Callable{A, S}` set (compiler §7.4): its declared signature, read at the generalization (Julia's
     # own test of the arguments against `A` meets the stand-in's identity)
     wft = widenconst(ft)
-    # (a box of one: the signature is its trait's)
-    B = isstandin(st, wft) ? st.bound[wft] : is_box(wft) && !isempty(TW._signatures_of(wft.parameters[1])) ? wft.parameters[1] : gen_of(st, wft)
+    # (a box of one: the signature is its trait's; a value known by an intersection that holds one: the signature as the code names it)
+    B = isstandin(st, wft) ? st.bound[wft] : is_box(wft) && !isempty(TW._signatures_of(wft.parameters[1])) ? wft.parameters[1] :
+        wft isa DataType && wft.name === ALL_NAME && !isempty(TW._signatures_of(wft)) ? wft : gen_of(st, wft)
     gargs = Any[gen_lat(st, a) for a in arginfo.argtypes]
     # (its result and its arguments are read at the stand-ins the bound names, where it names some)
     S = B === nothing ? nothing : (try something(CC.callable_result(B, arginfo.argtypes), CC.callable_result(B, gargs), Some(nothing)) catch; nothing end)
@@ -3293,6 +3294,11 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         quiet || settles!(interp, st, sv, fm, atype)
         return open ? bottom_checked(interp, st, sv, inner(:machinery), atype, fm) : dflt()
     end
+    # a call of Julia's own settled by whose methods it may run (rows.jl): a tuple taken apart, a value stored in a container
+    if open && !isop && ft === kft && is_julias(fm) && !within(fm, TW)
+        r = settled_by_owner(interp, st, sv, kft, fm, atype, argtypes, si, max_methods)
+        r === nothing || return r
+    end
     # a function with a contract or declarations, at an open value or a value known by its trait: the compiler's own
     # typing (the contract's or the declaration's result; never the callee); a call it does not settle reaches `findall`
     # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
@@ -3342,6 +3348,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : by_declaration(interp, st, sv, atype, argtypes)) catch; Any end
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
+        # (a declaration that states where the code goes, `any(::Callable{Tuple{T}, Bool}, ::Array{T})`: read there, Julia's own too)
+        row = open && !isop && ft === kft ? stated_by_row(st, kft, atype, argtypes) : nothing
+        row === nothing || return given_calls(done(d), interp, st, sv, row, atype, max_methods)
         ((given === nothing || own) && (isop || isconcretetype(d)) && !tests_union(argtypes, d)) && return declared("")
         ms = matches(under_bound(st, atype)[3])
         kept = Any[given, d, fm]        # (the closures hold no type of their own: `OpenCall`)
@@ -7138,6 +7147,7 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     return nothing
 end
 
+include("rows.jl")
 include("bounds_builds.jl")
 
 end # module Bounds

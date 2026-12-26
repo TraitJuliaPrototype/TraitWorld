@@ -300,6 +300,8 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         Xc = _close_trait!(b, X, label)
         Xc === nothing && return nothing
         D = try Core.Dynamic{Xc} catch; push!(b.unhandled, "box of $X"); return nothing end
+        # (a box is no `Function`: a value at `All{Function, Callable{A, S}}` is never one, and is read as what its type says)
+        Xc isa DataType && !(D <: Xc) && (D = Xc)
         vv.standin = D
         return D
     end

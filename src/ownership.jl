@@ -132,43 +132,67 @@ function _type_owner(@nospecialize(T))
     return owner(S.name.module)
 end
 
-function _owners!(acc::Base.IdSet{Any}, @nospecialize(T))
+# (`tuples` false: a tuple type is Julia's alone, whatever it holds, at an argument that a declaration counts)
+function _owners!(acc::Base.IdSet{Any}, @nospecialize(T), tuples::Bool = true)
     if T isa Union
-        _owners!(acc, T.a); _owners!(acc, T.b)
+        _owners!(acc, T.a, tuples); _owners!(acc, T.b, tuples)
     elseif T isa UnionAll
-        _owners!(acc, T.var.ub); _owners!(acc, T.body)
+        _owners!(acc, T.var.ub, tuples); _owners!(acc, T.body, tuples)
     elseif T isa Core.TypeofVararg
-        isdefined(T, :T) && _owners!(acc, T.T)
+        isdefined(T, :T) && _owners!(acc, T.T, tuples)
     elseif T isa DataType
         push!(acc, owner(T.name.module))
+        !tuples && T <: Tuple && return acc
         for p in T.parameters
             # a value as a type parameter belongs to its type's owner
-            _owners!(acc, p isa Type || p isa TypeVar || p isa Core.TypeofVararg ? p : typeof(p))
+            _owners!(acc, p isa Type || p isa TypeVar || p isa Core.TypeofVararg ? p : typeof(p), tuples)
         end
     elseif T isa TypeVar
-        _owners!(acc, T.ub)          # a lower bound restricts nothing: `x::T where T >: Mine` applies to Any
+        _owners!(acc, T.ub, tuples)  # a lower bound restricts nothing: `x::T where T >: Mine` applies to Any
     end
     return acc
 end
 
 """
-The owners of every function and type a signature names; of a call of an owner-only function (traits
-§12.2; compiler §1.2), the function's owner alone, whatever types it names.
+Who may define a method at a signature (traits §12.2; compiler §1.2): the owners of every function and type it names;
+where the function's owner declared which arguments count (`@owner_only`), the function's owner and those of the types
+at these arguments, a tuple type at one Julia's alone. Of an owner-only function, its owner alone.
 """
 function sig_owners(@nospecialize(sig))
-    o = _owner_only_owner(sig)
-    o === nothing || return (s = Base.IdSet{Any}(); push!(s, o); s)
-    return _owners!(Base.IdSet{Any}(), sig)
+    F = _declared_ftype(sig)
+    F === nothing && return _owners!(Base.IdSet{Any}(), sig)
+    s = Base.IdSet{Any}()
+    push!(s, owner(_owner_only_binding(F)[1]))
+    for p in _counted_arguments(sig, F)
+        _owners!(s, p, false)
+    end
+    return s
 end
 
-# The owner of the function of a signature where the function is owner-only (its owner's alone: by its
-# module's `owner_only` option, a trait module's default, unless exported or public; or by `@owner_only`),
-# else `nothing`. The compiler's test, which inference reads (compiler §1.2).
+# The owner of the function of a signature where the function's owner declared which arguments count (or closed it to
+# all others: by `@owner_only`, or by its module's `owner_only` option, a trait module's default, unless exported or
+# public), else `nothing`. The compiler's answer, which inference reads (compiler §1.2).
 function _owner_only_owner(@nospecialize(sig))
-    F = _owner_only_ftype(sig)
+    F = _declared_ftype(sig)
     return F === nothing ? nothing : owner(_owner_only_binding(F)[1])
 end
-# the module and the binding's name of an owner-only function's type: of a constructor `Type{T}`, `T`'s (facts §3)
+# the arguments of a signature that count by the declaration of its function `F`
+function _counted_arguments(@nospecialize(sig), @nospecialize(F))
+    mask = CC.owner_arguments(F)
+    ps = (Base.unwrap_unionall(sig)::DataType).parameters
+    k = _upper(ps[1]) === typeof(Core.kwcall) ? 3 : 1
+    out = Any[]
+    mask == 0 && return out
+    for i in k+1:length(ps)
+        p = ps[i]
+        # (a tail stands at its place and every later one: it counts where all of these do)
+        n = i - k
+        tail = p isa Core.TypeofVararg
+        (tail ? all(j -> CC.argument_counts(mask, j), n:max(n, 8)) : CC.argument_counts(mask, n)) && push!(out, p)
+    end
+    return out
+end
+# the module and the binding's name of such a function's type: of a constructor `Type{T}`, `T`'s (facts §3)
 function _owner_only_binding(F::DataType)
     if F <: Type && F !== Union{}
         tn = (Base.unwrap_unionall(F.parameters[1])::DataType).name
@@ -176,8 +200,8 @@ function _owner_only_binding(F::DataType)
     end
     return F.name.module, F.name.singletonname
 end
-# the type of the function of a signature where the function is owner-only, else `nothing`
-function _owner_only_ftype(@nospecialize(sig))
+# the type of the function of a signature where its owner declared which arguments count, else `nothing`
+function _declared_ftype(@nospecialize(sig))
     b = Base.unwrap_unionall(sig)
     b isa DataType && b <: Tuple && !isempty(b.parameters) || return nothing
     F = b.parameters[1]
@@ -187,18 +211,21 @@ function _owner_only_ftype(@nospecialize(sig))
     end
     F isa Type || return nothing
     F = Base.unwrap_unionall(F)
-    (F isa DataType && CC.is_owner_only(F)) || return nothing
+    (F isa DataType && CC.owner_arguments(F) != -1) || return nothing
     return F
 end
 
-# What a message says of a method of another owner's owner-only function (traits §11.3, §12.2): the function, why it
-# is owner-only, its owner, and that only the owner adds its methods, whatever types they are for
+# What a message says of another owner's method where the function's owner declared whose methods it takes (traits §11.3,
+# §12.2): the function, its owner, and who adds its methods, whatever other types they are for
 function _owner_only_what(@nospecialize(sig))
-    F = _owner_only_ftype(sig)::DataType
+    F = _declared_ftype(sig)::DataType
     mod, bname = _owner_only_binding(F)
     ctor = F <: Type
     name = ctor ? bname : isdefined(F, :instance) ? nameof(F.instance) : F.name.name
     o = _owner_name(owner(mod))
+    mask = CC.owner_arguments(F)
+    mask == 0 || return "a method of `$name` is its author's own only by a type at $(_counted_text(mask)), as $o declares" *
+        (_names_tuple(sig, F) ? " (a tuple type there is Julia's, whatever it holds)" : "")
     # an operation is owner-only only where its module closes it (traits §12.2)
     X = !ctor && _declared_owner_only(mod, bname) ? _operation_of(F) : nothing
     X === nothing || return "`$name` is an operation of $X that $mod declares `@owner_only`: only $o adds methods to it, whatever types they are for"
@@ -209,7 +236,14 @@ end
 # and who may declare the method: what the owner writes to let others extend the function, or what the definer
 # writes instead
 function _owner_only_fix(@nospecialize(sig), @nospecialize(definer))
-    F = _owner_only_ftype(sig)::DataType
+    F = _declared_ftype(sig)::DataType
+    if CC.owner_arguments(F) != 0
+        s = F <: Type || !isdefined(F, :instance) ? nothing : F.instance
+        s in (setindex!, setproperty!, push!, pushfirst!, insert!, append!) &&
+            return "The owner of a value's type says how it is stored: a method of `convert` for the type it is stored as, " *
+                "or store what the container holds. Otherwise define a function of your own"
+        return "Otherwise define a function of your own"
+    end
     mod, bname = _owner_only_binding(F)
     name = F <: Type ? bname : isdefined(F, :instance) ? nameof(F.instance) : F.name.name
     o = _owner_name(owner(mod))
@@ -218,6 +252,16 @@ function _owner_only_fix(@nospecialize(sig), @nospecialize(definer))
     return "To let other modules add methods, $let_, or $(who)names $(_owner_name(definer)) a joint owner " *
         "(`@joint_owners`). Otherwise define a function of your own"
 end
+# the arguments that count, in words
+function _counted_text(mask::Integer)
+    ws = ("first", "second", "third", "fourth", "fifth", "sixth", "seventh")
+    all(i -> CC.argument_counts(Cint(mask), i), 1:8) && return "one of its arguments"
+    ns = String[ws[i] for i in 1:7 if CC.argument_counts(Cint(mask), i)]
+    CC.argument_counts(Cint(mask), 8) && push!(ns, "eighth or a later")
+    return "its " * join(ns, ", ", " or ") * " argument"
+end
+_names_tuple(@nospecialize(sig), @nospecialize(F)) =
+    any(p -> (u = Base.unwrap_unionall(_upper(Base.unwrapva(p))); u isa DataType && u <: Tuple), _counted_arguments(sig, F))
 function _owner_list(s::Base.IdSet{Any})
     names = String[]
     for o in s
@@ -243,18 +287,38 @@ end
 
 """
     @owner_only f g …
+    @owner_only store!(place, _, _...)
 
-At the top level of a function's own module: the functions named take methods from their owner only,
-exported or not (traits §12.2). A type named makes its constructor owner-only (facts §3). A method of one by another package is a pirate's, whatever types it
-names; so a call of one is a fact at any signature (facts §3). A trait module's functions that it
-neither exports nor declares `public` are owner-only by default, but for its traits' operations: a member's
-package adds an operation's method for its own type. `@owner_only op` closes an operation.
+At the top level of a function's own module: who else than its owner may define its methods (traits §12.2).
+- A name alone: nobody. The functions named take methods from their owner only, exported or not. A type named makes its
+  constructor owner-only (facts §3). A call of one is settled at any signature.
+- With its arguments: the owner of a type at an argument written with a name, and nobody by one written `_`. So a call is
+  settled where the named arguments are of known types, whatever stands at the others. `_...` and `rest...` say it of
+  every later argument. A tuple type is Julia's, whatever it holds: a method at `Tuple{Mine}` is nobody's by it.
+A method by anyone else is a pirate's, whatever types it names. A trait module's functions that it neither exports nor
+declares `public` are owner-only by default, but for its traits' operations: a member's package adds an operation's
+method for its own type. `@owner_only op` closes an operation.
 """
 macro owner_only(names...)
-    (!isempty(names) && all(n -> n isa Symbol, names)) ||
-        error("@owner_only: name the module's functions or types, as in `@owner_only area perimeter`")
-    return esc(Expr(:block, [:(ccall(:jl_set_owner_only, Cvoid, (Any, Any), @__MODULE__, $(QuoteNode(n)))) for n in names]...,
-                    nothing))
+    isempty(names) && error("@owner_only: name the module's functions or types, as in `@owner_only area perimeter`")
+    return esc(Expr(:block, (_owner_declaration(n) for n in names)..., nothing))
+end
+function _owner_declaration(@nospecialize(n))
+    f, mask = n, 0x00
+    if n isa Expr && n.head === :call && n.args[1] isa Symbol
+        f = n.args[1]
+        as = n.args[2:end]
+        length(as) <= 8 || error("@owner_only: at most eight arguments of `$f`, the last with `...` for every later one")
+        for (i, a) in enumerate(as)
+            tail = a isa Expr && a.head === :...
+            tail && (i == length(as) || error("@owner_only: `...` stands at the last argument, not in `$n`"); a = a.args[1])
+            a isa Symbol || error("@owner_only: an argument is a name, where a type there makes a method its owner's, or `_`; got `$a` in `$n`")
+            a === :_ && continue
+            mask |= tail ? 0xff << (i - 1) : 0x01 << (i - 1)
+        end
+    end
+    f isa Symbol || error("@owner_only: name the module's functions or types, as in `@owner_only area perimeter`, or a function with its arguments, `@owner_only store!(place, _, _...)`; got `$n`")
+    return :(ccall(:jl_set_owner_arguments, Cvoid, (Any, Any, UInt8), @__MODULE__, $(QuoteNode(f)), $(UInt8(mask))))
 end
 
 _may_be_empty(@nospecialize(v)) = !isdefined(v, :N) || v.N isa TypeVar || v.N == 0
@@ -271,10 +335,10 @@ function _union_arms!(out::Vector{Any}, @nospecialize(p))
 end
 # Whether an argument at `p` makes each alternative of the signature the definer's: each member of the union it is names one
 # of the definer's types, and the argument is there in every call (a `Vararg` tail may be empty)
-function _owns_argument(@nospecialize(definer), @nospecialize(p))
+function _owns_argument(@nospecialize(definer), @nospecialize(p), tuples::Bool = true)
     p isa Core.TypeofVararg && _may_be_empty(p) && return false
     for q in _union_arms!(Any[], p)
-        _owns_any(definer, _owners!(Base.IdSet{Any}(), q)::Base.IdSet{Any}) || return false
+        _owns_any(definer, _owners!(Base.IdSet{Any}(), q, tuples)::Base.IdSet{Any}) || return false
     end
     return true
 end
@@ -284,14 +348,19 @@ end
 
 Whether `m` is no pirate (traits §12.2): in each alternative of its signature (each `Union` member
 taken separately, each arity a `Vararg` tail admits), its package owns the function or one of the
-types. A `Union` with an own type, or a lower-bounded type variable, is no way around it. A method of
-an owner-only function is no pirate only where its package owns the function.
+types. A `Union` with an own type, or a lower-bounded type variable, is no way around it. Where the function's
+owner declared which arguments count, a type at one of these (`@owner_only`): of an owner-only function, none.
 """
 function owned_method(m::Method)
     definer = owner(m.module)
-    # a method of an owner-only function is its owner's only, whatever types it names (traits §12.2)
-    fo = _owner_only_owner(m.sig)
-    fo === nothing || return owns(definer, fo)
+    F = _declared_ftype(m.sig)
+    if F !== nothing
+        owns(definer, owner(_owner_only_binding(F)[1])) && return true
+        for p in _counted_arguments(m.sig, F)
+            _owns_argument(definer, p, false) && return true
+        end
+        return false
+    end
     # an alternative takes one member of the union at each argument, each on its own: every alternative has an own type
     # exactly where one argument has it in all its members
     u = Base.unwrap_unionall(m.sig)
@@ -335,8 +404,8 @@ function _only_ambiguous(@nospecialize(sig), m::Union{Method,Nothing}, world::UI
 end
 
 # Whether `m` breaks a tie and does nothing else: it takes only calls that were ambiguous before it, so it is no pirate,
-# whoever defines it. A method of an owner-only function is judged by its owner alone: its calls are settled at any
-# signature (facts §3), not only at the tie. `world`: the one before the method's definition, in every question: a tie that
+# whoever defines it. A method of a function whose owner declared which arguments count is judged by the declaration alone:
+# its calls are settled at open values too (facts §3), not only at the tie. `world`: the one before the method's definition, in every question: a tie that
 # came later was none when the method took its calls.
 # A method that its own package writes again takes what the one it replaces took: judged as that one was.
 function _breaks_tie(m::Method, world::UInt)
@@ -783,7 +852,7 @@ function _open_operations!(m::Module, @nospecialize(X))
     return nothing
 end
 # whether the function `M.name` is declared `@owner_only` (the binding's flag, compiler §1.2)
-_declared_owner_only(M::Module, name::Symbol) = ccall(:jl_binding_owner_only_p, Cint, (Any, Any), M, name) != 0
+_declared_owner_only(M::Module, name::Symbol) = ccall(:jl_binding_owner_arguments, Cint, (Any, Any), M, name) == 0
 # the trait of its module that declares the function of type `F` an operation, or nothing
 function _operation_of(F::DataType)
     M = F.name.module
