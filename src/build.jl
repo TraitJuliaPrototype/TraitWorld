@@ -105,19 +105,38 @@ function _type_source(@nospecialize(T))
     return isempty(T.parameters) ? s : string(s, "{", join((_type_source(p) for p in T.parameters), ", "), "}")
 end
 
+# The system image a build starts from: its rules are its output's, whatever the session's setting. Under the setting `all`
+# (facts §13.2) the session's own image is the default one's neighbour, `sysfacts`, which without the setting fits no package's image.
+function _build_image()
+    img = unsafe_string(Base.JLOptions().image_file)
+    name, ext = splitext(basename(img))
+    return Base.JLOptions().compile_by_facts == 1 && name == "sysfacts" ? joinpath(dirname(img), "sys" * ext) : img
+end
+
+# a script that loads the packages this session has loaded, as far as the build's project has them
+_load_session_packages() = string("for id in [", join((Base._pkg_str(Base.PkgId(m)) for m in Base.loaded_modules_array() if !Base.in_sysimage(Base.PkgId(m))), ", "),
+    "]; try Base.require(id) catch end; end")
+
 function _run_build(driver::String, out::String, kind::Symbol; project, trim::Symbol, keep::Bool, bundle::Bool = false)
     dir = dirname(driver)
     obj = joinpath(dir, "program-o.a")
     log = joinpath(dir, "build.log")
     julia = joinpath(Sys.BINDIR, Base.julia_exename())
     lib = abspath(joinpath(Sys.BINDIR, "..", "lib"))
-    sysimg = unsafe_string(Base.JLOptions().image_file)
-    cmd = `$julia -t 1 -J $sysimg $(bundle ? _bundle_target() : String[]) --startup-file=no --history-file=no --project=$project
-           --output-o $obj --output-incremental=no --strip-ir --strip-metadata --experimental
-           --trim=$(replace(string(trim), "_" => "-")) $(_juliac_buildscript()) $driver
-           $(kind === :exe ? "--output-exe" : "--output-lib") true`
-    ok = success(pipeline(ignorestatus(cmd); stdout = log, stderr = log))
-    text = read(log, String)
+    start = `$julia -t 1 -J $(_build_image()) --compile-by-facts=no $(bundle ? _bundle_target() : String[]) --startup-file=no --history-file=no --project=$project`
+    output = `--output-o $obj --output-incremental=no --strip-ir --strip-metadata --experimental
+              --trim=$(replace(string(trim), "_" => "-")) $(_juliac_buildscript()) $driver
+              $(kind === :exe ? "--output-exe" : "--output-lib") true`
+    build(images) = (ok = success(pipeline(ignorestatus(`$start --compiled-modules=$images $output`); stdout = log, stderr = log)); (ok, read(log, String)))
+    # A process that writes a whole image makes no package's image, and does not initialize a package it loads from its source:
+    # LinearAlgebra has no BLAS then, and a package that calls it while it loads ends the process with signal 11, in Julia
+    # too. So the images are made first where one is missing.
+    ok, text = build("strict")
+    if !ok && occursin("Precompiled image ", text)
+        _runtime_site(() -> @info "the build has no images of this session's packages in its own setting yet: they are made first, once")
+        success(pipeline(ignorestatus(`$start -e $(_load_session_packages())`); stdout = log, stderr = log))
+        ok, text = build("yes")
+    end
     if !ok || !isfile(obj)
         n = count("\nError #", "\n" * text)
         what = n > 0 ? "the build refuses $n call$(n == 1 ? "" : "s") it cannot resolve; the program is not fully typed there" :

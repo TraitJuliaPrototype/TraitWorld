@@ -80,6 +80,7 @@ struct FullyTypedReport
     causes::Vector{Any}       # the causes of the refused calls (`sites`), each a `RefusalCause` with the calls it answers for
     by_name::Vector{Any}      # the exceptions the program prints by type and message, each with the call in its `showerror` that is refused
     raising::Vector{Any}      # the calls of the program's own code that can only raise, each a `RaisingCall`
+    evaluates::Vector{RuntimeSite}   # the calls that evaluate code at run time: assumed to make no member the program does not name
 end
 
 """
@@ -185,13 +186,13 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     end
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
                                                String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[],
-                                               _causes_unread(q.sites), Any[], Any[])
+                                               _causes_unread(q.sites), Any[], Any[], RuntimeSite[])
     sites, used, refusals, nm, asserted, pirates = got[1:6]
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
-                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10])
+                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10], package ? RuntimeSite[] : _evaluating_sites(got[7]))
 end
 
 # The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
@@ -279,7 +280,7 @@ function _take_program_check!(@nospecialize(sig), world::UInt, @nospecialize(bas
     _PROGRAM_ENTRY[] === sig && return keep
     # what holds for every program is kept under an owner of its own: the rest was the other entry's
     _in_compiler(CC.closed_drop!, world, keep, world)
-    empty!(keep.opinsts); empty!(keep.results); empty!(keep.tables.members_read)
+    empty!(keep.opinsts); empty!(keep.tables.members_read)
     return keep
 end
 function _keep_program_check!(keep::CC.ClosedCheck, @nospecialize(sig), world::UInt, @nospecialize(key), whole::Bool)
@@ -778,6 +779,34 @@ function _pirate_sites(codes::Vector{Any}, world::UInt)
     sort!(pirates; by = p -> (string(p.file), p.line, p.call))
     return unique!(p -> (p.file, p.line), pirates)
 end
+# The calls of code that is neither Julia's nor this library's which evaluate code at run time (`eval`, `@eval`, `include`): a check
+# and a build are of the code they are given, so a member that only evaluated code makes is in no set (compiler §7.6). One per line
+const _Evaluating = Union{typeof(Core.eval),typeof(Base.eval),typeof(Base.include),typeof(Base.include_string),Core.EvalInto,Base.IncludeInto}
+function _evaluating_sites(codes::Vector{Any})
+    out = RuntimeSite[]
+    for ci in codes
+        ci isa Core.CodeInstance || continue
+        caller = CC.get_ci_mi(ci)
+        r = owner(_module_of(caller)) in (:Julia, @__MODULE__) ? nothing : CC.call_record(ci)
+        r === nothing && continue
+        for row in r.rows, t in row.targets
+            mi = _target_instance(t)
+            mi isa Core.MethodInstance && mi.def isa Method && Base.unwrap_unionall(mi.def.sig).parameters[1] <: _Evaluating || continue
+            file, line = _row_place(r, row)
+            push!(out, RuntimeSite(:evaluates, caller, file, line, _callform(mi.specTypes), String[]))
+        end
+    end
+    return unique!(s -> (s.file, s.line), sort!(out; by = s -> (string(s.file), s.line)))
+end
+function _show_evaluates(io::IO, r::FullyTypedReport)
+    for s in r.evaluates
+        print(io, "\n  assumed: the code evaluated at ", _short_path(s.file), ":", s.line, " makes no member that the program does not name (a build does not see it)")
+    end
+end
+# the instance that a target of a record's row names
+_target_instance(@nospecialize(t)) =
+    t isa Core.CodeInstance ? CC.get_ci_mi(t) : t isa Core.MethodMatch ? CC.specialize_method(t; preexisting = true) :
+    t isa CC.CallRecord || t isa CC.FrameBits ? t.mi : t
 # the line of the call through which a caller's code reaches an instance: its record's row whose targets name it, else
 # (a call inference folded to a constant reaches nothing) the caller's method's line
 function _edge_place(ci::Core.CodeInstance, caller::Core.MethodInstance, callee::Core.MethodInstance)
@@ -785,10 +814,7 @@ function _edge_place(ci::Core.CodeInstance, caller::Core.MethodInstance, callee:
     if r !== nothing
         for row in r.rows
             for t in row.targets
-                t isa Core.CodeInstance && (t = CC.get_ci_mi(t))
-                t isa Core.MethodMatch && (t = CC.specialize_method(t; preexisting = true))
-                (t isa CC.CallRecord || t isa CC.FrameBits) && (t = t.mi)
-                t === callee && return _row_place(r, row)
+                _target_instance(t) === callee && return _row_place(r, row)
             end
         end
     end
@@ -1453,8 +1479,10 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
         _show_nomethods(io, r.nomethods, " no method at the types known, and can only raise `MethodError` (refused):")
         _show_raising(io, r)
         _show_counts(io, r)
+        _show_evaluates(io, r)
         return nothing
     end
+    _show_evaluates(io, r)
     _show_nomethods(io, r.nomethods_reported, " no method at the types known, in code in `@warn_not_fully_typed` (reported):")
     if !isempty(r.nomethods_elsewhere)
         m = length(r.nomethods_elsewhere)
