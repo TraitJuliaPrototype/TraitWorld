@@ -2926,6 +2926,7 @@ end
 # read at `Compiled{S}`, `S` a stand-in under the trait, and what the call returns names the type no more (two such calls are
 # at two types). A wrapper of a box or a wrapper is its object's, so an open value's wrapper is told by its bound alone.
 const COMPILED = (Base.unwrap_unionall(Core.Compiled)::DataType).name
+const FOR_EFFECT = (Base.unwrap_unionall(TW._ForEffect)::DataType).name
 is_wrapper(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === COMPILED)
 function wrapping(st::State, @nospecialize(f), argtypes::Vector{Any})
     ((f === TW.compiled_for || f === Core.Compiled) && nargs(argtypes) == 2) || return nothing
@@ -3110,10 +3111,30 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :unknown)
         return other_owner_open_call(interp, st, sv, kft, nothing, atype, argtypes, max_methods, reader)
     end
-    # a function that enters a method at `Callable{A, Nothing}`: itself, its result dropped (entering.jl)
-    if kft === typeof(TW._for_effect) && length(argtypes) == 3
+    # a function that enters a method at `Callable{A, Nothing}` (entering.jl), at an open value: itself where its result at `A` is `nothing`, else in
+    # the function that drops it; and a call of that one is the call of what it holds, and gives `nothing`
+    if open && kft === typeof(TW._for_effect) && length(argtypes) == 3
+        is_box(argtypes[3]) && (mark!(st, sv, :callable); return CC.Future(CC.CallMeta(argtypes[3], Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo())))
+        w = widenconst(argtypes[3])
+        F = w isa DataType && w.name === COMPILED ? w.parameters[1] : w
+        A = target_of(argtypes[2])
+        if isconcretetype(F) && known_tuple(A)
+            mark!(st, sv, :callable)
+            c = CC.abstract_call(interp, CC.ArgInfo(nothing, Any[code_at(F); A.parameters...]), CC.StmtInfo(true, false), sv, max_methods)
+            return CC.Future{CC.CallMeta}(c, interp, sv) do c, _, _
+                R = widenconst(c.rt)
+                D = TW._ForEffect{F}
+                E = w === F ? D : Core.Compiled{D}
+                # (at a result of no one type, either)
+                T = R === Nothing || R === Union{} ? argtypes[3] : isconcretetype(R) ? E : Union{w, E}
+                CC.CallMeta(T, Union{}, CC.EFFECTS_TOTAL, c.info)
+            end
+        end
+    end
+    if open && kft isa DataType && kft.name === FOR_EFFECT && isconcretetype(kft)
         mark!(st, sv, :callable)
-        return CC.Future(CC.CallMeta(argtypes[3], Union{}, CC.EFFECTS_TOTAL, CC.NoCallInfo()))
+        c = CC.abstract_call(interp, CC.ArgInfo(nothing, Any[code_at(kft.parameters[1]); argtypes[2:end]]), CC.StmtInfo(true, false), sv, max_methods)
+        return CC.Future{CC.CallMeta}((c, _, _) -> CC.CallMeta(c.rt === Union{} ? Union{} : Nothing, c.exct, c.effects, c.info), c, interp, sv)
     end
     # what a kept form holds: a wrapper's object, of its type; a box's, a value known by the trait
     if kft === typeof(TW.unwrap) && length(argtypes) == 2 && (Ks = Base.uniontypes(widenconst(argtypes[2]));
@@ -3124,7 +3145,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     end
     # a function of no known signature taken as dynamic at one: it raises, or gives a value known by the signature (its box, or what its caller chose)
     if kft === typeof(TW.default_dynamic) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa DataType &&
-       argtypes[2].val <: Core.Callable && widenconst(argtypes[3]) === Core.Callable
+       !isempty(TW._signatures_of(argtypes[2].val)) && widenconst(argtypes[3]) === Core.Callable
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
         return done(argtypes[2].val)
