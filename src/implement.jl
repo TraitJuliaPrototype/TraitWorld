@@ -531,7 +531,7 @@ function _definition_checks(m::Method, after::Bool)
         # the checks below compile the library's own machinery: kept out of the image of the package that defines
         # the method, as the end's checks are (traits §14.1, T-194)
         return _outside_the_image() do
-            by_bounds = @static _BOUNDS_COMPILED ? Bounds.use_bounds() : false        # (the engine's edit asks what follows from the result, so after it)
+            by_bounds = _by_bounds()        # (the engine's edit asks what follows from the result, so after it)
             by_bounds || _edit_needed(m) && _runtime_site(_package_check_edit, m)   # a method that changes a checked module's entries, defined after its end (traits §14.3)
             _rule10_after_needed(m) && _runtime_site(_rule10_after_definition, m)   # rule 10's result, where the module has ended or never ends (traits §6.8)
             by_bounds && _edit_needed(m) && _runtime_site(_package_check_edit, m)

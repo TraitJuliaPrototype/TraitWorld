@@ -1250,7 +1250,7 @@ function _package_check_edit(m::Method)
     for M in owners
         mode = _module_mode(M)
         mode == 0 && continue
-        entries = @static(_BOUNDS_COMPILED ? Bounds.use_bounds() : false) ? Bounds.bounds_entries(M; own = true) : package_entries(M; own = true)
+        entries = _by_bounds() ? Bounds.bounds_entries(M; own = true) : package_entries(M; own = true)
         again = Method[]
         m.module === M && m in entries && push!(again, m)
         R = get(_ENTRY_REACH, M, nothing)

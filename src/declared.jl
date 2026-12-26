@@ -462,7 +462,7 @@ function _declared_cheap(m::Method, es::Core.SimpleVector)
     own = _owners_method(m, f)
     # a keyword call's method (`kwcall`), and a forwarder (the bounds engine reads the method it forwards to): the signature only; the result is
     # another method's, checked there
-    others = msig !== m.sig || @static(_BOUNDS_COMPILED ? Bounds.use_bounds() && Bounds.is_forwarder(m) : false)
+    others = msig !== m.sig || _by_bounds() && Bounds.is_forwarder(m)
     within_some = false
     for e in es
         e = e::Core.SimpleVector
@@ -520,7 +520,7 @@ checked there at the same check signature. `reach`: a function's type => the met
 function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world::UInt = Base.get_world_counter(),
                         prior::Union{Nothing,Tuple{IdDict{Method,Any},Vector{Any}}} = nothing,
                         reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
-    by_bounds = @static _BOUNDS_COMPILED ? Bounds.use_bounds() : false
+    by_bounds = _by_bounds()
     out = Vector{Any}(undef, length(reqs))
     walkreq = Tuple{Int,CheckSignature}[]
     for (i, (m, e, s)) in enumerate(reqs)
@@ -961,7 +961,7 @@ _methods_of_type(@nospecialize(F)) =
 # where none is written, or it names a variable `m`'s arguments leave open
 function _stated(m::Method)
     isdefined(m, :declared_result) && (rt = m.declared_result; rt isa Type || rt isa TypeVar) && return (rt, nothing)
-    b = _defined_by(m)
+    b = _by_bounds() ? _defined_by(m) : nothing      # (the present check reads no keyword's type: T-167)
     b === nothing && return nothing
     r = _stated(b)
     r === nothing && return nothing
