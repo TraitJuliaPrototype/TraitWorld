@@ -191,12 +191,21 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
     kft === typeof(Base.vect) && all(t -> t === ts[1], ts) && return exact(st, ts[1]) ? Vector{ts[1]} : Vector{E} where {E <: ts[1]}
     return nothing
 end
-# the call a call of Julia's is: of a wrapper's function, of what `isequal(x)` made, of a question of a value's type (`eltype(x)`), of `^` at a literal power (a number of the machine's excepted)
+# the call a call of Julia's is: of a wrapper's function, of what `isequal(x)` made, of a question of a value's type (`eltype(x)`), of a conversion, of `^` at a literal power (a number of the machine's excepted)
 const OF_TYPE = Any[typeof(eltype), typeof(ndims), typeof(keytype), typeof(valtype)]
 function passes_on(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any})
     if nargs(argtypes) == 2 && any(f -> f === kft, OF_TYPE) && !(argtypes[2] isa Core.TypeofVararg)
         T = widenconst(argtypes[2])
         return exact(st, T) && julias_alone(st, atype) ? Any[Const(kft.instance), Const(T)] : nothing
+    end
+    # (`oftype(x, y)` is `convert(typeof(x), y)`, and `convert(T, n)` of a number to a number type with Base's method alone is `T(n)`)
+    if kft === typeof(oftype) && nargs(argtypes) == 3 && !(argtypes[3] isa Core.TypeofVararg) && only_default(st, atype, default_method(oftype, Tuple{Any, Any}))
+        T = widenconst(argtypes[2])
+        return isconcretetype(T) && !isstandin(st, T) && !(T <: Type) ? Any[Const(convert), Const(T), argtypes[3]] : nothing
+    end
+    if kft === typeof(convert) && nargs(argtypes) == 3 && (T = target_of(argtypes[2]); T isa DataType && T <: Number && isconcretetype(T) && !isstandin(st, T)) &&
+       (S = widenconst(argtypes[3]); S <: Number && isconcretetype(S) && S !== T) && only_default(st, atype, default_method(convert, Tuple{Type{BigFloat}, Int}))
+        return Any[Const(T), argtypes[3]]
     end
     kft isa DataType && kft.name === COMPILED && isconcretetype(kft) && !isempty(argtypes[2:end]) && return Any[kft.parameters[1]; argtypes[2:end]]
     kft <: Base.Fix2 && is_fix2(kft) && nargs(argtypes) == 2 && return item_call(kft, argtypes[2])

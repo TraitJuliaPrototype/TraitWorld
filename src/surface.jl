@@ -96,7 +96,8 @@ function _machinery(m::Method, @nospecialize(f))
     F isa DataType && F <: Function && isdefined(F.name, :singletonname) && startswith(string(F.name.singletonname), "#") && return true
     o = _owner_module(f)
     (o !== nothing && (_within_module(o, @__MODULE__) || o === Core)) && return true
-    occursin("TraitWorld/src", string(m.file)) && return true
+    # (an operation `@implement` wrote at a member, derive.jl, is a method of the package as one in its block is)
+    startswith(string(m.file), joinpath(@__DIR__, "")) && !_is_written(m) && return true
     _is_operation_fn(F) && any(p -> _kept_family(p), (u::DataType).parameters[2:end]) && return true
     return _is_trait_method(m)
 end
