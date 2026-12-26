@@ -179,11 +179,10 @@ end
 mutable struct _SigBuild
     vars::Vector{StandInVar}
     next::Int
-    overrides::Dict{Int,Any}
     unhandled::Vector{String}
     members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
 end
-_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members)
+_SigBuild(; members::Bool = true) = _SigBuild(StandInVar[], 0, String[], members)
 
 # Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
 # result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
@@ -215,15 +214,14 @@ end
 # one at the type,
 # one opaque stand-in declared under it, which the compiler reads as a member (compiler §7.1), so that two values of the
 # variable are of one type, as at every member (`length(xs) + one(length(xs))` at `HasLength`'s `L`, `a + b` at
-# `T <: Arithmetic`); else the box, a value known by its trait. A narrowed variable takes its override.
+# `T <: Arithmetic`); else the box, a value known by its trait.
 # `inside`: the variable stands inside a type (`Wr{T}`, `Vector{T}`). The box is right for a value, whose member the box forwards to;
 # inside a type it is none of the members' types: `Wr{Dynamic{X}}` is one type, and what holds at `Wr{Int}`, a membership or a
 # method of its own, is not seen there (findings 418, 420). (But under a `Callable`: a function is kept in its box or its wrapper, which
 # the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands, traits T-200.)
 function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc); inside::Bool = true)
-    o = get(b.overrides, vv.k, nothing)
     if b.members && (inside && !_is_all(Xc) && !_is_callable(Xc) || _same_type_trait(Xc))
-        S = o === nothing ? opaque_under(Xc, vv.k) : o
+        S = opaque_under(Xc, vv.k)
         if S !== nothing
             vv.kind = :member
             vv.bound = Xc
@@ -242,12 +240,7 @@ end
 function _newvar!(b::_SigBuild, name, kind::Symbol, @nospecialize(bound))
     b.next += 1
     k = b.next
-    s = get(b.overrides, k, nothing)
-    if s === nothing
-        s = kind === :open ? Opaque{k} :
-            kind === :under ? opaque_under(bound, k) :
-            bound
-    end
+    s = kind === :open ? Opaque{k} : kind === :under ? opaque_under(bound, k) : bound
     v = StandInVar(k, string(name), kind, bound, s)
     push!(b.vars, v)
     return v
@@ -364,7 +357,7 @@ struct CheckSignature
 end
 
 """
-    check_signature(m::Method; overrides) -> CheckSignature
+    check_signature(m::Method) -> CheckSignature
 
 `m`'s signature for the check (rule 7): `Dynamic{X}` at an argument at a trait `X`, its open parameters at stand-ins; an
 opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
@@ -373,11 +366,10 @@ bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) 
 concrete types as written; a vararg at any number of values, as each number of elements. A variable that only bounds others from above (`X` of `x::S where {X,
 S<:X}`) is read out of the signature: `S` is at `X`'s own bound. One that another argument fixes, with a variable below it
 (`v::Vector{X}, x::S`), is at the union of its own stand-in and that one's: `S` is one of the types under `X`, not `X`; so
-is a variable with a lower bound (`v::Vector{S}` with `S>:T`). `overrides` replaces the stand-in of the variable numbered `k` (a
-narrowed variable).
+is a variable with a lower bound (`v::Vector{S}` with `S>:T`).
 """
-function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
-    b = _SigBuild(overrides)
+function check_signature(m::Method; sig = m.sig)
+    b = _SigBuild()
     vars = TypeVar[]
     while sig isa UnionAll
         push!(vars, sig.var)
@@ -664,34 +656,5 @@ function _package_root(mod::Module)
     end
 end
 
-# a stand-in replaced by a variable under its bound: the signature at which nothing is known of the variable
-function _generalize(@nospecialize(X))
-    vs = TypeVar[]
-    body = _gen(X, vs, Dict{Any,TypeVar}())
-    body === nothing && return nothing
-    for v in reverse(vs); body = UnionAll(v, body); end
-    return body
-end
-function _gen(@nospecialize(T), vs, map, depth = 0)
-    depth > 8 && return T
-    if T isa DataType
-        k = standin_id(T)
-        if k != 0
-            return get!(map, T) do
-                u = get(_UNDER_OF, T, nothing)
-                v = TypeVar(Symbol("V", k), u === nothing ? Any : u[1]); push!(vs, v); v
-            end
-        end
-        isempty(T.parameters) && return T
-        ps = Any[p isa Type ? _gen(p, vs, map, depth + 1) : p for p in T.parameters]
-        any(x -> x === nothing, ps) && return nothing
-        return try T.name.wrapper{ps...} catch; nothing end
-    elseif T isa Union
-        a = _gen(T.a, vs, map, depth + 1); b = _gen(T.b, vs, map, depth + 1)
-        (a === nothing || b === nothing) && return nothing
-        return Union{a, b}
-    end
-    return T
-end
 _walk_interp(world::UInt) = CC.DefinitionCheckInterpreter(world, _no_hook, nothing)
 _no_hook(interp, @nospecialize(f), argtypes, sv) = nothing

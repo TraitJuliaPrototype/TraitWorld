@@ -267,7 +267,7 @@ function _property_key(@nospecialize(tt), root::Module)
     X = u.parameters[2]
     (X isa DataType && isconcretetype(X)) || return nothing
     mod = X.name.module
-    (_within_module(mod, root) || _julias_own(mod) || _checked_package(mod)) && return nothing
+    (_within_module(mod, root) || _julias_own(mod) || _module_mode(mod) != 0) && return nothing
     return (F, X.name, X)
 end
 # the keys a later method is looked up by in the reach: its function's, and at `getproperty` or `setproperty!` the
