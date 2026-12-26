@@ -2724,8 +2724,6 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
     end
     # (a method already at fault says why; what else the call may run is not asked beside it)
     ok || return nothing
-    open || none_takes!(st, sv, kft, runs)
-    open || settled_at!(st, sv, kft, atype, ms, rs)
     given = Any[]
     for (i, a) in enumerate(argtypes)
         # (a method declared at this very type, `zero(::Type{Dual})`, was read at it, with whatever it calls the type at)
@@ -2786,47 +2784,6 @@ function declared_at(m::Method, i::Int, @nospecialize(t))
     ps = (Base.unwrap_unionall(m.sig)::DataType).parameters
     return i <= length(ps) && ps[i] === t
 end
-# **What another package's check left open is settled where the types are known.** Its check read its code at the bound, and named what that rests
-# on; the call here names the types, so its code is read at them, through every package's but the module's own, whosever types they are. A call that
-# no method takes is certain in a checked package's own code, whose check found it served at the bound or named it; in Julia's, where its frame
-# never returns. (Elsewhere in Julia's it may stand on a branch that no run takes: named, at a type of a package's.)
-function settled_at!(st::State, sv, @nospecialize(kft), @nospecialize(atype), ms::Vector, rs::Vector{Reach})
-    ls = Tuple{Any,Bool}[]
-    seen, work = IdSet{Any}(), Any[]
-    for m in ms
-        beyond(st, m) && push!(work, own_policy_code(CC.specialize_method(mkmatch(typeintersect(atype, m.sig), m, true)), st.world))
-    end
-    for r in rs, mi in r.insts
-        beyond(st, mi.def) && push!(work, own_policy_code(mi, st.world))
-    end
-    whole = true
-    while !isempty(work)
-        x = pop!(work)
-        (x === nothing || x in seen || x in SETTLED) && continue
-        push!(seen, x)
-        m = (x isa Core.CodeInstance ? CC.get_ci_mi(x) : x::Core.MethodInstance).def
-        m isa Method && within(m.module, st.root) && (whole = false; continue)
-        c = x isa Core.CodeInstance ? x : owned_ci(x, nothing)
-        (c === nothing || !isdefined(c, :edges)) && (whole = false; continue)
-        its = m isa Method && !is_julias(m.module) && passed(m.module)
-        for i in 2:length(c.edges)
-            s = c.edges[i-1]
-            (c.edges[i] === Core.methodtable && taken_by_none(s)) || continue
-            whole = false
-            sure = its || c.rettype === Union{}
-            (its || (names_open(st, s, true) && (!all_julias(s) || (sure && of_call(atype, s))))) && add_lack!(ls, s, sure)
-        end
-        foreach(e -> e isa Union{Core.CodeInstance,Core.MethodInstance} && push!(work, e), c.edges)
-    end
-    whole && foreach(x -> x isa Core.CodeInstance && push!(SETTLED, x), seen)
-    return note_lacks!(st, sv, kft, ls)
-end
-# (another package's method, whose own check did not read it at the types of the call: not every type of it is stated)
-function beyond(st::State, m::Method)
-    (is_julias(m.module) || of_library(m) || within(m.module, st.root)) && return false
-    k = is_kwcall(m) ? keywords(m) : nothing
-    return !Base.isdispatchtuple(k === nothing ? m.sig : k.sig)
-end
 # (a call at Julia's types alone is the package's question where the types are those it was called at: `isless` of two `Nothing` at a `Vector{Nothing}`)
 function of_call(@nospecialize(atype), @nospecialize(s))
     for p in (Base.unwrap_unionall(s)::DataType).parameters[2:end]
@@ -2835,11 +2792,10 @@ function of_call(@nospecialize(atype), @nospecialize(s))
     end
     return true
 end
-const SETTLED = IdSet{Core.CodeInstance}()        # code in which a method takes each call (a code instance's edges stay)
-# (at the module's own types a call in Julia's code that no method takes, where every run of its frame gets there; at an open type it may stand on a branch that no
-# type under the bound takes: `sort` asks `signbit` of floats)
-function none_takes!(st::State, sv, @nospecialize(kft), rs::Vector{Reach}; open::Bool = false)
-    ls = Tuple{Any,Bool}[(s, ends && !open) for r in rs for (s, ends) in r.lacks if names_own(st, s)]
+# (at an open type, a call in Julia's code that no method takes at a type of the module's own: it may stand on a branch that no
+# type under the bound takes, as `sort` asks `signbit` of floats. At known types a build is asked, `settle_builds!`)
+function none_takes!(st::State, sv, @nospecialize(kft), rs::Vector{Reach})
+    ls = Tuple{Any,Bool}[(s, false) for r in rs for (s, _) in r.lacks if names_own(st, s)]
     own_frame(st, sv) || filter!(l -> names_open(st, l[1]), ls)
     return note_lacks!(st, sv, kft, ls)
 end
@@ -3902,7 +3858,7 @@ end
 # code of it at the bound leaves no call to dispatch, nor names one that no method takes: each has a method there)
 function unread(q::OpenCall, @nospecialize(why))
     q.st.sv = q.sv
-    none_takes!(q.st, q.sv, q.kft, Reach[reach_of(ci) for ci in code_of(q.gen)]; open = true)
+    none_takes!(q.st, q.sv, q.kft, Reach[reach_of(ci) for ci in code_of(q.gen)])
     r = general_method(q)
     r === nothing && return at_bound(q, why)
     return CC.Future{CC.CallMeta}(r::CC.Future, q.interp, q.sv) do r, interp, sv
@@ -4169,6 +4125,13 @@ function farness(@nospecialize(sig))
 end
 function say_lacks!(st::State, sv, @nospecialize(kft), ls::Vector)
     isempty(ls) && return nothing
+    kind, what = lacks_text(kft, ls)
+    fault!(st, sv, kind, fn_module(kft), what; residual = kind === :lacks)
+    kind === :lacks && row!(st, sv, :lacks, kft)
+    return nothing
+end
+# (a fault where one of them is certain, else what the call rests on)
+function lacks_text(@nospecialize(kft), ls::Vector)
     f = kft isa DataType && isdefined(kft, :instance) ? kft.instance : kft isa DataType && kft.name === Type.body.name &&
         (X = Base.unwrap_unionall(kft.parameters[1])) isa DataType ? X.name.name : kft
     ls = sort(ls; by = l -> farness(l[1]))
@@ -4177,10 +4140,8 @@ function say_lacks!(st::State, sv, @nospecialize(kft), ls::Vector)
         return Msg("`", f, "` calls ", CallText(xs[1][1]), (Msg(", ", CallText(x[1])) for x in xs[2:n])..., length(xs) > n ? Msg(" and ", length(xs) - n, " more") : "")
     end
     none = filter(last, ls)
-    isempty(none) || return fault!(st, sv, :nomethod, fn_module(kft), Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : ""))
-    fault!(st, sv, :lacks, fn_module(kft), Msg(text(ls), ", which the bound does not state"); residual = true)
-    row!(st, sv, :lacks, kft)
-    return nothing
+    isempty(none) || return :nomethod, Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : "")
+    return :lacks, Msg(text(ls), ", which the bound does not state")
 end
 # What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
 # the frames it inferred from the pass's `from`th on (a loop's first round leaves some that no edge names)
@@ -5764,10 +5725,11 @@ end
 The bounds check of the module's entries (traits §14.3's entries, at their check signatures, traits §14.1). A verdict
 per entry: `:pass`, `:refused`, or `:notyet` (refused: only constructs the engine does not handle yet). A method behind
 a function barrier is read at the box in its caller's pass. Verdicts are kept per world. `keep`: where every entry
-passes (`refusals`: whatever they are), what each verdict rests on is added to it (`Kept`).
+passes (`refusals`: whatever they are), what each verdict rests on is added to it (`Kept`). `builds`: whether each
+call of an entry that passes is asked what a build asks of it (`settle_builds!`); a judge of results alone does not ask.
 """
 function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::Module = TW._package_root(M),
-                      keep = nothing, refusals::Bool = false, at::Union{Nothing,TW.CheckSignature} = nothing)
+                      keep = nothing, refusals::Bool = false, at::Union{Nothing,TW.CheckSignature} = nothing, builds::Bool = true)
     t0 = time()
     PROGRESS[] = get(ENV, "FTA2_PROGRESS", "") == "1"; TRACE[] = get(ENV, "FTA2_TRACE", "") == "1"
     # (the build's replacements of Base defined before the world is taken, as the present check reads them: the review
@@ -5780,7 +5742,8 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
     st.mod = M; st.ms = IdSet{Any}(ms)
     out = BoundsVerdict[]
     checked = IdSet{Method}()
-    in_check(root, world) do
+    A = Asking(world, base)
+    try in_check(root, world) do
         for m in ms
             m in checked && continue
             push!(checked, m)
@@ -5854,12 +5817,14 @@ function check_bounds(M::Module; ms::Vector{Method} = bounds_entries(M), root::M
                 end
                 v = BoundsVerdict(m, sig, verdict_of(n.faults), unique(n.faults), unique(n.residuals), n.obligations, n.record, rt, read,
                                   append!(rests, st.loose))
+                builds && (v = settle_builds!(A, st, v))
+                builds || v.verdict !== :pass || (push!(out, v); continue)
                 C.verdicts[(m, sig)] = v
                 push!(out, v)
             end
         end
         keep isa Kept && (refusals || all(v -> v.verdict === :pass, out)) && foreach(v -> keep_entry!(keep, st, v), out)
-    end
+    end finally end_asking!(A) end
     return BoundsReport(M, out, time() - t0, Any[])
 end
 # what holds while a package is checked, in one world
@@ -6980,7 +6945,7 @@ function read_meetings!(rows::Vector{Any}, reqs::Vector{Tuple{Int,Method,TW.Chec
     R = IdDict{Any,Vector{Method}}()
     TW._outside_the_image() do
         for (i, m, cs) in reqs
-            for v in check_bounds(m.module; ms = Method[m], at = cs).verdicts
+            for v in check_bounds(m.module; ms = Method[m], at = cs, builds = false).verdicts
                 push!(rows, (i, v.sig, v.rt, length(v.faults), "", cs.vars))
                 note_reach!(R, v, TW._package_root(m.module))
             end
@@ -7066,7 +7031,6 @@ function check_at_end(M::Module, mode::Int)
     finally
         trace && ccall(:jl_force_trace_compile_timing_disable, Cvoid, ())
     end
-    get(ENV, "SOLE_TEST", "") == "" || TW._outside_the_image(() -> sole_test(M, r))
     t1 = time()
     TW._outside_the_image(() -> (keep_verdict!(M, r, K); TW._record_residuals!(M, net_residuals(r))))
     # a method defined after the module's end is checked by this engine (the definition hook, `_package_check_edit`)

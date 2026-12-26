@@ -427,11 +427,12 @@ end
 
 """
 The overlay method table with the build's replacements of Base's methods, read from the build
-script's files when the library was precompiled; `nothing` in a build's own process, while a package
-is precompiled, and where this Julia has no such files.
+script's files when the library was precompiled; `nothing` where this Julia has no such files. (A process that
+writes an image defines nothing in it: it reads what the library's image holds, not the replacements in a
+standard library loaded since.)
 """
 function _build_base()
-    ccall(:jl_generating_output, Cint, ()) != 0 && return nothing
+    ccall(:jl_generating_output, Cint, ()) != 0 && return _laid_base()
     _runtime_site(_read_loaded!)
     _runtime_site(_load_left!)                      # (what earlier sessions' checks left, once the replacements are laid)
     return _laid_base()
