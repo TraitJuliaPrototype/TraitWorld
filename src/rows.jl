@@ -452,8 +452,8 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
 end
 # **Two values compared part by part:** `x != y` is `!(x == y)`; two arrays, or two tuples of one length, are equal where their items are
 function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
-    (length(argtypes) >= 3 && !any(a -> a isa Core.TypeofVararg, argtypes)) || return nothing
-    a, b = widenconst(argtypes[2]), widenconst(argtypes[3])
+    any(a -> a isa Core.TypeofVararg, argtypes) && return nothing
+    a, b = length(argtypes) >= 3 ? (widenconst(argtypes[2]), widenconst(argtypes[3])) : (nothing, nothing)
     # (the greater of two values of one type, by `isless`; a number's is its own)
     if length(argtypes) == 3 && kft in (typeof(max), typeof(min)) || length(argtypes) == 4 && kft === typeof(clamp) && widenconst(argtypes[4]) === a
         a === b && isconcretetype(a) && !(a <: Type) && julias_alone(st, atype) || return nothing
@@ -461,16 +461,21 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         row!(st, sv, :builtin, atype)
         return in_turn(rs -> isempty(rs) ? Any[Const(isless), a, a] : rs[1] === Bool ? a : nothing, interp, st, sv, argtypes, atype, max_methods)
     end
-    length(argtypes) == 3 || return nothing
-    # (`something(x, y)`: what is not `nothing`, where no `Some`, whose value is taken, is a value under the bound)
+    # (`something(x, y)`: the first that is not `nothing`, where no `Some`, whose value is taken, is a value under the bound)
     if kft === typeof(something)
-        ds = (default_method(something, Tuple{Nothing, Int}), default_method(something, Tuple{Int, Int}))
-        ms = matches(under_bound(st, atype)[3])
-        ms isa Vector && !isempty(ms) && all(mm -> (mm::Core.MethodMatch).method in ds, ms) || return nothing
+        none, any_ = default_method(something, Tuple{Nothing, Int}), default_method(something, Tuple{Int, Int})
+        R = Union{}
+        for x in argtypes[2:end]
+            ms = matches(under_bound(st, Tuple{kft, widenconst(x)})[3])
+            ms isa Vector && !isempty(ms) && all(mm -> (mm::Core.MethodMatch).method in (none, any_), ms) || return nothing
+            R = Union{R, CC.typesubtract(widenconst(x), Nothing, 0)}
+            any(mm -> mm.method === none, ms) || break
+        end
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        return done(Nothing <: a ? Union{CC.typesubtract(a, Nothing, 0), b} : a)
+        return done(R)
     end
+    length(argtypes) == 3 || return nothing
     if kft === typeof(!=)
         only_default(st, atype, default_method(!=, Tuple{Any, Any})) || return nothing
         ps = Any[(argtypes[2], argtypes[3])]

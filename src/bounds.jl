@@ -2253,6 +2253,19 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     return changed ? out : argtypes, nothing
 end
 
+# (what Julia's lowering writes for a closure and for `where`: Julia's alone)
+const BY_LOWERING = Any[typeof(Core._typeof_captured_variable), Type{TypeVar}, Type{UnionAll}]
+# ... and each value of a trait, at its box or typed by its set, at one under the trait (no stand-in stands under an intersection, traits T-200: as it is)
+function opened_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
+    k = call_level(st, atype)
+    k === nothing && return argtypes
+    of_trait(@nospecialize(T), key) = T isa Union ? Union{of_trait(T.a, Inside(key, 1)), of_trait(T.b, Inside(key, 2))} :
+        (X = is_box_type(T) ? T.parameters[1] : known_by_set(st, T) ? T : nothing; X === nothing || is_all(X) ? T : something(narrow_to!(st, key, X), T))
+    out = Any[a isa Const || a isa Core.TypeofVararg || (T = widenconst(a); S = of_trait(T, CallPlace(k, i)); S === T) ? a : S for (i, a) in enumerate(argtypes)]
+    all(i -> out[i] === argtypes[i], eachindex(out)) && (out = argtypes)
+    return something(first(abstract_args(st, out, atype)), out)
+end
+
 # A value known by a trait at the code's variables (`x::Tr{U}`, an item of a `Vector{Tr{U}}`) at a call of the module's own: some member,
 # read at a fresh stand-in under the trait, one for each place (two such values are of two types). (With no variable in its trait it is
 # read as every value known by its set.)
@@ -3386,6 +3399,11 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     if open
         mark!(st, sv, :residual)
         return other_owner_open_call(interp, st, sv, kft, fm, atype, argtypes, max_methods)
+    end
+    # (a value of a trait, read at its box or typed by its set, and one of an abstract type: some type's under it, for which a package may have a method)
+    if is_julias(fm) && !(kft in BY_LOWERING)
+        opened = opened_args(st, argtypes, atype)
+        opened === argtypes || return closed_over(CC.abstract_call(interp, CC.ArgInfo(nothing, opened), si, sv, max_methods), interp, st, sv, argtypes, opened)
     end
     # concrete types: an obligation on the owner's code, and on what it runs of the code it is given (`asks!`)
     mark!(st, sv, :obligation)
@@ -6241,12 +6259,13 @@ function trace(kind::Symbol, @nospecialize(x))
     (n <= 400 || n % 1000 == 0) && (println(stderr, "[", kind, " ", n, "] ", first(string(x), 400)); flush(stderr))
     return nothing
 end
-# a fault's text in the words of the method checked: a stand-in by the name of the variable it stands for
+# a fault's text in the words of the method checked: a stand-in by the name of the variable it stands for, one the check made by its bound
 function in_its_words(m::Method, s::String)
     for v in check_signature_of(m).vars
         v.standin isa Type && (s = replace(s, string(v.standin) => v.name))
     end
-    return s
+    occursin("Opaque_", s) && for (T, (S, _)) in TW._UNDER_OF; s = replace(s, string(T) => string("<:", S)); end
+    return replace(s, r"TraitWorld\.Opaque\{\d+\}" => "<:Any")
 end
 function show_refusal(io::IO, r::BoundsReport)
     print(io, "the check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
