@@ -3122,6 +3122,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :library, atype)
         return done(Union{Any[K.parameters[1] for K in Ks]...})
     end
+    # a function of no known signature taken as dynamic at one: it raises, or gives a value known by the signature (its box, or what its caller chose)
+    if kft === typeof(TW.default_dynamic) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa DataType &&
+       argtypes[2].val <: Core.Callable && widenconst(argtypes[3]) === Core.Callable
+        mark!(st, sv, :machinery)
+        row!(st, sv, :library, atype)
+        return done(argtypes[2].val)
+    end
     # a function given to a box of a `Callable`
     boxed = boxed_callable(st, kft, argtypes)
     boxed === nothing || return box_call(interp, st, sv, boxed..., atype, max_methods)

@@ -77,8 +77,6 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
         row!(st, sv, :builtin, atype)
         return CC.abstract_call(interp, CC.ArgInfo(nothing, f), CC.StmtInfo(true, false), sv, max_methods)
     end
-    # (a sum that a row states: no method is asked for, so none added later is asked about)
-    kft === typeof(sum) && by_declaration(interp, st, sv, atype, argtypes) !== nothing && return nothing
     r = by_items(interp, st, sv, kft, atype, argtypes, max_methods)
     r === nothing || return r
     st.sv = sv
@@ -167,8 +165,8 @@ end
 const FIX2 = Any[typeof(f) for f in (isequal, ==, !=, <, <=, >, >=, in, ∉, startswith, endswith)]
 function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any})
     # (`X[a, b]`: Base's method at any type gives a `Vector{X}`, of items that are each an `X`)
-    if kft === typeof(getindex) && nargs(argtypes) >= 2 && argtypes[2] isa Const && (X = argtypes[2].val; X isa Type && !Base.has_free_typevars(X))
-        return all(a -> !(a isa Core.TypeofVararg) && ask_below(st, widenconst(a), X), argtypes[3:end]) ? Vector{X} : nothing
+    if kft === typeof(getindex) && length(argtypes) >= 2 && !(argtypes[2] isa Core.TypeofVararg) && widenconst(argtypes[2]) <: Type && (X = target_of(argtypes[2])) !== Any && !Base.has_free_typevars(X)
+        return all(a -> ask_below(st, widenconst(Base.unwrapva(a)), X), argtypes[3:end]) ? Vector{X} : nothing
     end
     ts = Any[]
     for i in 2:length(argtypes)
