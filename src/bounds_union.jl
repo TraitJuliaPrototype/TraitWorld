@@ -74,7 +74,7 @@ end
 "The verdict of a method at one signature. (`first_only`: the reading ends at the first fault noted, which the whole reading may take back.)"
 function reading_at(cs::TW.CheckSignature; seconds::Real = 12, first_only::Bool = false)
     m = cs.method
-    FIRST_ONLY[] = first_only; ENDED[] = false; UNTIL[] = time() + seconds
+    UNION_READ[] = true; FIRST_ONLY[] = first_only; ENDED[] = false; UNTIL[] = time() + seconds
     v = try
         v = only(check_bounds(m.module; ms = Method[m], root = TW._package_root(m.module), at = cs, builds = false).verdicts)
         ENDED[] || return v
@@ -84,7 +84,7 @@ function reading_at(cs::TW.CheckSignature; seconds::Real = 12, first_only::Bool 
     finally
         # (the code of a reading that was ended holds no answers: nothing of it is kept)
         ENDED[] && reset!()
-        FIRST_ONLY[] = ENDED[] = false; UNTIL[] = Inf
+        UNION_READ[] = FIRST_ONLY[] = ENDED[] = false; UNTIL[] = Inf
     end
     return first_only ? v : reading_at(cs; seconds, first_only = true)
 end
@@ -148,13 +148,13 @@ function union_verdict(m::Method; open::Bool = true)
         x = popfirst!(work)
         x in seen && continue
         push!(seen, x)
-        verdict, fault, calls = get!(() -> read_alone(x), UNION_READ, x)
+        verdict, fault, calls = get!(() -> read_alone(x), READ_ALONE, x)
         verdict === :pass || return verdict, fault, x
         for (c, o) in calls; o && !open || push!(work, c); end
     end
     return :pass, nothing, m
 end
-const UNION_READ = IdDict{Method,Any}()
+const READ_ALONE = IdDict{Method,Any}()
 function read_alone(m::Method)
     calls = Tuple{Method,Bool}[]
     rows = Tuple{TW.CheckSignature,BoundsVerdict}[(cs, reading_at(something(at_unions(cs), cs))) for cs in check_signatures_of(m)]

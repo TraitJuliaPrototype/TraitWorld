@@ -481,6 +481,7 @@ frame_notes(st::State, sv) = get!(FrameNotes, st.notes, frame_key(sv))
 # (`union_reading`'s: a variable's stand-ins, two types of one union. An arm where one of them holds the other, `Vector{Any}` for a
 # `Vector{Union{S1, S2}}`, or both at one type, is no union: the first reading's.)
 const JOINED = IdDict{Any,Vector{Any}}()
+const UNION_READ = Ref(false)           # (such a reading is made)
 joined_as_one(sub::IdDict{Any,Any}) = !isempty(JOINED) && any(keys(sub)) do S
     haskey(JOINED, S) && any(R -> (X = sub[S]; Y = get(sub, R, R); X isa Type && Y isa Type && (X <: Y || Y <: X)), JOINED[S])
 end
@@ -5536,6 +5537,10 @@ function CC.abstract_eval_statement_expr(interp::BoundsInterp, e::Expr, sstate::
         T = ts[1]
         X = T isa Const ? T.val : (w = widenconst(T); w isa DataType && w.name === Type.body.name ? w.parameters[1] : nothing)
         ok = X isa DataType && !isstandin(st, X) && isconcretetype(X) && !(X <: Type)
+        # (a closure over a value of one of the union's types: it is of one of as many types)
+        if UNION_READ[] && !ok && (us = Base.uniontypes(widenconst(T)); length(us) > 1) && all(u -> u isa DataType && u.name === Type.body.name && u.parameters[1] isa DataType && isconcretetype(u.parameters[1]) && u.parameters[1] <: Function, us)
+            return CC.Future(CC.RTEffects(Union{Any[u.parameters[1] for u in us]...}, Any, CC.Effects()))
+        end
         ok || julia_frame(st, sv) || fault!(st, sv, :builtin, Core, Msg("a ", h, " of ", X === nothing ? widenconst(T) : X,
                                                  ": a type that holds a stand-in and is no known struct (default deny)"))
         r = @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
@@ -5646,6 +5651,7 @@ function narrow_ok(st::State, @nospecialize(oldtyp), @nospecialize(newtyp))
     us = Base.uniontypes(oldtyp)
     any(is_box_type, us) && return all(n -> n in us || any(u -> is_box_type(u) && ask_below(st, is_box_type(n) ? n.parameters[1] : n, u.parameters[1]), us),
                                        Base.uniontypes(newtyp))
+    UNION_READ[] && any(u -> isstandin(st, u), us) && return all(n -> n in us || any(u -> isstandin(st, u) && ask_below(st, n, bound_of(st, u)), us), Base.uniontypes(newtyp))
     TW._istrait_type(oldtyp) && return ask_below(st, newtyp, oldtyp)
     # a type that holds a stand-in, narrowed to a type within its generalization (`v isa Vector{Int}` at `Vector{S}`)
     return holds_standin(st, oldtyp) && !holds_standin(st, newtyp) && ask_below(st, newtyp, first(generalize(st, oldtyp)))
