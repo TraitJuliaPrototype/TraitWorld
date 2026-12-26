@@ -502,9 +502,6 @@ end
 _verdict_kind(@nospecialize(rt), @nospecialize(declared)) =
     rt <: declared ? :within : typeintersect(rt, declared) === Union{} ? :disjoint : :wider
 _verdict_rank(k::Symbol) = k === :within ? 0 : k === :wider ? 1 : k === :vacuous ? 2 : 3
-# the faults of a reading that make it raise: a call no method takes, a call or builtin that only raises at the open
-# value, a closed build's refusal, a test by dispatch that narrows no variable
-const _RAISE_KINDS = (:nomethod, :throws, :refusal, :dispatch, :needs_method)
 
 """
 Rule 10's judgement of results (traits §6.8), for meetings `(method, entry, meeting)`: the method's result where it meets
