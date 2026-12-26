@@ -6184,7 +6184,7 @@ function same_answer(@nospecialize(a), @nospecialize(b))
     return true
 end
 function check_signature_of(m::Method)
-    cs = TW._served_check_signature(m, TW.check_signature(m; counts = true))
+    cs = TW._served_check_signature(m, TW.check_signature(m))
     (cs.sig isa DataType && is_default(m)) || return cs
     # an operation's default body runs at a member, never at the box: read at a stand-in under the trait, and an argument
     # it states no type of at the operation's
@@ -6275,7 +6275,7 @@ function check_signatures_of(m::Method)
     u = Base.unwrap_unionall(k.sig)::DataType
     for skip in 0:n
         ix = Int[i for i in 1:n if i != skip]
-        cs = TW.check_signature(m; counts = true, sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
+        cs = TW.check_signature(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
         cs.sig === nothing && return TW.CheckSignature[cs]
         qs = (cs.sig::DataType).parameters
         l = length(ix)

@@ -517,7 +517,7 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
         e = _owed_at(e, s, world)
         esig, ert = e[1], e[2]
         names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
-        cs = names_var ? (try check_signature(m; sig = s, counts = true) catch; nothing end) : nothing
+        cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
         if cs === nothing || cs.sig === nothing
             out[i] = _judge_free(m, e, s, world, reach)
         else

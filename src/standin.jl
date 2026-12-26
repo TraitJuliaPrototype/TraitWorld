@@ -166,7 +166,7 @@ signature leaves open, or the open parameter of a trait at a place (an existenti
 `:trait` (bounded by a trait; read at its box), `:member` (bounded by a trait with a same-type operation; at a fresh
 `mutable struct <: X`, which the compiler reads as a member of `X`), `:open` (at `Opaque{k}`), `:under` (bounded by an abstract type that is
 no trait; at a fresh `mutable struct <: S`), `:contract` (a type with a contract, `IO`; read at the type),
-`:concrete`, `:count` (a vararg's length), `:place`.
+`:concrete`, `:place`.
 """
 mutable struct StandInVar
     k::Int
@@ -182,10 +182,8 @@ mutable struct _SigBuild
     overrides::Dict{Int,Any}
     unhandled::Vector{String}
     members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
-    counts::Bool        # (the bounds check) a number of elements stays open, as Julia writes it (`Vararg{T}`), and a variable under a trait
-                        # that stands inside a type is at a stand-in; else a number is read at one, a variable at its box (the present check)
 end
-_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true, counts::Bool = false) = _SigBuild(StandInVar[], 0, overrides, String[], members, counts)
+_SigBuild(overrides = Dict{Int,Any}(); members::Bool = true) = _SigBuild(StandInVar[], 0, overrides, String[], members)
 
 # Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
 # result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
@@ -224,7 +222,7 @@ end
 # the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands, traits T-200.)
 function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc); inside::Bool = true)
     o = get(b.overrides, vv.k, nothing)
-    if b.members && (b.counts && inside && !_is_all(Xc) && !_is_callable(Xc) || _same_type_trait(Xc))
+    if b.members && (inside && !_is_all(Xc) && !_is_callable(Xc) || _same_type_trait(Xc))
         S = o === nothing ? opaque_under(Xc, vv.k) : o
         if S !== nothing
             vv.kind = :member
@@ -273,7 +271,7 @@ function _close_trait!(b::_SigBuild, @nospecialize(X), label)
         elseif ub === Tuple
             # (`f::Callable`, a function kept before its signature is known: at a signature of its own, of one argument, as an
             # argument at `Tuple` is read; no call the code makes of it is at that one)
-            b.counts ? tuple_standin(_newvar!(b, "$(v.name) of $label", :open, Any).k) : Tuple{_newvar!(b, "$(v.name) of $label", :open, Any).standin}
+            tuple_standin(_newvar!(b, "$(v.name) of $label", :open, Any).k)
         else
             push!(b.unhandled, "parameter $(v.name) of $label bounded by $ub"); nothing
         end
@@ -308,7 +306,7 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         arms = Any[_check_arg!(b, t, label, depth + 1) for t in Base.uniontypes(p)]
         return any(x -> x === nothing, arms) ? nothing : Union{arms...}      # (an arm that cannot be formed: `b.unhandled` says why)
     end
-    if p isa UnionAll && b.counts && _counts(p)
+    if p isa UnionAll && _counts(p)
         # (the number of a tuple's elements stays open)
         q = _check_arg!(b, p.body, label, depth + 1)
         return q isa Type && Base.has_typevar(q, p.var) ? UnionAll(p.var, q) : q
@@ -338,7 +336,7 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         for q in p.parameters
             va = q isa Core.TypeofVararg
             va && (q = isdefined(q, :T) ? q.T : Any)
-            x = va && b.counts ? _check_elements!(b, q, label, depth + 1) : _check_arg!(b, q, label, depth + 1)
+            x = va ? _check_elements!(b, q, label, depth + 1) : _check_arg!(b, q, label, depth + 1)
             x === nothing && return nothing
             push!(ps, x)
         end
@@ -370,14 +368,14 @@ end
 opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
 parameter written bare, a trait's parameter left open); a fresh `mutable struct <: S` for a variable or an argument
 bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) as written, read at its contract;
-concrete types as written; a vararg as one value (`counts`: at any number of them, as each number of elements). A variable that only bounds others from above (`X` of `x::S where {X,
+concrete types as written; a vararg at any number of values, as each number of elements. A variable that only bounds others from above (`X` of `x::S where {X,
 S<:X}`) is read out of the signature: `S` is at `X`'s own bound. One that another argument fixes, with a variable below it
 (`v::Vector{X}, x::S`), is at the union of its own stand-in and that one's: `S` is one of the types under `X`, not `X`; so
 is a variable with a lower bound (`v::Vector{S}` with `S>:T`). `overrides` replaces the stand-in of the variable numbered `k` (a
 narrowed variable).
 """
-function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig, counts::Bool = false)
-    b = _SigBuild(overrides; counts)
+function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig)
+    b = _SigBuild(overrides)
     vars = TypeVar[]
     while sig isa UnionAll
         push!(vars, sig.var)
@@ -432,9 +430,9 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig, co
         !any(p -> p === v, ps) && any(w -> w.ub === v, vars) && !_limits_below(v, ps) && return
         ub = implied(v)
         failed && return
-        b.counts && ub isa Type && foreach(w -> Base.has_typevar(ub, w) && (ub = UnionAll(w, ub)), countvars)
+        ub isa Type && foreach(w -> Base.has_typevar(ub, w) && (ub = UnionAll(w, ub)), countvars)
         val = if v in countvars
-            b.counts ? v : _newvar!(b, v.name, :count, 1).standin
+            v
         elseif _istrait_type(ub)
             vv = _newvar!(b, v.name, :trait, ub)
             Xc = _close_trait!(b, ub, string(v.name))
@@ -494,10 +492,10 @@ function check_signature(m::Method; overrides = Dict{Int,Any}(), sig = m.sig, co
             p = isdefined(p, :T) ? p.T : Any
             label *= " (vararg)"
         end
-        q = va && b.counts ? _check_elements!(b, p, label) : _check_arg!(b, p, label)
+        q = va ? _check_elements!(b, p, label) : _check_arg!(b, p, label)
         q === nothing && return CheckSignature(m, nothing, b.vars, b.unhandled)
         # (a variable that counts is open in each argument apart)
-        b.counts && q isa Type && foreach(v -> Base.has_typevar(q, v) && (q = UnionAll(v, q)), countvars)
+        q isa Type && foreach(v -> Base.has_typevar(q, v) && (q = UnionAll(v, q)), countvars)
         push!(out, q)
     end
     S = try Tuple{out...} catch; push!(b.unhandled, "the tuple"); nothing end

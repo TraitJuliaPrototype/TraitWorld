@@ -286,7 +286,7 @@ function read_calls(ms::IdSet{Method})
             m in ms && (out[(m, pc)] = l | get(out, (m, pc), false))
         end
     end
-    return sort!(Any[(m, pc, l) for ((m, pc), l) in out]; by = x -> (string(x[1].file), line_of(x[1], x[2])))
+    return sort!(Any[(m, pc, l) for ((m, pc), l) in out]; by = x -> (string(x[1].file), line_of(x[1], x[2]), x[2]))
 end
 read_place((m, pc, l)) = string(m.name, " (", basename(string(m.file)), ":", line_of(m, pc), l ? "; it calls what some type has no method for)" : ")")
 function show_reads(io::IO, xs)

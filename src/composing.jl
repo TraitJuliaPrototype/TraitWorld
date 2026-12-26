@@ -156,7 +156,7 @@ function _residual_items!(items, pm::Method, root::Module, world::UInt)
             own |= _names_own_type(v, root)
         end
         own || continue
-        cs = check_signature(entry; overrides, counts = true)
+        cs = check_signature(entry; overrides)
         cs.sig === nothing && continue
         any(it -> it[2] === entry && it[3].sig == cs.sig, items) && continue
         push!(items, (string("the method ", _callform(pm.sig), " (", basename(string(pm.file)), ":", pm.line, ")"), entry, cs,

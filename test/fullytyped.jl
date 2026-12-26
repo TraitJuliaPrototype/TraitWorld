@@ -350,6 +350,7 @@ end
 # typed by its declared result, and the code after it is checked; a program's check takes the call as raising
 module UnmetUse
 using TraitWorld
+public Unmet, unmetval, unmet_use, unmet_ok
 @trait Unmet begin
     unmetval(x::Unmet)::Float64
 end
@@ -359,6 +360,7 @@ unmet_ok(x::Unmet) = unmetval(x) + 1.0
 end
 @testset "a package's check at a trait with no member" begin
     r = check_fully_typed(UnmetUse)
-    @test !isfullytyped(r) && !occursin("unmet_ok", sprint(show, MIME"text/plain"(), r)) && occursin("unmet_use", sprint(show, MIME"text/plain"(), r))
+    verdict(f) = only(v.verdict for v in r.check.verdicts if v.method === only(methods(f)))
+    @test verdict(UnmetUse.unmet_use) === :refused && verdict(UnmetUse.unmet_ok) === :pass
     @test isfullytyped(fully_typed(UnmetUse.unmet_use, (Dynamic{UnmetUse.Unmet},)))
 end
