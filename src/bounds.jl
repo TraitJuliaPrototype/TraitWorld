@@ -683,7 +683,41 @@ struct Inside; of::Any; at::Any; end
 # number of a tuple's elements stays open, as an entry's does.
 # (A fresh stand-in's number is its place's, in every world of the process: what a check asked at it holds for the next.)
 const NUMBERS = Dict{Tuple{Any,Any},Int}()
-fresh_number(key, @nospecialize(T)) = get!(TW._fresh_number, NUMBERS, (key, T))
+fresh_number(key, @nospecialize(T)) = get!(() -> (n = TW._fresh_number(); LEVELS[n] = levels_of(key); n), NUMBERS, (key, T))
+# **The stand-ins of a call's abstract places are named by the place and a level, not by the call** (finding 1090): the level is the least that no
+# stand-in of the call has, in its types or in their bounds. So they are other types than any the call gives beside them, which is all that
+# the code called can tell; and a recursion that passes one of them on, `f(b, n.next)` in `f(a, b)`, comes to a call it is in. Named by the call,
+# whose types hold the last one, each turn had one of its own, and the inference ended only where a stored answer stood on its way.
+# A stand-in narrowed, or made inside another's type, has the levels of the ones it is made from: two variables narrowed stay two.
+struct CallPlace; level::Int; i::Int; end
+const LEVELS = Dict{Int,BitSet}()            # a fresh stand-in's number => its levels
+const LEVEL_LIMIT = 40                       # (past it each turn makes a type around the last: no answer)
+levels_of(x::CallPlace) = BitSet(x.level)
+levels_of(x::Inside) = levels_of(x.of)
+levels_of(@nospecialize(T)) = (out = BitSet(); T isa Type && standins_levels!(out, T, 0); out)
+function standins_levels!(out::BitSet, @nospecialize(T), d::Int)
+    (d > CUT || Base.isvarargtype(T) && !isdefined(T, :T)) && return
+    Base.isvarargtype(T) && return standins_levels!(out, T.T, d + 1)
+    T isa Union && (standins_levels!(out, T.a, d + 1); return standins_levels!(out, T.b, d + 1))
+    T isa UnionAll && (standins_levels!(out, T.var.ub, d + 1); return standins_levels!(out, T.body, d + 1))
+    T isa DataType || return
+    n = TW.standin_id(T)
+    n == 0 || union!(out, get(LEVELS, n, BitSet()))
+    foreach(p -> standins_levels!(out, p, d + 1), T.parameters)
+end
+# (`nothing`: past the limit)
+function call_level(st::State, @nospecialize(atype))
+    out, seen, work = BitSet(), IdSet{Any}(), Any[atype]
+    while !isempty(work)
+        x = pop!(work)
+        standins_levels!(out, x, 0)
+        Ss = IdSet{Any}(); trip_collect!(st, x, Ss)
+        for S in Ss; S in seen || (push!(seen, S); haskey(st.bound, S) && push!(work, st.bound[S])); end
+    end
+    k = 1
+    while k in out; k += 1; end
+    return k > LEVEL_LIMIT ? nothing : k
+end
 function narrow_to!(st::State, @nospecialize(S), @nospecialize(I); family::Bool = true)
     I === Union{} && return Union{}
     isconcretetype(I) && return I
@@ -2206,7 +2240,7 @@ function abstract_place(st::State, @nospecialize(T), key)
     u = Base.unwrap_unionall(T)
     if T isa UnionAll && u isa DataType && !isabstracttype(u) && u.name !== Tuple.name && u.name !== Type.body.name
         types_alone(T) || return T
-        X = narrow_to!(st, (:place, key), T)
+        X = narrow_to!(st, key, T)
         return X === nothing ? T : X
     end
     if T === Any
@@ -2217,11 +2251,13 @@ function abstract_place(st::State, @nospecialize(T), key)
         end
     end
     representable(T) || return nothing
-    return narrow_to!(st, (:place, key), T)
+    return narrow_to!(st, key, T)
 end
 function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     out = copy(argtypes)
     changed = false
+    k = call_level(st, atype)
+    k === nothing && return nothing, atype
     for i in 2:length(argtypes)
         a = argtypes[i]
         a isa Const && continue
@@ -2229,7 +2265,7 @@ function abstract_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         T = va ? Base.unwrapva(a) : widenconst(a)
         (isconcretetype(T) || names_a_type(T)) && continue
         (known_by_set(st, T) || is_box_type(T)) && continue
-        X = va ? abstract_rest(st, a, Inside(atype, i)) : abstract_place(st, T, Inside(atype, i))
+        X = va ? abstract_rest(st, a, CallPlace(k, i)) : abstract_place(st, T, CallPlace(k, i))
         X === nothing && return nothing, T
         (X === T || X === a) && continue
         out[i] = X
@@ -2264,7 +2300,8 @@ function members_args(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         (T isa DataType && isabstracttype(T) && TW._istrait_type(T) && T.name !== ALL_NAME) || continue
         kept = at_kept(st, atype, i)
         (kept || holds_standin(st, T)) || continue
-        X = kept ? Core.Dynamic{T} : narrow_to!(st, (:place, (atype, i)), T)
+        k = call_level(st, atype)
+        X = kept ? Core.Dynamic{T} : k === nothing ? nothing : narrow_to!(st, CallPlace(k, i), T)
         X === nothing && continue
         out === argtypes && (out = copy(argtypes))
         out[i] = X
@@ -2289,7 +2326,8 @@ function settled_args(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @
             fault!(st, sv, :dispatch, fm, Msg("left to dispatch at the module's own function: ", atype, " (a method takes a part of ", T, ")"))
             return nothing
         end
-        X = abstract_place(st, T, Inside(atype, i))
+        k = call_level(st, atype)
+        X = k === nothing ? nothing : abstract_place(st, T, CallPlace(k, i))
         X === nothing && (fault!(st, sv, :notyet, fm, Msg("not yet: an own call at an abstract argument no stand-in stands under: ", T)); return nothing)
         X === T && continue
         out === argtypes && (out = copy(argtypes))
@@ -2328,7 +2366,8 @@ function boxes_opened(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @
             (ask_below(st, of(X), P) || ask_below(st, of(D), P)) && continue
             out === argtypes && (out = copy(argtypes))
             out[i] === argtypes[i] || continue
-            S = narrow_to!(st, (:place, (atype, i)), X)
+            k = call_level(st, atype)
+            S = k === nothing ? nothing : narrow_to!(st, CallPlace(k, i), X)
             if S === nothing
                 fault!(st, sv, :notyet, fm, Msg("not yet: a member of ", X, " at a method that takes some of them, ", m.sig))
                 return argtypes
@@ -2927,7 +2966,8 @@ function open_wrappers(st::State, argtypes::Vector{Any}, @nospecialize(atype))
         a isa Core.TypeofVararg && continue
         X = wrapped_bound(widenconst(a))
         X === nothing && continue
-        S = narrow_to!(st, (:wrapped, atype, i), X)
+        k = call_level(st, atype)
+        S = k === nothing ? nothing : narrow_to!(st, CallPlace(k, i), X)
         S === nothing && continue
         st.bound[S] = supertype(S)
         out === argtypes && (out = copy(argtypes))
