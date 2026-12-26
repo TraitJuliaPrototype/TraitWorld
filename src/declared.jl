@@ -926,24 +926,93 @@ function _rule10_after_definition(m::Method)
     return nothing
 end
 
+# --- a result written on a definition with default arguments or keywords -----------------------------------------------
+
+# Such a definition makes several methods, and the result written is kept on the one that holds the body: the method with every argument or,
+# with keywords, a function `#f#n` of the keywords and the arguments. The code of the others ends in a call of it. This is the method of the
+# same definition that `m`'s code calls; `nothing` where `m` holds its body.
+function _defined_by(m::Method)
+    isdefined(m, :source) || return nothing
+    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
+    x = length(code) >= 2 ? code[end-1] : nothing
+    x isa Expr && x.head === :call || return nothing
+    function value(@nospecialize(f))
+        f isa Core.SSAValue && (f = code[f.id])
+        f isa GlobalRef && isdefinedglobal(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+        return f isa QuoteNode ? f.value : f
+    end
+    f = value(x.args[1])
+    f === Core._apply_iterate && (f = value(x.args[3]))      # (a vararg passed on)
+    if f == Core.SlotNumber(1) || f == Core.Argument(1)      # (a default argument's: it calls its own function at more arguments)
+        n = Int(m.nargs)
+        F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
+        for x in _methods_of_type(Base.rewrap_unionall(F, m.sig))
+            (x.file === m.file && x.line == m.line && x.module === m.module && x.nargs > n) || continue
+            ps = (Base.unwrap_unionall(x.sig)::DataType).parameters
+            Base.rewrap_unionall(Tuple{ps[1:n]...}, x.sig) == m.sig && return x
+        end
+        return nothing
+    end
+    (f isa Function && count(==('#'), string(typeof(f).name.name)) >= 2) || return nothing      # (a name lowering made)
+    ms = filter(x -> !_is_forwarder(x), collect(Method, methods(f)))
+    return length(ms) == 1 ? ms[1] : nothing
+end
+_methods_of_type(@nospecialize(F)) =
+    Method[(x::Core.MethodMatch).method for x in something(Base._methods_by_ftype(Tuple{F, Vararg{Any}}, -1, Base.get_world_counter()), Any[])]
+
+# The result written on `m`'s definition and the types of its keywords, `NamedTuple{names, Tuple{types…}}`, in `m`'s variables; `nothing`
+# where none is written, or it names a variable `m`'s arguments leave open
+function _stated(m::Method)
+    isdefined(m, :declared_result) && (rt = m.declared_result; rt isa Type || rt isa TypeVar) && return (rt, nothing)
+    b = _defined_by(m)
+    b === nothing && return nothing
+    r = _stated(b)
+    r === nothing && return nothing
+    rt, kw = r
+    ps = (Base.unwrap_unionall(b.sig)::DataType).parameters
+    if ps[1] !== (Base.unwrap_unionall(m.sig)::DataType).parameters[1]      # (`#f#n(keywords…, f, arguments…)`)
+        n = Int(b.nargs) - 1 - Int(m.nargs)
+        names = Base.method_argnames(b)[2:1+n]
+        rest = n > 0 && (P = Base.unwrap_unionall(ps[1+n]); P isa DataType && P.name === Base.unwrap_unionall(Base.Pairs).name)      # `k...`: any name
+        kw = n == 0 || rest ? nothing : NamedTuple{(names...,), Tuple{ps[2:1+n]...}}
+    end
+    b.sig isa UnionAll || return (rt, kw)
+    from, to = _vars_of(b.sig), _vars_of(m.sig)
+    at = Any[(i = findfirst(w -> w.name === v.name, to); i === nothing ? v : to[i]) for v in from]
+    in_ms(@nospecialize(t)) = GC.@preserve at ccall(:jl_instantiate_type_in_env, Any, (Any, Any, Ptr{Any}), t, b.sig, at)
+    open(@nospecialize(t)) = any(v -> !any(w -> w === v, to), _free_vars(t))
+    rt = in_ms(rt)
+    open(rt) && return nothing
+    kw === nothing || (kw = in_ms(kw); open(kw) && (kw = nothing))
+    return (rt, kw)
+end
+function _vars_of(@nospecialize(sig))
+    vs = TypeVar[]
+    while sig isa UnionAll
+        push!(vs, sig.var)
+        sig = sig.body
+    end
+    return vs
+end
+
 # The implicit form (rule 5): in a module in a fully typed mode, a method of the module's own exported or `public`
 # function written with its result declares its signature, where no declared signature contains it
 function _implicit_declaration!(m::Method)
     _method_mode(m) == 0 && return nothing
-    isdefined(m, :declared_result) || return nothing
-    rt = m.declared_result
-    (rt isa Type || rt isa TypeVar) || return nothing
     u = Base.unwrap_unionall(m.sig)
     (u isa DataType && !isempty(u.parameters)) || return nothing
     F = u.parameters[1]
     f = _callee_object(F)
-    (f !== nothing && _callee_module(f) === m.module) || return nothing
+    (f isa Union{Function,Type} && _callee_module(f) === m.module) || return nothing      # (a callable value has no name to be public by)
     f isa Type && !(Base.unwrap_unionall(f) isa DataType) && return nothing      # a union has no name to be public by
     nm = nameof(f)
     Base.ispublic(m.module, nm) || return nothing
     for e in _entries(f)
         m.sig <: (e::Core.SimpleVector)[1] && return nothing
     end
+    r = _stated(m)
+    r === nothing && return nothing
+    rt, kw = r
     # rule 6 at the definition, a cheap rule (traits §14.2, §14.3): a declared type is built from concrete types, traits,
     # types with a contract and variables; in `@enforce_fully_typed` the method does not exist, in warn mode the module's
     # report names it
@@ -958,8 +1027,8 @@ function _implicit_declaration!(m::Method)
         end
         return nothing
     end
-    _check_nesting(f, m.sig, rt, nothing)
-    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, nothing, m.module, m.file, Int(m.line)))
+    _check_nesting(f, m.sig, rt, kw)
+    ccall(:jl_declare_signature, Cvoid, (Any, Any), f, Core.svec(m.sig, rt, kw, m.module, m.file, Int(m.line)))
     _note_declared!(f)
     return nothing
 end

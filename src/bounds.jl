@@ -4385,9 +4385,12 @@ end
 names_only(@nospecialize(kft)) = kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && X <: Exception && is_julias(X.name.module))
 function first_given(st::State, @nospecialize(kft), argtypes::Vector{Any})
     names_only(kft) && return nothing
-    for a in argtypes[2:end]
+    kw = widenconst(argtypes[1]) === typeof(Core.kwcall)
+    for i in 2:length(argtypes)
+        a = argtypes[i]
         a isa Core.TypeofVararg && (a = Base.unwrapva(a))
         g = given_code(st, widenconst(a))
+        kw && i == 3 && (g = filter(x -> x !== kft, g))      # (the function called with keywords)
         isempty(g) || return g[1]
     end
     if kft isa DataType && is_julias(kft.name.module)
@@ -6229,40 +6232,19 @@ function _keywords(km::Method)
     m = positional_method(km)
     m === nothing && return nothing
     npos = length((Base.unwrap_unionall(m.sig)::DataType).parameters) - 1
-    b = body_method(m)
-    if b === nothing
-        # (a method of a default positional argument: it passes the keywords on to the method written, which states them)
-        F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
-        for mm in something(matches(lookup(Base.rewrap_unionall(Tuple{F, Vararg{Any}}, m.sig), 1000, Base.get_world_counter())), Any[])
-            x = (mm::Core.MethodMatch).method
-            (x.file === m.file && x.line == m.line && x !== m && x.nargs > m.nargs && x.module === m.module) || continue
-            b = body_method(x)
-            b === nothing || (m = x; break)
-        end
-        b === nothing && return nothing
+    F = (Base.unwrap_unionall(m.sig)::DataType).parameters[1]
+    b = TW._defined_by(m)
+    # (a method of a default positional argument: it passes the keywords on to the method written, which states them)
+    while b !== nothing && (Base.unwrap_unionall(b.sig)::DataType).parameters[1] == F
+        m, b = b, TW._defined_by(b)
     end
+    b === nothing && return nothing
     ps = (Base.unwrap_unionall(b.sig)::DataType).parameters
     full = length((Base.unwrap_unionall(m.sig)::DataType).parameters) - 1
     n = length(ps) - 2 - full
     n >= 0 || return nothing
     slurps = any(x -> endswith(string(x), "..."), Base.kwarg_decl(m))
     return Keywords(Base.method_argnames(b)[2:1+n], Base.rewrap_unionall(Tuple{ps[2+n], ps[2:1+n]..., ps[3+n:2+n+npos]...}, b.sig), slurps)
-end
-# the method of a method's body, which takes its keywords as arguments: the callee of the last call of its code
-function body_method(m::Method)
-    code = (Base.uncompressed_ast(m)::Core.CodeInfo).code
-    x = length(code) >= 2 ? code[end-1] : nothing
-    x isa Expr && x.head === :call || return nothing
-    function value(f)
-        f isa Core.SSAValue && (f = code[f.id])
-        f isa GlobalRef && isdefinedglobal(f.mod, f.name) && (f = getglobal(f.mod, f.name))
-        return f isa QuoteNode ? f.value : f
-    end
-    f = value(x.args[1])
-    f === Core._apply_iterate && (f = value(x.args[3]))      # (a vararg passed on)
-    (f isa Function && count(==('#'), string(typeof(f).name.name)) >= 2) || return nothing      # (a name lowering made)
-    ms = filter(x -> !is_forwarder(x), collect(Method, methods(f)))
-    return length(ms) == 1 ? ms[1] : nothing
 end
 # the signatures an entry is read at
 function check_signatures_of(m::Method)
@@ -7034,7 +7016,12 @@ function surface_faults(M::Module, r::BoundsReport)
     named(v) = (Base.unwrap_unionall(v.sig)::DataType).parameters[1].parameters[1]
     constructs(m) = haskey(vs, m) && all(v -> v.sig !== nothing && v.rt <: named(v), vs[m])
     return first(TW._surface_faults(M; own = true, constructs) do m
-        haskey(vs, m) && vs[m][1].sig !== nothing ? (first(check_signatures_of(m)), vs[m][1].rt) : nothing
+        x = haskey(vs, m) && vs[m][1].sig !== nothing ? m : nothing
+        if x !== nothing && vs[m][1].rt === Union{} && !isempty(Base.kwarg_decl(m))      # (a keyword without a default: only the call that gives it returns)
+            i = findfirst(k -> is_kwcall(k) && positional_method(k) === m, collect(Method, keys(vs)))
+            i === nothing || (x = collect(Method, keys(vs))[i])
+        end
+        x === nothing || vs[x][1].sig === nothing ? nothing : (first(check_signatures_of(x)), vs[x][1].rt)
     end)
 end
 

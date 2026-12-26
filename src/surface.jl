@@ -22,7 +22,7 @@ end
 
 What [`check_fully_typed`](@ref) returns: the module, its fully typed mode (`:off`, `:warn`, `:enforce`), the faults of
 its surface (rules 5, 6, 8, 12), each entry checked at its check signature (rule 7, `MethodCheck`), and the methods
-exempt from rule 5 (Julia's untyped default constructors, checked at their callers).
+exempt from rule 5 (Julia's untyped default constructors, checked at their callers; a method whose result is what a function given to it returns).
 """
 struct FullyTypedModuleReport
     mod::Module
@@ -186,7 +186,7 @@ function _signature_not_rule6(@nospecialize(sig))
     return bad
 end
 
-_written_result(m::Method) = isdefined(m, :declared_result) && (m.declared_result isa Type || m.declared_result isa TypeVar)
+_written_result(m::Method) = _stated(m) !== nothing
 
 # --- rule 5: each public method in a declared signature; the fix-it ------------------------------------------------------
 
@@ -203,11 +203,15 @@ function _declared_by(m::Method, @nospecialize(f))
     return nothing
 end
 
+# A result that is what a function given to the method returns, `f::Callable{A, R}`'s `R` under no bound: no call binds `R` (traits §9), so no
+# result can be written that names it. The argument states it: such a method needs none
+const _BY_ITS_ARGUMENT = "the result is what a function given as an argument returns, a variable no call binds (traits §9)"
+
 """
     DeclarationProposal
 
 The fix-it's proposal for a method with no declared signature (rule 5): the declaration in the implicit form
-`f(…)::R where {…}` to write on the method (`text`), or why it proposes none (`refused`); a note where the result is
+`(f(…)::R) where {…}` to write on the method (`text`), or why it proposes none (`refused`); a note where the result is
 narrower than the author may want to promise. Never applied: a declaration is a promise, fixed once made.
 """
 struct DeclarationProposal
@@ -247,7 +251,7 @@ function propose_declaration(m::Method; found = nothing)
     isconcretetype(rt) || is_declared_type(rt) || return DeclarationProposal(m, "", string("the result at the check signature, ", _tstr(rt),
         ", is an abstract type that is no trait: bound the variable by a trait, or narrow the method"), "")
     text, note = _declaration_text(m, cs, rt)
-    isempty(text) && return DeclarationProposal(m, "", "the result is what a function given as an argument returns, a variable no call binds (traits §9)", "")
+    isempty(text) && return DeclarationProposal(m, "", _BY_ITS_ARGUMENT, "")
     return DeclarationProposal(m, text, "", note)
 end
 
@@ -308,6 +312,13 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
         k = findfirst(v -> v.name == "arg $(i - 1)" || v.name == "arg $(i - 1) (vararg)", cs.vars)
         if p === Any && k !== nothing && haskey(named, cs.vars[k])
             p = named[cs.vars[k]]
+        elseif p isa UnionAll       # (a family written bare, `x::Holder`, whose parameter the result names)
+            vs = _vars_of(p); p = Base.unwrap_unionall(p)
+            for v in reverse(vs)
+                k = findfirst(x -> x.name == string(v.name, " of arg ", i - 1), cs.vars)
+                w = k === nothing ? nothing : get(named, cs.vars[k], nothing)
+                p = w === nothing ? UnionAll(v, p) : UnionAll(v, p){w}
+            end
         end
         t = p === Any ? "" : string("::", ts(p))
         push!(args, string(nm == "#unused#" ? "" : nm, t, va ? "..." : ""))
@@ -315,14 +326,15 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     f = _function_of_method(m)
     fname = f isa Function ? string(nameof(f)) : ts(f)
     allvars = vcat(wvars, implicit)
-    wh = isempty(allvars) ? "" : string(" where {", join([_written_var(v, ts) for v in allvars], ", "), "}")
-    text = string(fname, "(", join(args, ", "), ")::", ts(R), wh)
+    text = string(fname, "(", join(args, ", "), ")::", ts(R))
+    # (in brackets: without them a definition in the short form, `f(x)::R where {T} = …`, has the result `R where {T}`)
+    isempty(allvars) || (text = string("(", text, ") where {", join([_written_var(v, ts) for v in allvars], ", "), "}"))
     note = ""
     if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under, :member), cs.vars)
         note = string("the result, ", ts(R), ", names none of the method's variables: a concrete type promised for every one")
     end
     !isempty(Base.kwarg_decl(m)) &&
-        (note = string(note, isempty(note) ? "" : "; ", "the keywords are not written: declare them with the method's"))
+        (note = string(note, isempty(note) ? "" : "; ", "beside the method's keywords, left out here"))
     return text, note
 end
 
@@ -425,8 +437,10 @@ function _surface_faults(found, M::Module; own::Bool = false, constructs = Retur
         if by === nothing
             why = String[]
             _written_result(m) || push!(why, "its result is not written")
-            append!(why, _signature_not_rule6(m.sig))
-            p = propose_declaration(m; found = found(m))
+            bad = _signature_not_rule6(m.sig)
+            append!(why, bad)
+            p = isempty(bad) ? propose_declaration(m; found = found(m)) : DeclarationProposal(m, "", "its signature is no declaration's (rule 6)", "")
+            p.refused == _BY_ITS_ARGUMENT && (push!(exempt, string(_callform(m.sig), " at ", _where(m))); continue)
             fix = isempty(p.text) ? string("no proposal: ", p.refused) :
                   string("write `", p.text, "` (proposed, not applied", isempty(p.note) ? "" : string("; ", p.note), ")")
             push!(faults, SurfaceFault(5, _callform(m.sig), string("no declared signature contains it: ", join(why, "; ")), fix, m.file, Int(m.line)))
