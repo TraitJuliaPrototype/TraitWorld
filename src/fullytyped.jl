@@ -81,6 +81,7 @@ struct FullyTypedReport
     by_name::Vector{Any}      # the exceptions the program prints by type and message, each with the call in its `showerror` that is refused
     raising::Vector{Any}      # the calls of the program's own code that can only raise, each a `RaisingCall`
     evaluates::Vector{RuntimeSite}   # the calls that evaluate code at run time: assumed to make no member the program does not name
+    given::Vector{Any}        # the calls of the checked packages' code it reaches whose types their check read from Julia's code (`Bounds.read_calls`)
 end
 
 """
@@ -117,6 +118,9 @@ in a session either (traits §14).
 """
 isfullytyped(r::FullyTypedReport; session::Bool = false) =
     _resolved(r) && isempty(r.raising) && (!session || isempty(r.session_sites))
+_methods_of(codes) = IdSet{Method}(CC.get_ci_mi(ci).def for ci in codes if CC.get_ci_mi(ci).def isa Method)
+"What a pass rests on, in a line: the calls whose types a checked package's check read from Julia's code, which declares nothing there."
+_given(r::FullyTypedReport) = (n = length(r.given); n == 0 ? "" : string(", given ", n, n == 1 ? " call" : " calls", " read from Julia's code"))
 # (what a method's own mode asks: a call that can only raise raises there, as in any session)
 _resolved(r::FullyTypedReport) = isempty(r.sites) && isempty(r.nomethods)
 
@@ -186,13 +190,14 @@ function fully_typed_by_type(@nospecialize(sig); world::Union{Nothing,UInt} = no
     end
     got === nothing && return FullyTypedReport(sig, q.sites, q.result, q.result_cause, q.complete, RuntimeSite[], RuntimeSite[],
                                                String[], q.unread, NoMethodSite[], package, NoMethodSite[], NoMethodSite[], String[],
-                                               _causes_unread(q.sites), Any[], Any[], RuntimeSite[])
+                                               _causes_unread(q.sites), Any[], Any[], RuntimeSite[], Any[])
     sites, used, refusals, nm, asserted, pirates = got[1:6]
     # the session's run-time sites that no refusal of the build names: a build resolves them (traits §14)
     session = RuntimeSite[q.sites[k] for k in eachindex(q.sites) if !(k in used)]
     # the verdict is the build's own check, whole; the query's sites and causes are cut where it stopped (open issue 259)
     return FullyTypedReport(sig, sites, q.result, q.result_cause, q.complete, session, pirates, refusals, q.unread,
-                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10], package ? RuntimeSite[] : _evaluating_sites(got[7]))
+                            nm[1], package, nm[2], nm[3], asserted, got[9], Any[(x[1], x[3]) for x in _BY_NAME], got[10], package ? RuntimeSite[] : _evaluating_sites(got[7]),
+                            package ? Any[] : Bounds.read_calls(_methods_of(got[7])))
 end
 
 # The compiler, run in the world where Julia's image ends: its code is in that image, and no package ends it there. In the
@@ -1471,7 +1476,8 @@ end
 
 function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
     if isfullytyped(r)
-        print(io, "fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
+        print(io, "fully typed", _given(r), ": ", _callform(r.sig), r.package ? " (a package's check)" : "")
+        Bounds.show_reads(io, r.given)
     else
         print(io, "not fully typed: ", _callform(r.sig), r.package ? " (a package's check)" : "")
         isempty(r.sites) || print(io, "\n  ", _refused_count(r), ":")
@@ -1588,7 +1594,7 @@ function _show_nomethods(io::IO, xs::Vector{NoMethodSite}, what::String)
     m > 12 && print(io, "\n  … ", m - 12, " more")
 end
 Base.show(io::IO, r::FullyTypedReport) =
-    print(io, isfullytyped(r) ? "FullyTypedReport(fully typed" : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
+    print(io, isfullytyped(r) ? string("FullyTypedReport(fully typed", _given(r)) : "FullyTypedReport($(length(r.sites)) run-time sites, $(length(r.nomethods)) no method refused",
           isempty(r.raising) ? "" : ", $(length(r.raising)) can only raise",
           isempty(r.nomethods_reported) ? "" : ", $(length(r.nomethods_reported)) reported",
           isempty(r.nomethods_elsewhere) ? "" : ", $(length(r.nomethods_elsewhere)) counted elsewhere", ")")

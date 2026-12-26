@@ -1,5 +1,5 @@
 # A fully typed module's surface rules as a report (the design of fully typed packages, rules 5, 6, 8, 12, with rule 7
-# at each entry; its implementation plan §3.5, stage FT-2). `check_fully_typed(M)` gathers them and refuses nothing:
+# at each entry; its implementation plan §3.5, stage FT-2). `_present_check(M)` gathers them and refuses nothing:
 # the modes act on them at FT-4. The fix-it for rule 5 proposes declarations; it never applies one.
 
 """
@@ -18,13 +18,13 @@ struct SurfaceFault
 end
 
 """
-    FullyTypedModuleReport
+    _PresentReport
 
 What [`check_fully_typed`](@ref) returns: the module, its fully typed mode (`:off`, `:warn`, `:enforce`), the faults of
 its surface (rules 5, 6, 8, 12), each entry checked at its check signature (rule 7, `MethodCheck`), and the methods
 exempt from rule 5 (Julia's untyped default constructors, checked at their callers; a method whose result is what a function given to it returns).
 """
-struct FullyTypedModuleReport
+struct _PresentReport
     mod::Module
     mode::Symbol
     faults::Vector{SurfaceFault}
@@ -33,7 +33,7 @@ struct FullyTypedModuleReport
 end
 
 "Whether the module's surface keeps rules 5, 6, 8 and 12, and every entry is fully typed at its check signature."
-isfullytyped(r::FullyTypedModuleReport) = isempty(r.faults) && all(isfullytyped, r.methods)
+isfullytyped(r::_PresentReport) = isempty(r.faults) && all(isfullytyped, r.methods)
 
 # --- the module's functions, types and methods ------------------------------------------------------------------------
 
@@ -476,7 +476,7 @@ function _surface_faults(found, M::Module; own::Bool = false, constructs = Retur
 end
 
 """
-    check_fully_typed(M::Module; methods = true) -> FullyTypedModuleReport
+    _present_check(M::Module; methods = true) -> _PresentReport
 
 The rules of a fully typed module, as a report: it refuses nothing. For any module, a plain one too.
 - **Rule 5:** each method of a function or type the package owns and exports or declares `public` lies in a declared
@@ -490,7 +490,7 @@ The rules of a fully typed module, as a report: it refuses nothing. For any modu
 - **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
 - **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
 """
-function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false,
+function _present_check(M::Module; methods::Bool = true, own::Bool = false, strict_base::Bool = false,
                            residuals::Union{Nothing,Vector{Any}} = nothing, rule10::Union{Nothing,Vector{Method}} = nothing,
                            reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
     faults = SurfaceFault[]
@@ -524,16 +524,16 @@ function check_fully_typed(M::Module; methods::Bool = true, own::Bool = false, s
     append!(faults, fs)
     _WALK_INTERP[] = nothing      # the walk's code at the stand-ins goes with the check
     methods && _drop_standin_code!()   # and any code at a stand-in a reading left in Julia's caches (traits §14.1; T-194)
-    return FullyTypedModuleReport(M, mode, faults, checks, exempt)
+    return _PresentReport(M, mode, faults, checks, exempt)
 end
 
 function _show_surface_fault(io::IO, f::SurfaceFault)
     print(io, "\n  rule ", f.rule, ": ", f.what, f.line > 0 ? string(" (", basename(string(f.file)), ":", f.line, ")") : "", ": ", f.why)
     isempty(f.fix) || print(io, "\n      ", f.fix)
 end
-function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedModuleReport)
+function Base.show(io::IO, ::MIME"text/plain", r::_PresentReport)
     nm = count(c -> !isfullytyped(c), r.methods)
-    print(io, "check_fully_typed(", r.mod, "), mode ", r.mode, ": ", length(r.faults), " surface fault",
+    print(io, "_present_check(", r.mod, "), mode ", r.mode, ": ", length(r.faults), " surface fault",
           length(r.faults) == 1 ? "" : "s", "; ", length(r.methods), " entr", length(r.methods) == 1 ? "y" : "ies",
           " checked at their check signatures, ", nm, " not fully typed there")
     foreach(f -> _show_surface_fault(io, f), r.faults)

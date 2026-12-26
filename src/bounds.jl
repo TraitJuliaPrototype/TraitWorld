@@ -59,7 +59,7 @@ end
 struct CallRow
     method::Method
     pc::Int
-    kind::Symbol      # :operation, :declared, :own, :own_split, :library, :obligation, :residual, :fault, :notyet
+    kind::Symbol      # :operation, :declared, :own, :own_split, :library, :obligation, :store, :residual, :fault, :notyet
     sig::Any
 end
 "The verdict of one method at its check signature."
@@ -2701,7 +2701,7 @@ function asks!(st::State, sv, @nospecialize(fm), @nospecialize(kft), @nospeciali
         fms = matches(ask_lookup(st, at, 8))
         # (each method's code, or the store is asked as any call)
         (fms isa Vector && !isempty(named) && length(named) == length(fms)) || (F = nothing)
-        open || row!(st, sv, :obligation, at)
+        open || row!(st, sv, :store, at)        # (what the store runs, for `settle_builds!`)
     end
     ok = true
     julias = false
@@ -4142,7 +4142,16 @@ function lacks_text(@nospecialize(kft), ls::Vector)
     end
     none = filter(last, ls)
     isempty(none) || return :nomethod, Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : "")
-    return :lacks, Msg(text(ls), ", which the bound does not state")
+    return :lacks, Msg(text(ls), ", which the bound does not state", StatingTrait(ls[1][1]))
+end
+# (the trait whose bound would state such a call, found where the text is read)
+struct StatingTrait
+    sig::Any
+end
+function Base.print(io::IO, x::StatingTrait)
+    F = callee_type(x.sig)
+    X = F isa DataType && TW._is_operation_fn(F) ? TW._operation_of(F) : nothing
+    X === nothing || print(io, " (a bound by `", X, "` states it)")
 end
 # What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
 # the frames it inferred from the pass's `from`th on (a loop's first round leaves some that no edge names)
@@ -6004,7 +6013,7 @@ verdict_of(fs) = isempty(fs) ? :pass : any(f -> f.kind === :notyet, fs) ? :notye
 # `root`; the review of the new engine, RO1): another package's function is looked up by its own root
 const RESIDUALS = IdDict{Module,Int}()
 const PASSED = IdDict{Module,Bool}()
-# The calls in its code that rest on undeclared code, each with whether that code calls what the bound does not state
+# The calls in its code whose types its check read from Julia's code, which declares nothing there, each with whether that code calls what the bound does not state
 const OPEN_CALLS = IdDict{Module,Vector{Any}}()
 function open_calls(vs, root::Module)
     out = Dict{Tuple{Method,Int},Bool}()
@@ -6072,7 +6081,7 @@ struct KeptEntry
     method::Method
     read::Vector{Method}
     residuals::Int
-    open::Vector{Any}           # its calls that rest on undeclared code (`open_calls`)
+    open::Vector{Any}           # its calls read from Julia's code (`open_calls`)
     rests::Vector{Int}          # into the package's `asks`
     sure::Bool                  # false: it rests on what no question names; never held
     fault::Any                  # its first fault, where the check that found it so refused it: a refusal holds as a pass does; else `nothing`
@@ -6309,7 +6318,7 @@ function bounds_entries(M::Module; own::Bool = false)
         end
     end
     # (a trait's equations, `Base._equation_value`, are the library's code, which `@trait` writes in the module)
-    return filter!(m -> is_kwcall(m) || !TW._is_machinery(m), es)
+    return filter!(m -> in_table(m) && (is_kwcall(m) || !TW._is_machinery(m)), es)      # (a method withdrawn is none)
 end
 in_image(@nospecialize(x)) = ccall(:jl_object_in_image, UInt8, (Any,), x) != 0x00
 
@@ -6845,7 +6854,7 @@ function assumed_text((m, pc))
     ss = pc <= length(code) ? TW._sites_in(code[pc]) : TW.AssumptionSite[]
     return isempty(ss) ? string(m.name, " (", m.file, ":", m.line, ")") : string(ss[1].text, " (", ss[1].file, ":", ss[1].line, ")")
 end
-# what a module's verdicts are given: its assumptions, its calls that rest on undeclared code, and those of them that call
+# what a module's verdicts are given: its assumptions, its calls read from Julia's code, and those of them that call
 # what the bound does not state; the same of the packages it uses
 function given_of(r::BoundsReport)
     count_open(cs) = (d = Dict{Any,Bool}(); foreach(((m, pc, l),) -> d[(m, pc)] = l | get(d, (m, pc), false), cs); (length(d), count(values(d))))
@@ -6857,23 +6866,22 @@ function given_of(r::BoundsReport)
 end
 function given_text(own, carried)
     (a, m, k) = own .+ carried
-    s(n, one, more) = string(n, n == 1 ? one : more)
     of(x) = x == 0 ? "" : string(" (", x, " of the packages it uses)")
     x = String[]
-    a == 0 || push!(x, string("given ", s(a, " assumption", " assumptions"), of(carried[1])))
-    m == 0 || push!(x, string(s(m, " call rests", " calls rest"), " on undeclared code", of(carried[2]), k == 0 ? "" :
-        string(", ", k, " of them ", k == 1 ? "lacks" : "lack", " a method at some type", of(carried[3]))))
-    return join(x, "; ")
+    a == 0 || push!(x, string(a, a == 1 ? " assumption" : " assumptions", of(carried[1])))
+    m == 0 || push!(x, string(m, m == 1 ? " call" : " calls", " read from Julia's code", of(carried[2]), k == 0 ? "" :
+        string(", ", k, " of them with no method at some type", of(carried[3]))))
+    return isempty(x) ? "" : string(", given ", join(x, " and "))
 end
 function Base.show(io::IO, ::MIME"text/plain", r::BoundsReport)
     used, idle = assumed_places(r)
     own, carried = given_of(r)
     if passes(r)
         t = given_text(own, carried)
-        print(io, r.mod, ": fully typed", isempty(t) ? "" : startswith(t, "given") ? ", " : "; ", t, "; ", length(r.verdicts), " entries")
+        print(io, r.mod, ": fully typed", t, "; ", length(r.verdicts), " entries")
     else
         TW._show_refusal(io, r)
-        all(iszero, own .+ carried) || print(io, "\n  beside these: ", given_text(own, carried))
+        all(iszero, own .+ carried) || print(io, "\n  beside these", given_text(own, carried))
     end
     foreach(x -> print(io, "\n  assumed: ", assumed_text(x)), used)
     foreach(x -> print(io, "\n  lacks: ", x), unique(string(f.what, " (", f.file, ":", f.line, ")") for v in r.verdicts for f in v.residuals if f.kind === :lacks))
@@ -6925,6 +6933,7 @@ function record_reach!(M::Module, r::BoundsReport)
 end
 function note_reach!(R::IdDict{Any,Vector{Method}}, v::BoundsVerdict, root::Module)
     for row in v.record
+        row.kind === :store && continue
         u = Base.unwrap_unionall(row.sig)
         (u isa DataType && !isempty(u.parameters)) || continue
         F = u.parameters[1]
@@ -6985,14 +6994,14 @@ function surface_faults(M::Module, r::BoundsReport)
     foreach(v -> push!(get!(Vector{BoundsVerdict}, vs, v.method), v), r.verdicts)
     named(v) = (Base.unwrap_unionall(v.sig)::DataType).parameters[1].parameters[1]
     constructs(m) = haskey(vs, m) && all(v -> v.sig !== nothing && v.rt <: named(v), vs[m])
-    return first(TW._surface_faults(M; own = true, constructs) do m
+    return TW._surface_faults(M; own = true, constructs) do m
         x = haskey(vs, m) && vs[m][1].sig !== nothing ? m : nothing
         if x !== nothing && vs[m][1].rt === Union{} && !isempty(Base.kwarg_decl(m))      # (a keyword without a default: only the call that gives it returns)
             i = findfirst(k -> is_kwcall(k) && positional_method(k) === m, collect(Method, keys(vs)))
             i === nothing || (x = collect(Method, keys(vs))[i])
         end
         x === nothing || vs[x][1].sig === nothing ? nothing : (first(check_signatures_of(x)), vs[x][1].rt)
-    end)
+    end
 end
 
 # Full typing is settled for the methods a check that passed read. One of the module's that no entry reaches is not public and serves none that
@@ -7026,7 +7035,7 @@ function check_at_end(M::Module, mode::Int)
     r = try
         TW._outside_the_image() do
             r = check_bounds(M; ms, keep = K)
-            append!(r.surface, surface_faults(M, r))
+            append!(r.surface, first(surface_faults(M, r)))
             r
         end
     finally
@@ -7055,7 +7064,7 @@ function check_at_end(M::Module, mode::Int)
         settle_methods!(M, r, ms)
         end_asking_code!(M)
         own, carried = given_of(r)
-        all(iszero, own .+ carried) || @info string(M, ": fully typed; ", given_text(own, carried))
+        all(iszero, own .+ carried) || @info string(M, ": fully typed", given_text(own, carried))
         return nothing
     end
     mode == 2 && throw(TW.PackageCheckError(r))
@@ -7110,5 +7119,5 @@ include("bounds_builds.jl")
 
 end # module Bounds
 
-using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict, builds_ahead, program_report, promised
+using .Bounds: check_bounds, bounds_engine!, BoundsReport, BoundsVerdict, check_fully_typed, FullyTypedModuleReport, program_report, promised
 export check_bounds, bounds_engine!, BoundsReport, builds_ahead, program_report, promised

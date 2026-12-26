@@ -968,14 +968,14 @@ end
 
 Raised at the end of a module in `@enforce_fully_typed @trait_module` whose package check has a fault (traits §14.3):
 the package's precompile fails, with every fault in one report. Raised too where a method defined after the module's
-end fails the check; the method does not exist. Its report is a `FullyTypedModuleReport`, or the bounds engine's
+end fails the check; the method does not exist. Its report is a `_PresentReport`, or the bounds engine's
 `Bounds.BoundsReport`.
 """
 struct PackageCheckError <: Exception
     report::Any
 end
 Base.showerror(io::IO, e::PackageCheckError) = (print(io, "PackageCheckError: "); _show_refusal(io, e.report))
-function _show_refusal(io::IO, r::FullyTypedModuleReport)
+function _show_refusal(io::IO, r::_PresentReport)
     print(io, "the module ", r.mod, " is in `@enforce_fully_typed`, and its package check found faults (traits §14.3):\n")
     show(io, MIME"text/plain"(), r)
 end
@@ -1004,7 +1004,7 @@ function _package_check_at_end(M::Module)
         res = Any[]
         R = IdDict{Any,Vector{Method}}()
         _WALK_STATS .= 0
-        r = check_fully_typed(M; own = true, residuals = res, rule10 = _take_pending!(M), reach = R)
+        r = _present_check(M; own = true, residuals = res, rule10 = _take_pending!(M), reach = R)
         _record_entry_reach!(M, R)
         _WALK_INTERP[] = nothing                    # the walk's code goes with the check
         _record_residuals!(M, res)                  # rule 14's residual, for the second net of the packages after (rule 19)
@@ -1275,7 +1275,7 @@ function _package_check_edit(m::Method)
         # (the module's check no longer passes, but where its owner's edit is refused and goes: callers' checks read its
         # entries again, traits §14.3)
         (mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0) || _mark_check!(M, false)
-        r = FullyTypedModuleReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c for c in cs if !isfullytyped(c)], String[])
+        r = _PresentReport(M, (:off, :warn, :enforce)[mode + 1], SurfaceFault[], MethodCheck[c for c in cs if !isfullytyped(c)], String[])
         if m.module !== M
             msg = string("the method ", m, " at ", m.file, ":", m.line, " (", m.module, "), defined after the end of ", M,
                          ", changes what ", M, "'s checked entries run (traits §14.3, §12.2): ", m.module, " answers for it, not ", M,

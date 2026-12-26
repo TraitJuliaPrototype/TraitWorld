@@ -180,6 +180,7 @@ function _check_before_build(@nospecialize(f), @nospecialize(argtypes::Tuple); b
         ts = Any[x[1] for x in r.by_name]
         isempty(ts) || _runtime_site(() -> @warn string("the program prints ", join(ts, ", "), " by its type and message: ",
             "its `showerror` is not fully typed (`fully_typed(showerror, (IO, ", ts[1], "))` says where)"))
+        isempty(r.given) || _runtime_site(() -> @info string(_callform(Tuple{Core.Typeof(f), argtypes...}), " is fully typed", _given(r), " (`fully_typed` lists them)"))
         return r
     end
     what = _refused(r)

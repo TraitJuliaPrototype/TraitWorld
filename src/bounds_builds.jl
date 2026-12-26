@@ -126,14 +126,16 @@ end
 # The calls into other owners' code an entry that passes makes, each with its row: its obligations, the declared and the library's functions
 # it calls at types it knows whose method is not the package's own (a declaration types the call and says nothing of a
 # build), and the calls its check left at an open value (rule 14's residuals), which no check at its types can answer.
-# A declared call at an open value, or at one known by its trait, is not among them: a method of the value's type answers it, an entry of its own
+# A call in Julia's own code, read at an open value, is not among them: it may stand on a branch that no type takes there, and the call that is read
+# says what the pass is given. A declared call at an open value, or at one known by its trait, is none either: a method of the value's type answers it, an entry of its own
 # package or Julia's, where a program names the type.
 function calls_out(v::BoundsVerdict, world::UInt)
     root = TW._package_root(v.method.module)
     out = Pair{Any,CallRow}[]; open = IdSet{Any}(); had = IdSet{Any}()
     add(@nospecialize(s), r) = s in had || (push!(had, s); push!(out, s => r))
     for r in v.record
-        if r.kind === :residual || r.kind === :assumed || r.kind === :obligation
+        is_julias(r.method.module) && continue
+        if r.kind === :residual || r.kind === :assumed || r.kind === :obligation || r.kind === :store
             add(r.sig, r)
         elseif r.kind === :declared || r.kind === :library || r.kind === :own
             F = (Base.unwrap_unionall(r.sig)::DataType).parameters[1]
@@ -146,7 +148,7 @@ function calls_out(v::BoundsVerdict, world::UInt)
             mm === nothing || within((mm::Core.MethodMatch).method.module, root) || add(r.sig, r)
         end
     end
-    foreach(o -> add(o.sig, CallRow(o.caller, 0, :obligation, o.sig)), v.obligations)
+    foreach(o -> is_julias(o.caller.module) || add(o.sig, CallRow(o.caller, 0, :obligation, o.sig)), v.obligations)
     return out, length(open)
 end
 # the calls an entry makes, each with its answer
@@ -207,14 +209,23 @@ struct AheadEntry
     by_members::Int                   # the operations and declared functions it calls at a value it leaves open: the
                                       # member's method answers for itself, in a row of its package's or, Julia's, in none
 end
-"`builds_ahead(M)`: each entry of `M`, its verdict, and for one that passes whether it builds ahead."
-struct AheadReport
+"""
+    FullyTypedModuleReport
+
+What [`check_fully_typed`](@ref) returns: the module, its fully typed mode (`:off`, `:warn`, `:enforce`), its check (`check`: a verdict per entry,
+each with its faults and with what it rests on, and the faults of the module's surface, rules 5, 6, 8 and 12), each entry with whether it builds
+ahead (`entries`), and the methods exempt from rule 5 (Julia's untyped default constructors, checked at their callers; a method whose result
+is what a function given to it returns).
+"""
+struct FullyTypedModuleReport
     mod::Module
+    mode::Symbol
+    check::BoundsReport
     entries::Vector{AheadEntry}
-    check_seconds::Float64
-    ask_seconds::Float64
+    exempt::Vector{String}
     asked::Int                # the closed checks run for it (the calls not asked before in this world)
 end
+TW.isfullytyped(r::FullyTypedModuleReport) = passes(r.check)
 function ahead_entry(A::Asking, v::BoundsVerdict)
     v.verdict === :pass || return AheadEntry(v, v.verdict, Pair{Any,Answer}[], 0)
     asked, n = asked_calls(A, v)
@@ -222,19 +233,51 @@ function ahead_entry(A::Asking, v::BoundsVerdict)
 end
 
 """
-    builds_ahead(M::Module) -> AheadReport
+    check_fully_typed(M::Module; ms) -> FullyTypedModuleReport
 
-The bounds check of `M`'s entries (`check_bounds`), and for each entry that passes whether it builds ahead. `:builds`: every call it
-makes into other owners' code builds with 0 errors, and none is left to a program. `:unbacked`: a call at a type the entry leaves open, or
-over a trait's members: only a program's build answers it. An entry is not asked for the entries it calls, which have their own row.
+The check of a fully typed module, as a report: it refuses nothing. For any module, a plain one too.
+- **Rule 5:** each method of a function or type the package owns and exports or declares `public` lies in a declared
+  signature: by `@declare`, a trait's contract, its struct's definition (the typed default constructor), or the
+  implicit form (a written result over a rule 6 signature). Julia's untyped default constructor is exempt, and checked
+  at its callers. The fix-it proposes a declaration for each that has none (`propose_declaration`).
+- **Rule 6:** each declared signature of the package's functions, and each public method with a written result, is
+  built from concrete types, traits, types with a contract and `where` variables (`is_declared_type`).
+- **Rule 7:** each entry (the public methods, the methods of other packages' functions; `ms`: these) checked at its check signature (`check_bounds`).
+- **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
+- **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
+
+A pass says what it rests on: the assumptions (`@assume`), and the calls whose types the check read from Julia's code, which declares nothing
+there. An entry that passes builds ahead (`:builds`) where every call it makes into other owners' code builds with 0 errors; it is `:unbacked`
+where a call is at a type the entry leaves open, or over a trait's members, which only a program's build answers. An entry is not asked for the
+entries it calls, which have their own row.
 """
-function builds_ahead(M::Module; ms::Vector{Method} = bounds_entries(M))
+function check_fully_typed(M::Module; ms::Vector{Method} = bounds_entries(M))
     n0 = ASKED[]
     r = check_bounds(M; ms)
-    t0 = time()
+    fs, exempt = surface_faults(M, r)
+    append!(r.surface, fs)
     A = Asking(Base.get_world_counter(), TW._build_base())
     es = try AheadEntry[ahead_entry(A, v) for v in r.verdicts] finally end_asking!(A) end
-    return AheadReport(M, es, r.seconds, time() - t0, ASKED[] - n0)
+    return FullyTypedModuleReport(M, (:off, :warn, :enforce)[TW._module_mode(M) + 1], r, es, exempt, ASKED[] - n0)
+end
+
+# The calls in the checked packages' code among the methods `ms` whose types their packages' checks read from Julia's code (rule 14's residuals),
+# each its method and statement, and whether that code calls what some type under the bound has no method for: what a program's pass is given
+function read_calls(ms::IdSet{Method})
+    out = Dict{Tuple{Method,Int},Bool}()
+    for P in unique!(Any[TW._package_root(m.module) for m in ms])
+        K = is_julias(P) ? nothing : kept_of(P)
+        K === nothing && continue
+        for e in K.entries, (m, pc, l) in e.open
+            m in ms && (out[(m, pc)] = l | get(out, (m, pc), false))
+        end
+    end
+    return sort!(Any[(m, pc, l) for ((m, pc), l) in out]; by = x -> (string(x[1].file), line_of(x[1], x[2])))
+end
+read_place((m, pc, l)) = string(m.name, " (", basename(string(m.file)), ":", line_of(m, pc), l ? "; it calls what some type has no method for)" : ")")
+function show_reads(io::IO, xs)
+    isempty(xs) || print(io, "\n  read from Julia's code, which declares nothing there: ", join((read_place(x) for x in first(xs, 6)), ", "),
+                         length(xs) > 6 ? string(", and ", length(xs) - 6, " more") : "")
 end
 
 const AHEAD_STATES = (:builds => "passes and builds",
@@ -269,9 +312,12 @@ function show_states(io::IO, es)
         end
     end
 end
-function Base.show(io::IO, ::MIME"text/plain", r::AheadReport)
-    print(io, "builds_ahead: ", r.mod, ", ", length(r.entries), " entries")
-    show_states(io, r.entries)
+function Base.show(io::IO, m::MIME"text/plain", r::FullyTypedModuleReport)
+    print(io, "check_fully_typed, mode ", r.mode, ": ")
+    show(io, m, r.check)
+    show_reads(io, open_calls(r.check.verdicts, TW._package_root(r.mod)))
+    show_states(io, filter(e -> e.verdict.verdict === :pass, r.entries))
+    isempty(r.exempt) || print(io, "\n  exempt from rule 5, checked at their callers: ", join(r.exempt, "; "))
 end
 
 # --- a program ----------------------------------------------------------------------------------------------------------
@@ -312,7 +358,7 @@ end
     program_report(main, argtypes; modules = Module[]) -> ProgramReport
 
 The program's own closed check, and beside it the entries of the checked modules its build infers, each with its verdict
-(`builds_ahead`). A module is checked where it is in a fully typed mode (`@warn_not_fully_typed`, `@enforce_fully_typed`);
+(`check_fully_typed`). A module is checked where it is in a fully typed mode (`@warn_not_fully_typed`, `@enforce_fully_typed`);
 `modules` names others to check for this report. The two are independent: 0 errors come from the program's check alone, and say nothing of the packages'
 entries at other types.
 """
@@ -342,7 +388,7 @@ function program_report(@nospecialize(main), @nospecialize(argtypes::Tuple); mod
     es = AheadEntry[]; seen = IdSet{Method}()
     for M in mods
         # (a module's whole check: an entry's verdict is read among its module's entries)
-        for e in worst_entries(builds_ahead(M).entries)
+        for e in worst_entries(check_fully_typed(M).entries)
             m = e.verdict.method
             (m in reached && !(m in seen)) || continue
             push!(seen, m); push!(es, e)
