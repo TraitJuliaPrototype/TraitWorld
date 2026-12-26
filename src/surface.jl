@@ -344,6 +344,7 @@ _written_var(v::TypeVar, ts) = v.lb === Union{} ? (v.ub === Any ? string(v.name)
 # a type as written in a signature: a variable by its name, `Vector{T}` for `Array{T, 1}`
 function _written(@nospecialize(T), io)
     T isa TypeVar && return string(T.name)
+    T isa Union && (X = _at_kept_forms(T)[1]; X === nothing || return _written(X, io))
     if T isa DataType && !isempty(T.parameters) && Base.has_free_typevars(T)
         ps = T.parameters
         T.name === Array.body.body.name && ps[2] === 1 && return string("Vector{", _written(ps[1], io), "}")

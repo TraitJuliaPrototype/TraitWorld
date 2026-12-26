@@ -80,7 +80,7 @@ end
 
 @testset "the fix-it at a trait argument and a stand-in" begin
     p = propose_declaration(only(methods(S1.idv)))
-    @test p.text == "idv(v::Vector{T})::T where {T}" && isempty(p.refused)
+    @test p.text == "(idv(v::Vector{T})::T) where {T}" && isempty(p.refused)
     p = propose_declaration(only(methods(S1.firstcell)))
     @test isempty(p.text) && occursin("Any", p.refused)
 end

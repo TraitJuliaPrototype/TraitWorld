@@ -1286,6 +1286,17 @@ function _declared_supersets(@nospecialize(inst))
     return out
 end
 
+# the trait an argument's type is the kept forms of (`d::X` makes a method at `Union{Dynamic{<:X}, Compiled{<:X}}`), and how many; `nothing` of another type
+function _at_kept_forms(@nospecialize(p))
+    p = _upper(p); u = p isa Union ? Base.uniontypes(p) : Any[p]; X = nothing
+    for q in u
+        q = Base.unwrap_unionall(_upper(q))
+        (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || return nothing, 0
+        a = q.parameters[1]
+        X = a isa TypeVar ? a.ub : a
+    end
+    return X, length(u)
+end
 # The method as written, where `m` is a kept form an erasing method is made at (traits §7.4): each argument at a kept
 # form printed at its trait, and the form named ("where compiled for `f`", "where `f` is boxed or compiled")
 function _written_of_form(m::Method)
@@ -1293,18 +1304,10 @@ function _written_of_form(m::Method)
     sig isa DataType || return _written_method(m)
     traits = Dict{Int,Any}(); forms = String[]
     for k in 2:length(sig.parameters)
-        p = _upper(sig.parameters[k])
-        u = p isa Union ? Base.uniontypes(p) : Any[p]
-        X = nothing
-        for q in u
-            q = Base.unwrap_unionall(_upper(q))
-            (q isa DataType && q.name in _KEPT_NAMES && !isempty(q.parameters)) || (X = nothing; break)
-            a = q.parameters[1]
-            X = a isa TypeVar ? a.ub : a       # (as written: `d::X` of `Dynamic{Y}` with `Y<:X`)
-        end
+        X, n = _at_kept_forms(sig.parameters[k])
         X === nothing && continue
         traits[k] = X
-        push!(forms, string(length(u)))
+        push!(forms, string(n))
     end
     isempty(traits) && return _written_method(m)
     parts = _runtime_site(Base.arg_decl_parts, m)

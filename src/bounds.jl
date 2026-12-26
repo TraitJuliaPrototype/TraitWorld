@@ -967,6 +967,8 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             (has_open(g) || has_open(place_type(m, i))) && asked!(st, :meet, place_type(m, i), g)
             env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), place_type(m, i), g)::Core.SimpleVector
             env[1] === Union{} && return nothing, ""
+            # (a union meets `Type{<:S} where S` with an environment Julia leaves unset: it is read at the intersection)
+            Base.unwrap_unionall(place_type(m, i)) isa Union && (env = ccall(:jl_type_intersection_with_env, Any, (Any, Any), env[1], g)::Core.SimpleVector)
             vs = TypeVar[]; t = g
             back = IdDict{Any,Any}(v => S for (S, v) in vars)
             while t isa UnionAll && haskey(back, t.var); push!(vs, t.var); t = t.body; end
