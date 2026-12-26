@@ -15,7 +15,7 @@ using ..TraitWorld
 using Base: Arithmetic, HasTLength
 @trait_module
 export wl_first, wl_count, wl_test, wl_lookup, wl_fold, wl_obligation, wl_residual, wl_length, wl_add, wl_bad,
-       wl_notyet, wl_known, wl_known_raise, wl_known_split
+       wl_notyet, wl_known, wl_known_raise, wl_known_split, wl_sort
 
 # a container at an open element type (the harness's trivial and typical entries)
 function wl_first(v::Vector{T}, i::Int)::T where {T}
@@ -63,6 +63,8 @@ wl_add(x::T, y::T) where {T <: Arithmetic} = x + y
 wl_bad(x::T) where {T} = wl_int(x)
 # a function value of the module's own code given to a declared function: not yet
 wl_notyet(v::Vector{T}) where {T} = map(wl_test, v)
+# Julia's code read at an open value: its keywords, its recursion, the methods it splits over
+wl_sort(v::Vector{T}) where {T} = sort!(v; alg = Base.Sort.InsertionSort)
 end
 
 # Every table of the library (a constant `Dict`, `IdDict`, `Set`, `IdSet`, `Vector` or `Ref` of its modules): what it
@@ -120,8 +122,13 @@ function _bounds_workload()
         # the kept verdict, written and read: over the entries that pass
         K = Bounds.Kept()
         check_bounds(W; ms = Method[v.method for v in r.verdicts if v.verdict === :pass], root = W, keep = K)
-        Bounds.ended_entries(K)
-        sprint(showerror, BoundsCheckError(r))      # the report, as a warning prints it
+        # (an edit that changed the answer to a lookup, and nothing else: the frames that asked it are read again)
+        es, qs = Bounds.ended_entries(K)
+        i = findfirst(i -> K.asks[i].kind === :lookup && !K.loose[i], eachindex(K.asks))
+        i === nothing || Bounds.read_again!(W, K, copy(K.entries), Int[i])
+        # what a module's end asks of its report
+        Bounds.surface_faults(W, r); Bounds.net_residuals(r); Bounds.assumed_places(r); Bounds.given_text(Bounds.given_of(r)...)
+        sprint(showerror, PackageCheckError(r))      # the report, as a warning prints it
     catch err
         # (the image is written without the workload's code: reported, never raised)
         @warn "TraitWorld: the bounds check's workload failed" exception = (err, catch_backtrace())
@@ -135,7 +142,8 @@ end
 # the module's end: the check at a package's end, and its report in warn mode, compiled without running
 precompile(Bounds.check_at_end, (Module, Int))
 precompile(Bounds.keep_verdict!, (Module, Bounds.BoundsReport, Bounds.Kept))
-precompile(Bounds.take_kept!, (Module,))
+precompile(Bounds.decide!, (Module,))
+precompile(Bounds.check_edit, (Module, Method, Vector{Method}, Int))
 precompile(_package_check_at_end, (Module,))
 # (only where the library's own image is written: not in a build's process, which writes an output that is not incremental;
 # through a run-time site, as the module-end hook reaches the check: code that handles values of any type by its purpose,

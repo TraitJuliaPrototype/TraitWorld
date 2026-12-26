@@ -36,7 +36,8 @@ const _BOUNDS_COMPILED = let id = Base.PkgId(@__MODULE__)
         (Base.record_compiletime_preference(id.uuid, "bounds_engine");
          get(Base.get_preferences(id.uuid), "bounds_engine", false) === true)
 end
-export BoundsCheckError, NamedPartError
+_by_bounds() = @static _BOUNDS_COMPILED ? Bounds.use_bounds() : false      # whether the bounds engine checks
+export NamedPartError
 
 # Intersections All{X, Y, …} (traits §3.6): Core does not export the name, and the library does,
 # so a module that also uses DataAPI's `All` qualifies one of them (open issue 148)

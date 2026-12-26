@@ -59,10 +59,10 @@ rule(n) = filter(f -> f.rule == n, r.faults)
     @test isempty(rule(12))
     # the fix-it: proposes, never applies
     fi = only(filter(f -> occursin("idv", f.what), r5))
-    @test occursin("idv(v::Vector{T})::T where {T}", fi.fix) && occursin("not applied", fi.fix)
+    @test occursin("`(idv(v::Vector{T})::T) where {T}`", fi.fix) && occursin("not applied", fi.fix)
     @test !isdefined(only(methods(S1.idv)), :declared_result) || only(methods(S1.idv)).declared_result === nothing
     fa = only(filter(f -> occursin("firstcell", f.what), r5))
-    @test occursin("no proposal", fa.fix) && occursin("Any", fa.fix)
+    @test occursin("no proposal", fa.fix) && occursin("rule 6", fa.fix)          # (`Vector{Any}` is no declared type)
     f5 = only(filter(f -> occursin("f5", f.what), r5))
     @test occursin("f5(x::Int64)::Int64", f5.fix)
     # rule 7 at each entry
@@ -80,7 +80,7 @@ end
 
 @testset "the fix-it at a trait argument and a stand-in" begin
     p = propose_declaration(only(methods(S1.idv)))
-    @test p.text == "idv(v::Vector{T})::T where {T}" && isempty(p.refused)
+    @test p.text == "(idv(v::Vector{T})::T) where {T}" && isempty(p.refused)
     p = propose_declaration(only(methods(S1.firstcell)))
     @test isempty(p.text) && occursin("Any", p.refused)
 end

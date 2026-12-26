@@ -753,13 +753,6 @@ function _named_standin(txt::AbstractString)
     end
     return 0
 end
-# the check kept for an entry of the stand-ins (fullytyped.jl keeps one per entry signature): not kept past the check
-function _forget_check!(@nospecialize(esig))
-    for k in collect(keys(_CHECKS_KEPT))
-        (k isa Tuple && !isempty(k) && k[1] === esig) && delete!(_CHECKS_KEPT, k)
-    end
-end
-
 # The stand-ins a variable is narrowed to in the branch where its value is an `S`: under the intersection of `S` and the
 # variable's bound; a concrete type as is; a trait at its box; an abstract type at a fresh stand-in under it; each
 # member of a small union. `nothing` for a dead branch; a string where the branch is not followed.
