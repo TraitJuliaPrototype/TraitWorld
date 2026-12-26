@@ -7033,6 +7033,16 @@ function surface_faults(M::Module, r::BoundsReport)
     end)
 end
 
+# Full typing is settled for the methods a check that passed read. One of the module's that no entry reaches is not public and serves none that
+# is: a call of it from outside the module asks when it runs, as the call of any method in the mode that no check read (finding 1025).
+function settle_methods!(M::Module, r::BoundsReport, ms::Vector{Method})
+    read = IdSet{Method}(m for v in r.verdicts for m in v.read)
+    foreach(v -> push!(read, v.method), r.verdicts)
+    for m in union!(IdSet{Method}(ms), read)
+        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any, Cint), m, m in read)
+    end
+end
+
 # (a measurement's knob, X-5: where `JULIA_TW_PACKAGE_CHECK` is set, a line with the check's time and Julia's compile time
 # in it, as the present check prints; `JULIA_TW_TRACE_COMPILE=1` prints each method Julia compiles during the check, with
 # its time, as `@trace_compile` does)
@@ -7077,6 +7087,9 @@ function check_at_end(M::Module, mode::Int)
     if passes(r)
         # full typing is settled here: the code of the module's methods asks nothing when it runs (compiler §2.7)
         ccall(:jl_set_module_checked, Cvoid, (Any,), M)
+        ms = Method[]
+        Base.visit(m -> (m isa Method && m.module === M && push!(ms, m); nothing), Core.methodtable)
+        settle_methods!(M, r, ms)
         end_asking_code!(M)
         own, carried = given_of(r)
         all(iszero, own .+ carried) || @info string(M, ": fully typed; ", given_text(own, carried))
@@ -7110,7 +7123,7 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
         empty!(DECIDED)
     end
     if passes(r)
-        m.module === M && ccall(:jl_set_method_checked, Cvoid, (Any,), m)       # settled by this check, as the module's others by its own
+        settle_methods!(M, r, Method[m])
         return nothing
     end
     PASSED[root] === false && TW._mark_check!(M, false)
