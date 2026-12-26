@@ -247,6 +247,7 @@ function propose_declaration(m::Method; found = nothing)
     isconcretetype(rt) || is_declared_type(rt) || return DeclarationProposal(m, "", string("the result at the check signature, ", _tstr(rt),
         ", is an abstract type that is no trait: bound the variable by a trait, or narrow the method"), "")
     text, note = _declaration_text(m, cs, rt)
+    isempty(text) && return DeclarationProposal(m, "", "the result is what a function given as an argument returns, a variable no call binds (traits §9)", "")
     return DeclarationProposal(m, text, "", note)
 end
 
@@ -288,6 +289,11 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
         return T
     end
     R = unstand(rt)
+    # a variable that a call leaves unbound (one only a `Callable`'s inputs name, traits §9) is no value a result can name: its bound is
+    for (v, _) in _callable_unbound(m)
+        Base.has_typevar(R, v) && (R = UnionAll(v, R))
+    end
+    R === Any && return "", ""
     names = Base.method_argnames(m)
     ps = (sig::DataType).parameters
     io = IOContext(IOBuffer(), :module => m.module)
