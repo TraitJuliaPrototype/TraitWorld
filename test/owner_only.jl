@@ -189,7 +189,7 @@ end
     e = thrown(:(module OOMine3
         using TraitWorld
         @trait_module
-        Base.length(x::Vector{Int8}) = 0
+        Base.count_ones(x::Vector{Int8}) = 0
         end))
     @test e isa OwnershipError
     @test occursin("Main.OOMine3 owns neither the function (owned by Julia) nor a type in each of its signatures (owned by Julia)", msg(e))
@@ -362,8 +362,8 @@ end)
 
     # whose method it is: by the place's type its owner's, by the value's or a tuple of one's own a pirate's
     V, P = G(:OOValue, :V), G(:OOValue, :P)
-    @test TraitWorld.sig_owners(Tuple{F, B{Int}, V}) == Base.IdSet{Any}([OOArgs])
-    @test TraitWorld.sig_owners(Tuple{F, Vector{P}, V}) == Base.IdSet{Any}([OOArgs, :Julia, OOValue])
+    @test TraitWorld.sig_owners(Tuple{F, B{P}, V}) == Base.IdSet{Any}([OOArgs, OOValue])
+    @test TraitWorld.sig_owners(Tuple{F, Vector{P}, Int}) == Base.IdSet{Any}([OOArgs, :Julia, OOValue])
     own(sig) = (m = latest(which, OOArgs.store!, sig); r = TraitWorld.owned_method(m); Base.delete_method(m); r)
     @eval OOValue OOArgs.store!(b::P, v) = 2
     @test own((P, Int))
@@ -376,7 +376,7 @@ end)
         e = thrown(:(@eval OOValue OOArgs.store!(b::OOArgs.Box1, v::V) = 2))
         @test e === nothing || e isa PirateError              # (no code calls it at a `V`: nothing to refuse)
         e === nothing && Base.delete_method(latest(which, OOArgs.store!, (B, V)))
-        e = thrown(:(@eval OOValue OOArgs.store!(b::OOArgs.Box1{Int}, v::Float64) = 2))
+        e = thrown(:(@eval OOValue OOArgs.store!(b::OOArgs.Box1{Int}, v::Float64, i) = 2))
         @test e isa PirateError && occursin("only by a type at its first argument", sprint(showerror, e))
     finally
         TraitWorld.strict!(false)
