@@ -478,7 +478,7 @@ function fault!(st::State, sv, kind::Symbol, @nospecialize(owner), what; residua
 end
 # (after a call that nothing answers, what a fault says of a value of no known type follows from it)
 function said_once(faults::Vector{BoundsFault})
-    i = findfirst(f -> f.kind in (:undeclared, :openvalue, :nomethod, :notyet), faults)
+    i = findfirst(f -> f.kind in (:undeclared, :given, :openvalue, :nomethod, :notyet), faults)
     i === nothing && return unique(faults)
     return unique(BoundsFault[f for (k, f) in enumerate(faults) if k <= i || !of_unknown(f.what)])
 end
@@ -3279,6 +3279,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         r = ft === kft ? settled_by_owner(interp, st, sv, kft, fm, atype, arginfo, si, max_methods) : by_steps(interp, st, sv, kft, atype, argtypes, max_methods)
         r === nothing || return r
     end
+    # (at known types no build sees what Julia's code does with the answers of the code it is given: a test's, an order's)
+    if st.unsaid
+        st.unsaid = false
+    elseif !open && !isop && is_julias(fm) && !within(fm, TW) && own_frame(st, sv) && !isfn(kft, KEEP_ANSWERS) && first_given(st, kft, argtypes) !== nothing
+        r = by_items(interp, st, sv, kft, atype, argtypes, max_methods)
+        r === nothing || return r
+    end
     # a function with a contract or declarations, at an open value or a value known by its trait: the compiler's own
     # typing (the contract's or the declaration's result; never the callee); a call it does not settle reaches `findall`
     # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
@@ -3328,7 +3335,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
         row === nothing || return given_calls(done(d), interp, st, sv, row, atype, max_methods)
         given === nothing || own || (unstated!(st, sv, fm, atype, given); return done(d))
-        return bottom_checked(interp, st, sv, inner(:declared), atype, fm)
+        return d === Union{} ? done(d) : bottom_checked(interp, st, sv, inner(:declared), atype, fm)
     end
     # the library's function at no open value (an owner like any other: the review of ne4, A4): at a value of no known
     # type settled, else left to dispatch
@@ -3589,6 +3596,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
         fault!(st, sv, :openvalue, nothing, Msg("a callee that holds a stand-in has no known owner (under the bound: ", why, "): ", atype))
     elseif G isa Vector && isempty(G)
         fault!(st, sv, :nomethod, fm, Msg("no method under the bound: ", atype))
+        return done(Union{})
     elseif settles!(interp, st, sv, fm, atype)
         unstated!(st, sv, fm, atype, first_given(st, kft, argtypes))
     end
@@ -3596,7 +3604,8 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
 end
 # A call that nothing states: what to write
 function unstated!(st::State, sv, @nospecialize(fm), @nospecialize(atype), @nospecialize(given))
-    fault!(st, sv, :undeclared, fm, given === nothing ?
+    # (an assumption says what the call returns, never at which types the code it is given runs)
+    fault!(st, sv, given === nothing ? :undeclared : :given, fm, given === nothing ?
         Msg("nothing states what ", CallText(atype), " returns", StatingTrait(atype), "; write `@assume` before the call with its result's type, `@assume f(x)::R`, or a function of your own that states it") :
         Msg("nothing states at which types ", CallText(atype), " calls ", given, "; write its loop, or a function of your own that takes the function at a stated signature, `f::Callable{Tuple{A}, R}`"))
     return nothing
@@ -3609,7 +3618,9 @@ function made_by_fields(interp::BoundsInterp, st::State, sv, @nospecialize(fm), 
     x === nothing && return nothing
     vs, t = TypeVar[], x.method.sig
     while t isa UnionAll; push!(vs, t.var); t = t.body; end
-    X = (Base.unwrap_unionall(t)::DataType).parameters[1].parameters[1]
+    C = (Base.unwrap_unionall(t)::DataType).parameters[1]
+    # (`Q{T}(x)`: the method is of every `T`, the call names one)
+    X = C isa UnionAll ? target_of(argtypes[1]) : C.parameters[1]
     X = X isa UnionAll ? (try X{x.sparams...} catch; nothing end) : at_vars(X, Pair{TypeVar,Any}[v => p for (v, p) in zip(vs, x.sparams)])
     (X isa DataType && isconcretetype(X) && fieldcount(X) == length(argtypes) - 1) || return nothing
     row!(st, sv, :implicit, atype)
@@ -4251,7 +4262,7 @@ end
 # assumption is not needed. Else its result is a `T`, asserted when it runs, and what the assumption says is not asked: whose
 # code `f` is, what its result is, whether it has a method at every type. Not among it, and a fault as at any call: code the
 # call is given that no check read, an argument that leaves the call to dispatch, a call that raises whatever its types.
-# (what the code the call is given runs at stays asked, with the others: `:given` where the callee's signature states it)
+# (what the code the call is given runs at stays asked, with the others: `:given`)
 const ASSUMED_KINDS = (:nomethod, :undeclared)
 # a function no one checks, at some depth of a type
 names_callable(@nospecialize(t), d::Int = 0) = d < 8 && (t isa Union ? names_callable(t.a, d + 1) || names_callable(t.b, d + 1) :
