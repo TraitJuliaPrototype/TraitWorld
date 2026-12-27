@@ -1179,6 +1179,7 @@ at its first use.
 function _declared_set_problems(@nospecialize(X), @nospecialize(member))
     tn = (Base.unwrap_unionall(X)::DataType).name
     problems = String[]
+    member isa UnionAll && return problems       # a family: each member is checked at its first use
     world = Base.get_world_counter()
     for f in _declared_functions()
         for e in _entries(f)

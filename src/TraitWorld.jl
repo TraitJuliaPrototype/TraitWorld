@@ -83,6 +83,9 @@ using .BaseTraits
 export HasLength, HasTLength, lengthtype, IntegerLike, Additive, Arithmetic, Floatable, FloatLike, Elementary, Comparable, Bounded, Iterable, Reiterable, iterstate, Indexable, MutableIndexable,
        Resizable, Keyed, Solvable, LinearOp, apply!, BoundedText, textbound, HasProperty, asvector, IndexableVector, retain!,
        ConvertsTo, check_laws, LawFailure
+# a value that may be missing, as one type: Base's, which Base does not export
+using Base: Option
+export Option
 
 # TraitBase (traits §10.5): the fully typed surface of Base and the standard libraries, and the option `surface` (traits §13)
 include("traitbase.jl")
