@@ -3396,7 +3396,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         return other_owner_open_call(interp, st, sv, kft, fm, atype, argtypes, max_methods)
     end
     # (a value of a trait, read at its box or typed by its set, and one of an abstract type: some type's under it, for which a package may have a method)
-    if is_julias(fm) && !(kft in BY_LOWERING)
+    if fm isa Module && !within(fm, st.root) && !(kft in BY_LOWERING)
         opened = opened_args(st, argtypes, atype)
         opened === argtypes || return closed_over(CC.abstract_call(interp, CC.ArgInfo(nothing, opened), si, sv, max_methods), interp, st, sv, argtypes, opened)
     end
