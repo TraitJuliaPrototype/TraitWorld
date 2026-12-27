@@ -859,7 +859,10 @@ function substitute(@nospecialize(T), sub::IdDict{Any,Any}, depth::Int = 0)
     if T isa Union
         return Union{Any[substitute(x, sub, depth + 1) for x in Base.uniontypes(T)]...}
     elseif T isa UnionAll
-        return UnionAll(T.var, substitute(T.body, sub, depth + 1))
+        v = T.var
+        ub = substitute(v.ub, sub, depth + 1)
+        ub === v.ub || (v = TypeVar(v.name, v.lb, ub))
+        return UnionAll(v, substitute(v === T.var ? T.body : T{v}, sub, depth + 1))
     elseif T isa Core.TypeofVararg
         return isdefined(T, :N) ? Vararg{substitute(T.T, sub, depth + 1), T.N} : Vararg{substitute(T.T, sub, depth + 1)}
     elseif T isa DataType && !isempty(T.parameters)
