@@ -96,6 +96,14 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
     foreach(x -> args[x[1]+1] = x[2], stored)
     at = CC.argtypes_to_type(args)
     d = by_declaration(interp, st, sv, at, args)
+    if d === nothing && !holds_standin(st, at)
+        # (a container of known items: each value converted, then the build's question at the types that are stored)
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        q = Any[stored, args, argtypes]
+        return in_turn(rs -> length(rs) < length(q[1]) ? Any[Const(convert), Const(q[1][length(rs)+1][2]), q[3][q[1][length(rs)+1][1]+1]] :
+                             length(rs) == length(q[1]) ? q[2] : rs[end], interp, st, sv, argtypes, atype, max_methods)
+    end
     d === nothing && return nothing
     mark!(st, sv, :declared)
     row!(st, sv, :declared, atype)
@@ -186,6 +194,10 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
     # (`X[a, b]`: Base's method at any type gives a `Vector{X}`, of items that are each an `X`)
     if kft === typeof(getindex) && length(argtypes) >= 2 && !(argtypes[2] isa Core.TypeofVararg) && widenconst(argtypes[2]) <: Type && (X = target_of(argtypes[2])) !== Any && !Base.has_free_typevars(X)
         return all(a -> ask_below(st, widenconst(Base.unwrapva(a)), X), argtypes[3:end]) ? Vector{X} : nothing
+    end
+    # (`[x]`: of what the one item is)
+    if kft === typeof(Base.vect) && length(argtypes) == 2 && !(argtypes[2] isa Core.TypeofVararg) && (T = widenconst(argtypes[2]); T !== Any && !(T <: Type) && !exact(st, T))
+        return Vector{E} where {E <: T}
     end
     ts = Any[]
     for i in 2:length(argtypes)
@@ -352,6 +364,8 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         # (the code at each number, as many as a number written, or `Val`, says)
         N = n != 2 ? nothing : args[2] isa Const && args[2].val isa Int ? args[2].val : ts[2] === Int ? -1 : isa_name(ts[2], Val) && isconcretetype(ts[2]) ? ts[2].parameters[1] : nothing
         N isa Int && isconcretetype(ts[1]) && julias_alone(st, atype) || return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
         q = Any[args[1], N]
         return in_turn(rs -> isempty(rs) ? Any[q[1], Int] : rs[1] === Union{} ? nothing : 0 <= q[2] <= 32 ? NTuple{q[2], rs[1]} : Tuple{Vararg{rs[1]}}, interp, st, sv, argtypes, atype, max_methods)
     elseif n == 2 && (what !== :order || kft in (typeof(argmax), typeof(argmin)))
@@ -524,6 +538,13 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         q = Any[argtypes[2], IOBuffer, argtypes[3:end]...]
         return in_turn(rs -> isempty(rs) ? q : String, interp, st, sv, argtypes, atype, max_methods)
     end
+    # (the greatest of several, two at a time)
+    if kft in (typeof(max), typeof(min)) && length(argtypes) > 3 && julias_alone(st, atype)
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        q = Any[Const(kft.instance), argtypes[2:end]]
+        return in_turn(rs -> length(rs) == length(q[2]) - 1 ? rs[end] : Any[q[1], isempty(rs) ? q[2][1] : rs[end], q[2][length(rs)+2]], interp, st, sv, argtypes, atype, max_methods)
+    end
     length(argtypes) == 3 || return nothing
     if kft === typeof(!=)
         only_default(st, atype, default_method(!=, Tuple{Any, Any})) || return nothing
@@ -532,6 +553,14 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         ps = isa_name(a, Array) && isa_name(b, Array) ? Any[(a.parameters[1], b.parameters[1])] :
              known_tuple(a) && known_tuple(b) && length(a.parameters) == length(b.parameters) ? Any[zip(a.parameters, b.parameters)...] : return nothing
         julias_alone(st, atype) || return nothing
+    elseif kft === typeof(convert)
+        # (a tuple to a tuple type of as many: item by item)
+        T = target_of(argtypes[2])
+        known_tuple(T) && known_tuple(b) && length(T.parameters) == length(b.parameters) && julias_alone(st, atype) || return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        q = Any[T, Any[(S, x) for (S, x) in zip(T.parameters, b.parameters) if !ask_below(st, x, S)]]
+        return in_turn(rs -> length(rs) < length(q[2]) ? Any[Const(convert), Const(q[2][length(rs)+1][1]), q[2][length(rs)+1][2]] : q[1], interp, st, sv, argtypes, atype, max_methods)
     else
         return nothing
     end
@@ -599,7 +628,7 @@ function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     filled == (n == 3) || return nothing
     if kft === Type{Base.IteratorSize}
         exact(st, J) && alone(Base.IteratorSize, J) && alone(Base.IteratorSize, Type{J}) || return nothing
-        return J <: AbstractArray ? said(Base.HasShape{ndims(J)}) : J <: Union{AbstractDict, AbstractSet} || only_default(st, Tuple{kft, Type{J}}, default_method(Base.IteratorSize, Tuple{Type{Int}})) ? said(Base.HasLength) : nothing
+        return J <: AbstractArray ? said(Base.HasShape{ndims(J)}) : J <: Union{AbstractDict, AbstractSet} || only_default(st, Tuple{kft, Type{J}}, default_method(Base.IteratorSize, Tuple{Type{Nothing}})) ? said(Base.HasLength) : nothing
     elseif kft === typeof(string)
         # (a string is its own `string`; any other value of a type of no method of its own is printed)
         return exact(st, J) && !(J <: AbstractString) && only_default(st, atype, default_method(string, Tuple{Int, Int})) ? said(String) : nothing
