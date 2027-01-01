@@ -94,6 +94,22 @@ export TraitBase, SurfaceError, SurfaceUse, surface_uses, surface_forms
 # The hooks the runtime and Base call through `invokelatest` or `jl_apply`: precompiled, so that no session
 # compiles them at its first package load (W-121, E-286: `_strict_at_load!` took half of TraitWorld's load)
 precompile(_strict_at_load!, (Base.PkgId,))
+precompile(_check_at_load!, (Base.PkgId,))         # the members' check instances, at each package load
+precompile(_check_ended, ())
+precompile(_MemberAt, (Type, How))
+precompile(Tuple{Type{Ref{Any}}, Type})
+precompile(Base.cconvert, (Type{Ptr{Any}}, Base.RefValue{Any}))
+precompile(min, (Int, Int, Int))
+# the prompt's inputs (traits §16): at the load, and at each input
+precompile(_inputs_at_load!, (Base.PkgId,))
+precompile(_note_inputs!, (Any,))
+precompile(_prompt_history, ())
+precompile(_inputs_before!, (_Prompt,))
+precompile(_note_input, (Any,))
+precompile(_note_last_input, (Any,))
+precompile(Tuple{typeof(_runtime_site), Function, Expr})
+precompile(Tuple{typeof(_runtime_site), Function, _Prompt})
+precompile(Tuple{typeof(_runtime_site), Function, Nothing})
 precompile(_report_at_load!, (Base.PkgId,))
 precompile(_report_endings!, (Vector{Any},))
 precompile(_ambiguities_at_load!, (Base.PkgId,))   # rule 17, at each package load (gate n75)
