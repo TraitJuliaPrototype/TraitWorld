@@ -1103,7 +1103,9 @@ function _declared_result_hint(io::IO, ex::TypeError)
     T = ex.expected
     print(io, "\n  The method breaks the declaration, and the code that called it takes a result only within it. ",
           "Return within ", T, T === Nothing ? " (end the method with `nothing`)" : "",
-          ", or write the method's result; `check_declared(M)` lists the methods of a module that break a declaration.")
+          ", or write the method's result; ", occursin("` is a member of `", ex.context) ?
+          "`check_fully_typed(M)` lists the results of a module's methods outside a trait's contract." :
+          "`check_declared(M)` lists the methods of a module that break a declaration.")
     return nothing
 end
 

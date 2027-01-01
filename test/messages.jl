@@ -44,6 +44,7 @@ using .MsgLib: MShape, marea, mname, mdouble, mlabel
     @test thrown(:(mlabel(MAny("a")) == "a" || error())) === nothing
     e = thrown(:(mlabel(MAny(1))))
     @test e isa TypeError && occursin("a member of `MShape`, which declares `mname", msg(e)) && occursin("got a value of type Int64", msg(e))
+    @test occursin("`check_fully_typed(M)` lists", msg(e)) && !occursin("check_declared", msg(e))    # the tool that lists an operation's
 
     @eval begin
         struct MOk; r::Float64; end
