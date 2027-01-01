@@ -264,6 +264,7 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
         n == 2 && X === Pair && return of_types(st, Pair, ts)
         n == 1 && X === Ref && return of_types(st, Base.RefValue, ts)
         n == 1 && X === Some && return of_types(st, Some, ts)
+        n == 1 && isa_name(X, Ref) && ask_below(st, ts[1], X.parameters[1]) && return Base.RefValue{X.parameters[1]}
         n == 2 && X isa DataType && X.name === (Base.unwrap_unionall(Pair)::DataType).name && isconcretetype(X) && ask_below(st, ts[1], X.parameters[1]) && ask_below(st, ts[2], X.parameters[2]) && return X
         n == 2 && X === Base.Generator && return of_types(st, Base.Generator, Any[ts[2], ts[1]])
         n == 2 && X === Iterators.Filter && return of_types(st, Iterators.Filter, ts)
@@ -707,6 +708,10 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         ps = isa_name(a, Array) && isa_name(b, Array) ? Any[(a.parameters[1], b.parameters[1])] :
              known_tuple(a) && known_tuple(b) && length(a.parameters) == length(b.parameters) ? Any[zip(a.parameters, b.parameters)...] : return nothing
         julias_alone(st, atype) || return nothing
+    elseif kft === typeof(in)
+        # (an item of a tuple: each is compared)
+        known_tuple(b) && julias_alone(st, atype) || return nothing
+        ps = Any[(a, p) for p in b.parameters]
     elseif kft === typeof(isless)
         # (vectors, tuples and pairs are ordered by their items' order)
         A, B = Base.unwrap_unionall(a), Base.unwrap_unionall(b)
@@ -716,12 +721,12 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         q[1] = Const(isless)
         julias_alone(st, atype) || return nothing
     elseif kft === typeof(convert)
-        # (a tuple to a tuple type of as many: item by item)
-        T = target_of(argtypes[2])
-        known_tuple(T) && known_tuple(b) && length(T.parameters) == length(b.parameters) && julias_alone(st, atype) || return nothing
+        # (a tuple to a tuple type of as many, a pair to a pair type: item by item)
+        T, B = target_of(argtypes[2]), Base.unwrap_unionall(b)
+        (known_tuple(T) && known_tuple(b) && length(T.parameters) == length(b.parameters) || isa_name(T, Pair) && isconcretetype(T) && isa_name(B, Pair)) && julias_alone(st, atype) || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        q = Any[T, Any[(S, x) for (S, x) in zip(T.parameters, b.parameters) if !ask_below(st, x, S)]]
+        q = Any[T, Any[(S, open_vars(x)) for (S, x) in zip(T.parameters, B.parameters) if !ask_below(st, open_vars(x), S)]]
         return in_turn(rs -> length(rs) < length(q[2]) ? Any[Const(convert), Const(q[2][length(rs)+1][1]), q[2][length(rs)+1][2]] : q[1], interp, st, sv, argtypes, atype, max_methods)
     else
         return nothing

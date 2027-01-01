@@ -3337,7 +3337,13 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
         row === nothing || return given_calls(done(d), interp, st, sv, row, atype, max_methods)
-        given === nothing || own || (unstated!(st, sv, fm, atype, given); return done(d))
+        if given !== nothing && !own
+            # (given items of a type below a known one, `any(p, map(f, v))`: as at that type)
+            c = is_julias(fm) ? at_bounds(interp, st, sv, kft, argtypes, max_methods) : nothing
+            c === nothing || return c
+            unstated!(st, sv, fm, atype, given)
+            return done(d)
+        end
         return d === Union{} ? done(d) : bottom_checked(interp, st, sv, inner(:declared), atype, fm)
     end
     # the library's function at no open value (an owner like any other: the review of ne4, A4): at a value of no known
@@ -3926,7 +3932,7 @@ function lacks_text(@nospecialize(kft), ls::Vector)
     isempty(none) || return :nomethod, Msg("no method: ", text(none), is_conversion(none[1][1]) ? stated_by(none[1][1]) : "")
     return :lacks, Msg(text(ls), ", which the bound does not state", StatingTrait(ls[1][1]))
 end
-# (the trait whose bound would state such a call, found where the text is read)
+# (the trait whose bound would state such a call, and what to write where none does; found where the text is read)
 struct StatingTrait
     sig::Any
 end
@@ -3935,6 +3941,10 @@ function Base.print(io::IO, x::StatingTrait)
     X = F === typeof(isless) ? TW.Comparable : F isa DataType && TW._is_operation_fn(F) ? TW._operation_of(F) : nothing
     X === nothing || print(io, " (a bound by `", X, "` states it)")
     F in (typeof(<), typeof(<=), typeof(>), typeof(>=)) && print(io, " (a bound by `FloatLike` or `IntegerLike` states it; `Comparable`'s order is `isless`)")
+    F === typeof(something) && print(io, " (a value of an open type may be a `Some`, or `nothing`, itself: `x === nothing ? y : x` is the first that is given)")
+    F === typeof(Base.vect) && print(io, " (items of several types: `X[x, y]` names the type they are kept at)")
+    ps = (Base.unwrap_unionall(x.sig)::DataType).parameters
+    any(p -> (p = Base.unwrapva(p); p isa UnionAll && isa_name(Base.unwrap_unionall(p), Array)), ps) && print(io, " (`[x]` holds items of `x`'s own type, which may be below the variable's: `T[x]` holds any `T`)")
 end
 # What was read and says nothing is no part of the caller's verdict, as an operation's candidates are none: what it ran, and
 # the frames it inferred from the pass's `from`th on (a loop's first round leaves some that no edge names)

@@ -180,7 +180,7 @@ mutable struct _SigBuild
     vars::Vector{StandInVar}
     next::Int
     unhandled::Vector{String}
-    members::Bool       # a variable bounded by a trait with a same-type operation at a stand-in under it (not at a place)
+    members::Bool       # a variable bounded by a trait at a stand-in under it (not at a place)
 end
 _SigBuild(; members::Bool = true) = _SigBuild(StandInVar[], 0, String[], members)
 
@@ -210,17 +210,13 @@ function _at_type_trait(@nospecialize(X))
     return false
 end
 
-# The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): where the trait has a same-type operation, or
-# one at the type,
-# one opaque stand-in declared under it, which the compiler reads as a member (compiler §7.1), so that two values of the
-# variable are of one type, as at every member (`length(xs) + one(length(xs))` at `HasLength`'s `L`, `a + b` at
-# `T <: Arithmetic`); else the box, a value known by its trait.
-# `inside`: the variable stands inside a type (`Wr{T}`, `Vector{T}`). The box is right for a value, whose member the box forwards to;
-# inside a type it is none of the members' types: `Wr{Dynamic{X}}` is one type, and what holds at `Wr{Int}`, a membership or a
-# method of its own, is not seen there (findings 418, 420). (But under a `Callable`: a function is kept in its box or its wrapper, which
-# the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands, traits T-200.)
-function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc); inside::Bool = true)
-    if b.members && (inside && !_is_all(Xc) && !_is_callable(Xc) || _same_type_trait(Xc))
+# The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): one opaque stand-in declared under it, which the compiler reads
+# as a member (compiler §7.1), so that two values of the variable are of one type, as at every member (`a + b` at `T <: Arithmetic`, `[x, y]`), and what
+# holds them names it (`Wr{T}`, `Vector{T}`). The box, a value known by its trait, is an argument's with no variable (`x::X`). (And a variable's under a
+# `Callable`: a function is kept in its box or its wrapper, which the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands,
+# traits T-200.)
+function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
+    if b.members && !_is_all(Xc) && !_is_callable(Xc)
         S = opaque_under(Xc, vv.k)
         if S !== nothing
             vv.kind = :member
@@ -430,10 +426,8 @@ function check_signature(m::Method; sig = m.sig)
         elseif _istrait_type(ub)
             vv = _newvar!(b, v.name, :trait, ub)
             Xc = _close_trait!(b, ub, string(v.name))
-            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself; elsewhere the box, or a stand-in
-            # under a trait with a same-type operation
-            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) :
-                _bounded_standin!(b, vv, Xc; inside = any(p -> p !== v && Base.has_typevar(Base.unwrapva(p), v), ps))
+            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself
+            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
         elseif ub === Any
             _newvar!(b, v.name, :open, Any).standin
         elseif ub isa Type && Base.isdispatchelem(ub)
