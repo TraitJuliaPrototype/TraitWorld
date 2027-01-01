@@ -1490,7 +1490,7 @@ function Base.show(io::IO, ::MIME"text/plain", r::FullyTypedReport)
         m = length(r.asserted)
         print(io, "\n  ", m, m == 1 ? " result of a member by use is" : " results of members by use are", " asserted within an ",
               "operation's declared result, which the build cannot show (where one returns outside it, the binary raises ",
-              "`TypeError` and a session returns the value; compiler §7.6):")
+              "`TypeError`, as trait code does in a session; compiler §7.6):")
         for a in first(r.asserted, 6)
             print(io, "\n  ", a)
         end
