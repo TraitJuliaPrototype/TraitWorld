@@ -180,6 +180,7 @@ asked!(st::State, kind::Symbol, @nospecialize(a), @nospecialize(b) = nothing) = 
 function ask_declared!(st::State, @nospecialize(ft), @nospecialize(atype))
     es = Any[]
     ps = (Base.unwrap_unionall(atype)::DataType).parameters
+    ps[1] === typeof(Core.kwcall) && ft !== ps[1] && (ps = Core.svec(ft, ps[4:end]...))      # (a call with a keyword: the function's own arguments)
     for i in 2:length(ps)
         p = ps[i]
         p isa Core.TypeofVararg && break
@@ -3769,10 +3770,11 @@ function places_of(@nospecialize(T))
     (u isa DataType && u <: Tuple && !any(p -> p isa Core.TypeofVararg, u.parameters)) || return nothing
     return names, Any[u.parameters...]
 end
-# what a container holds, by the parameters of its array, set or dictionary type (`Vector{E} where E<:T`, what a comprehension gives: by the bound)
+# what a container holds, by the parameters of its array, set or dictionary type (`Vector{E} where E<:T`, what a comprehension gives: by the bound); none where it is one by
+# its membership alone
 function held(@nospecialize(S), @nospecialize(A))
     D = Base.unwrap_unionall(S)
-    while D isa DataType && D.name !== Base.unwrap_unionall(A).name; D = supertype(D); end
+    while D.name !== Base.unwrap_unionall(A).name; D === Any && return Any[]; D = supertype(D); end
     return Any[open_vars(p) for p in D.parameters]
 end
 const KINDS = Any[AbstractArray, AbstractSet, AbstractDict]

@@ -25,6 +25,8 @@ function own_there(st::State, @nospecialize(atype))
     return all_own(st, matches(under_bound(st, atype)[3]))
 end
 all_own(st::State, ms) = ms isa Vector && !isempty(ms) && all(mm -> within((mm::Core.MethodMatch).method.module, st.root), ms)
+# (a tuple of any length, all of one type: the rest of a call's arguments, `x::T...`)
+long_tuple(@nospecialize(t)) = t isa DataType && t.name === Tuple.name && !Base.has_free_typevars(t) && length(t.parameters) == 1 && Base.isvarargtype(t.parameters[1])
 # whether a type is a tuple whose length and elements the call knows, each a type or a stand-in
 known_tuple(@nospecialize(t)) = t isa DataType && t.name === Tuple.name && !Base.has_free_typevars(t) && !any(p -> p isa Core.TypeofVararg, t.parameters)
 is_index(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t !== Union{} && t <: Integer)
@@ -61,16 +63,21 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
         ask_below(st, widenconst(argtypes[4]), T) && return done(argtypes[4])
         return converted_to(interp, st, sv, T, argtypes[4], si, max_methods)
     end
-    # (a constructor states its result by its name: a type of Julia's called makes one of it. A function given to one goes where its type says)
+    # (a constructor states its result by its name: a type of Julia's called makes one of it, of values it converts. A function given to one goes where its type says)
     if kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && isconcretetype(X) && is_julias(X.name.module))
+        unsaid, st.unsaid = st.unsaid, false
+        r = unsaid ? nothing : by_items(interp, st, sv, kft, atype, argtypes, max_methods)
+        r === nothing || return r
         given = first_given(st, kft, argtypes)
-        given === nothing || names(X, given) || X === Task || return nothing
+        C = held_by(st, X, argtypes[2:end])
+        (given === nothing || names(X, given) || X === Task) && C !== nothing || return nothing
         mark!(st, sv, :declared)
         row!(st, sv, :declared, atype)
         settles!(interp, st, sv, fm, atype)
         # (a task calls its code with no argument; what the code returns is in no type of the task)
-        q = argtypes[2:end]
-        return X === Task && given !== nothing ? in_turn(rs -> isempty(rs) ? q[1:1] : Task, interp, st, sv, argtypes, atype, max_methods) : done(X)
+        q = X === Task && given !== nothing ? Any[argtypes[2:2]] : Any[Any[Const(convert), Const(E), V] for (E, V) in C if !ask_below(st, V, E)]
+        isempty(q) && return done(X)
+        return in_turn(rs -> length(rs) < length(q) ? q[length(rs)+1] : X, interp, st, sv, argtypes, atype, max_methods)
     end
     r = made_of(st, kft, atype, argtypes)
     if r !== nothing && julias_alone(st, atype)
@@ -125,11 +132,6 @@ converted_to(interp::BoundsInterp, st::State, sv, @nospecialize(T), @nospecializ
 # a tuple is Julia's whatever it holds, and a `Pair` where Base's method is the only one: read as the builtin it is
 function as_builtin(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, n::Int)
     t = widenconst(argtypes[2])
-    # (a tuple of any length, all of one type)
-    if t isa DataType && t.name === Tuple.name && length(t.parameters) == 1 && Base.isvarargtype(t.parameters[1]) && !Base.has_free_typevars(t) && kft === typeof(iterate) && n <= 3
-        return Union{Nothing, Tuple{Base.unwrapva(t.parameters[1]), Int}}
-    end
-    t isa DataType && t.name === Tuple.name && kft === typeof(length) && n == 2 && !known_tuple(t) && !Base.has_free_typevars(t) && return Int
     # (a call's keywords without those the callee takes, which Julia writes in a method with keywords)
     if kft === typeof(Base.structdiff) && n == 3 && (N = nt_names(t)) !== nothing && (K = nt_types(t)) isa DataType && CC.isType(widenconst(argtypes[3])) &&
        (M = nt_names(widenconst(argtypes[3]).parameters[1])) !== nothing
@@ -147,7 +149,7 @@ function as_builtin(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @no
     kft === typeof(getindex) && n == 2 && isa_name(Base.unwrap_unionall(t), Base.RefValue) && only_default(st, atype, default_method(getindex, Tuple{Base.RefValue{Int}})) &&
         return CC.builtin_tfunction(interp, getfield, Any[argtypes[2], Const(:x)], sv)
     pair = isa_name(Base.unwrap_unionall(t), Pair)
-    (known_tuple(t) || pair) || return nothing
+    (pair || t isa DataType && t.name === Tuple.name && !Base.has_free_typevars(t)) || return nothing
     if kft === typeof(getindex) && n == 3 && is_index(argtypes[3])
         pair && !only_default(st, atype, default_method(getindex, Tuple{Pair, Int})) && return nothing
         return CC.builtin_tfunction(interp, getfield, argtypes[2:3], sv)
@@ -157,6 +159,16 @@ function as_builtin(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @no
         return x === Union{} ? Union{} : CC.tuple_tfunc(CC.typeinf_lattice(interp), Any[x, Int])
     end
     pair && return nothing
+    kft === Type{Base.IteratorSize} && n == 2 && return Base.HasLength
+    # (a tuple of any length; of its items where all are of one type)
+    if !known_tuple(t)
+        kft === typeof(length) && n == 2 && return Int
+        kft === typeof(isempty) && n == 2 && return Bool
+        kft === typeof(first) && n == 2 && return CC.builtin_tfunction(interp, getfield, Any[argtypes[2], Const(1)], sv)
+        long_tuple(t) || return nothing
+        x = Base.unwrapva(t.parameters[1])
+        return kft === typeof(iterate) && n <= 3 ? Union{Nothing, Tuple{x, Int}} : kft === typeof(last) && n == 2 ? x : nothing
+    end
     k = length(t.parameters)
     kft === typeof(length) && n == 2 && return Const(k)
     kft === typeof(isempty) && n == 2 && return Const(k == 0)
@@ -191,6 +203,27 @@ function tuples_of(@nospecialize(T))
     end
     return Any[Tuple{t...} for t in out]
 end
+# what a container of Julia's, called with these values, converts: `(the type it holds, the value's)`; `nothing`: not known (a container given to it, `by_items`)
+function held_by(st::State, X::DataType, args::Vector{Any})
+    ts = Any[widenconst(Base.unwrapva(a)) for a in args]
+    of(Es, Vs) = Tuple{Any,Any}[(E, open_vars(V)) for (E, V) in zip(Es, Vs)]
+    (isa_name(X, Pair) || isa_name(X, Base.RefValue)) && return length(ts) == length(X.parameters) ? of(X.parameters, ts) : of((), ())
+    if isa_name(X, Array)
+        length(ts) == 1 && ts[1] !== Union{} && ts[1] <: AbstractArray || return of(X.parameters, Any[t for t in ts[1:min(end, 1)] if t <: Union{Nothing, Missing}])
+        S = isstandin(st, ts[1]) ? get(st.bound, ts[1], Any) : ts[1]
+        Vs = Base.unwrap_unionall(S) isa DataType ? held(S, AbstractArray) : Any[]
+        return isempty(Vs) ? nothing : of(X.parameters[1:1], Vs)
+    elseif isa_name(X, Dict) || isa_name(X, IdDict)
+        ps = Any[Base.unwrap_unionall(t) for t in ts]
+        return all(p -> isa_name(p, Pair), ps) ? reduce(vcat, Any[of(X.parameters, p.parameters) for p in ps]; init = of((), ())) : nothing
+    elseif isa_name(X, Set)
+        return isempty(ts) ? of((), ()) : nothing
+    elseif X.name === Tuple.name && length(ts) == 1
+        t = ts[1]
+        return known_tuple(t) ? of(X.parameters, t.parameters) : isa_name(t, Array) ? Tuple{Any,Any}[(E, t.parameters[1]) for E in X.parameters] : nothing
+    end
+    return of((), ())
+end
 const FIX2 = Any[typeof(f) for f in (isequal, ==, !=, <, <=, >, >=, in, ∉, startswith, endswith)]
 function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any})
     # (`X[a, b]`: Base's method at any type gives a `Vector{X}`, of items that are each an `X`)
@@ -205,7 +238,7 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
     for i in 2:length(argtypes)
         argtypes[i] isa Core.TypeofVararg && return nothing
         t = widenconst(argtypes[i])
-        (isconcretetype(t) || known_tuple(t)) && !(t <: Type) || return nothing
+        (isconcretetype(t) || known_tuple(t) || long_tuple(t)) && !(t <: Type) || return nothing
         push!(ts, t)
     end
     n = length(ts)
@@ -224,12 +257,15 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
         n == 2 && X isa DataType && X.name === (Base.unwrap_unionall(Pair)::DataType).name && isconcretetype(X) && ask_below(st, ts[1], X.parameters[1]) && ask_below(st, ts[2], X.parameters[2]) && return X
         n == 2 && X === Base.Generator && return of_types(st, Base.Generator, Any[ts[2], ts[1]])
         n == 2 && X === Iterators.Filter && return of_types(st, Iterators.Filter, ts)
+        n == 1 && X === Iterators.Flatten && return of_types(st, Iterators.Flatten, ts)
         # (the box of a member)
         n == 1 && is_box_type(X) && !Base.has_free_typevars(X) && isempty(TW._signatures_of(X.parameters[1])) && ask_below(st, ts[1], X.parameters[1]) && !is_box_type(ts[1]) && return X
         return nothing
     end
     n == 1 && kft === typeof(enumerate) && return of_types(st, Iterators.Enumerate, ts)
     kft === typeof(zip) && all(t -> exact(st, t), ts) && return Iterators.Zip{Tuple{ts...}}
+    n == 1 && kft === typeof(Iterators.flatten) && return of_types(st, Iterators.Flatten, ts)
+    kft === typeof(Iterators.product) && all(t -> exact(st, t), ts) && return Iterators.ProductIterator{Tuple{ts...}}
     n == 2 && kft === typeof(Iterators.filter) && return of_types(st, Iterators.Filter, ts)
     kft === typeof(Base.vect) && all(t -> t === ts[1], ts) && return exact(st, ts[1]) ? Vector{ts[1]} : Vector{E} where {E <: ts[1]}
     return nothing
@@ -271,36 +307,82 @@ end
 # What this cannot say (an item's type not known, a result of several types) is asked as without it.
 code_at(@nospecialize(F)) = F isa DataType && isdefined(F, :instance) ? Const(F.instance) : F
 const Zip, Enumerate = Iterators.Zip, Iterators.Enumerate
-zipped(@nospecialize(J)) = Any[J.parameters[1].parameters...]
-# the containers whose items a value gives, `zip` and `enumerate` taken apart
-function leaves!(out::Vector{Any}, @nospecialize(J))
-    isa_name(J, Enumerate) ? leaves!(out, J.parameters[1]) : isa_name(J, Zip) ? foreach(K -> leaves!(out, K), zipped(J)) : push!(out, J)
-    return out
-end
-# the item and the state of a container of Julia's own, `(item, state)`; of an array through one of these, its items one by one
-const ONE_BY_ONE = Any[Base.SkipMissing, Iterators.Reverse, Iterators.Take, Iterators.Drop]
-const ONE_STATE = Any[Int, Tuple{StepRange{Int,Int}, Int}, Tuple{Int, Int}, Int]
-known_item(@nospecialize(J)) = isa_name(J, Array) ? (J.parameters[1], Int) : (w = findfirst(W -> isa_name(J, W), ONE_BY_ONE)) !== nothing ?
-    (isa_name(J.parameters[1], Array) ? (w == 1 ? CC.typesubtract(J.parameters[1].parameters[1], Missing, 0) : J.parameters[1].parameters[1], ONE_STATE[w]) : nothing) :
-    J in (UnitRange{Int}, Base.OneTo{Int}, StepRange{Int,Int}) ? (Int, Int) : nothing
-# the item and the state from the leaves' own, in order
-function item_of(@nospecialize(J), xs::Vector{Any})
-    isa_name(J, Enumerate) && ((x, s) = item_of(J.parameters[1], xs); return (Tuple{Int, x}, Tuple{Int, s}))
-    if isa_name(J, Zip)
-        ys = Any[item_of(K, xs) for K in zipped(J)]
-        return (Tuple{first.(ys)...}, Tuple{last.(ys)...})
+# Julia's own lazy containers, each of the containers it is made of
+const LAZY = IdDict{Any,Any}(Zip => J -> J.parameters[1].parameters, Iterators.ProductIterator => J -> J.parameters[1].parameters, Iterators.Filter => J -> J.parameters[2:2],
+    (W => (J -> J.parameters[1:1]) for W in (Enumerate, Base.Generator, Iterators.Flatten, Base.SkipMissing, Iterators.Reverse, Iterators.Take, Iterators.Drop))...)
+lazy(@nospecialize(J)) = (for (W, parts) in LAZY; isa_name(J, W) && return (W, Any[parts(J)...]); end; nothing)
+is_range(@nospecialize(J)) = J in (UnitRange{Int}, Base.OneTo{Int}, StepRange{Int,Int})
+# The item and the state of a container, `(item, state)`: of Julia's own by what they are, its lazy ones taken apart, a comprehension's by its code at an item, any other's by its
+# `iterate`. `ask(call...)` is a call's result, or, where it is not asked yet, the call (a `Vector{Any}`), which is handed up. `nothing`: not known
+function items_of(ask, @nospecialize(J))
+    isa_name(J, Array) && return (J.parameters[1], Int)
+    long_tuple(J) && return (Base.unwrapva(J.parameters[1]), Int)
+    is_range(J) && return (Int, Int)
+    J isa DataType && isconcretetype(J) || return nothing
+    L = lazy(J)
+    if L === nothing
+        R = ask(Const(iterate), J)
+        R isa Vector{Any} && return R
+        R = CC.typesubtract(R, Nothing, 0)
+        return R isa DataType && R <: Tuple && length(R.parameters) == 2 && !Base.isvarargtype(R.parameters[2]) ? (R.parameters[1], R.parameters[2]) : nothing
     end
-    return popfirst!(xs)
+    W, parts = L
+    W === Iterators.Reverse && !(isa_name(parts[1], Array) || is_range(parts[1]) || parts[1] <: Tuple) && return nothing
+    xs, ss = Any[], Any[]
+    for K in parts
+        x = items_of(ask, K)
+        x isa Tuple || return x
+        x[1] === Union{} && return (Union{}, Int)        # (no item: no code is run)
+        push!(xs, x[1]); push!(ss, x[2])
+    end
+    W === Zip && return (Tuple{xs...}, Tuple{ss...})
+    W === Iterators.ProductIterator && return (Tuple{xs...}, Any)
+    X, S = xs[1], ss[1]
+    W === Enumerate && return (Tuple{Int, X}, Tuple{Int, S})
+    W === Base.SkipMissing && return (CC.typesubtract(X, Missing, 0), S)
+    W === Iterators.Reverse && return (X, isa_name(parts[1], Array) ? Tuple{StepRange{Int,Int}, Int} : Any)
+    W === Iterators.Take && return (X, Tuple{Int, S})
+    W === Iterators.Drop && return (X, S)
+    if W === Iterators.Flatten
+        y = items_of(ask, X)
+        return y isa Tuple ? (y[1], Any) : y
+    end
+    f = code_at(J.parameters[W === Base.Generator ? 2 : 1])
+    isconcretetype(widenconst(f)) || is_fix2(widenconst(f)) || return nothing
+    R = ask(item_call(f, X)...)
+    R isa Vector{Any} && return R
+    W === Base.Generator && return R === Union{} ? nothing : (R, S)
+    return R === Bool ? (X, S) : nothing
 end
-# the number of dimensions of what is collected from it; `nothing`: not known here
-function dims_of(@nospecialize(J))
+# How many items there are, as Julia's `IteratorSize` says: `:length`, `:unknown`, or the number of dimensions; `nothing`: not known. Of a container of anybody's it is asked (`ask`, as above)
+function size_of(@nospecialize(J), ask = nothing)
     isa_name(J, Array) && return J.parameters[2]
-    known_item(J) === nothing || return 1
-    isa_name(J, Enumerate) && return dims_of(J.parameters[1])
-    isa_name(J, Zip) || return nothing
-    ds = Any[dims_of(K) for K in zipped(J)]
-    return !isempty(ds) && all(d -> d !== nothing && d === ds[1], ds) ? ds[1] : nothing
+    is_range(J) && return 1
+    (J isa DataType && J.name === Tuple.name || isa_name(J, Dict) || isa_name(J, Set)) && return :length
+    L = lazy(J)
+    if L === nothing
+        R = ask === nothing ? nothing : ask(Const(Base.IteratorSize), J)
+        return R isa Vector{Any} ? R : R === Base.HasLength ? :length : R === Base.SizeUnknown ? :unknown : isa_name(R, Base.HasShape) && isconcretetype(R) ? R.parameters[1] : nothing
+    end
+    W, parts = L
+    W in (Iterators.Filter, Base.SkipMissing) && return :unknown
+    if W === Iterators.Flatten      # (of tuples it may be known)
+        X = isa_name(parts[1], Array) ? parts[1].parameters[1:1] : known_tuple(parts[1]) ? parts[1].parameters : nothing
+        return isa_name(parts[1], Base.Generator) || X !== nothing && all(x -> isa_name(x, Array), X) ? :unknown : nothing
+    end
+    ss = Any[]
+    for K in parts
+        N = size_of(K, ask)
+        N === nothing || N isa Vector{Any} ? (return N) : push!(ss, N)
+    end
+    isempty(ss) && return nothing
+    W === Iterators.ProductIterator && return :unknown in ss ? :unknown : sum(s -> s === :length ? 1 : s, ss)
+    W in (Iterators.Take, Iterators.Drop) && return ss[1] === :unknown ? :unknown : :length
+    return foldr((a, b) -> a === b ? a : :unknown in (a, b) || !(:length in (a, b)) ? :unknown : :length, ss)
 end
+# (Julia's own, whose item type is the item's: no code is run for it)
+made_by_code(@nospecialize(J)) = (L = lazy(J); L !== nothing && (L[1] === Base.Generator || any(made_by_code, L[2])))
+of_long(@nospecialize(J)) = long_tuple(J) || (L = lazy(J); L !== nothing && any(of_long, L[2]))
 # the code at an item (what `isequal(x)` made: the call it is)
 is_fix2(@nospecialize(F)) = isa_name(Base.unwrap_unionall(F), Base.Fix2) && isconcretetype(fieldtype(F, :f))
 item_call(@nospecialize(f), @nospecialize(X)) = (F = widenconst(f); is_fix2(F) ? Any[code_at(fieldtype(F, :f)), X, fieldtype(F, :x)] : Any[f, X])
@@ -326,7 +408,11 @@ const BY_ITEMS = IdDict{Any,Symbol}(Type{Dict} => :dict, Type{Set} => :set, type
 const ORDERED = Any[typeof(f) for f in (sort, sort!, sortperm, issorted, partialsort, searchsortedfirst, searchsortedlast)]
 const FOLDS = IdDict{Any,Any}(typeof(sum) => +, typeof(prod) => *, typeof(maximum) => isless, typeof(minimum) => isless)
 function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
-    what = get(BY_ITEMS, kft, nothing)
+    what, into = get(BY_ITEMS, kft, nothing), nothing
+    # (`Set{T}(c)`, `Dict{K,V}(c)`: each item converted to what the container holds)
+    if CC.isType(kft) && (X = kft.parameters[1]; isconcretetype(X) && any(W -> isa_name(X, W), (Dict, IdDict, Set)))
+        what, into = isa_name(X, Set) ? :set : :dict, Any[X.parameters...]
+    end
     (what === nothing || any(a -> a isa Core.TypeofVararg, argtypes)) && return nothing
     # the keywords, each of its type: a fold's `init`, an order's `by`, `lt` and `rev`
     given = k -> nothing
@@ -341,15 +427,17 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     end
     ts = Any[widenconst(a) for a in args]
     n = length(ts)
-    # the container, the code run at each item, a filter's test, the operation that joins two results; `J2`: a second container, for `map(f, v, w)`
-    J, J2, f, test, op, out = nothing, nothing, nothing, nothing, get(FOLDS, kft, nothing), nothing
+    # the container, the code run at each item, the operation that joins two results; `J2`: a second container, for `map(f, v, w)`
+    J, J2, f, op, out = nothing, nothing, nothing, get(FOLDS, kft, nothing), nothing
     if what in (:iterate, :collect, :dict, :set, :item)
-        n == 1 || what === :iterate && n == 2 || return nothing
+        # (`collect(T, c)`, a comprehension `T[… for x in c if …]`: each item converted to a `T`)
+        what === :collect && n == 2 && ts[1] <: Type && (ts[1] === Type{Any} || target_of(args[1]) !== Any) && (into = Any[target_of(args[1])]; popfirst!(ts))
+        length(ts) == 1 || what === :iterate && n == 2 || return nothing
         J = ts[1]
     elseif what === :join
         # (the items, after the stream there may be)
         i = n >= 1 && ts[1] <: IO ? 2 : 1
-        i <= n && isa_name(ts[i], Base.Generator) || return nothing
+        i <= n && (isa_name(ts[i], Base.Generator) || by_declaration(interp, st, sv, atype, argtypes) === nothing) || return nothing
         J, out = ts[i], i == 2 ? Nothing : all(t -> t in (String, Char), ts[2:end]) ? String : AbstractString
     elseif what === :scan
         n == 1 + (kft === typeof(accumulate)) || return nothing
@@ -387,78 +475,79 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         given(:by) === nothing || (f = code_at(given(:by)))
     end
     f === nothing || isconcretetype(widenconst(f)) || is_fix2(widenconst(f)) || return nothing
-    if what === :map && known_tuple(J)
+    if what === :map && (known_tuple(J) || long_tuple(J))
         julias_alone(st, atype) || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        ps, q = Any[J.parameters...], Any[f]
+        ps, q = Any[Base.unwrapva(p) for p in J.parameters], Any[f]
         us = unique(ps)
+        long_tuple(J) && return in_turn(rs -> isempty(rs) ? Any[q[1], us[1]] : Tuple{Vararg{rs[1]}}, interp, st, sv, argtypes, atype, max_methods)
         return in_turn(rs -> length(rs) < length(us) ? Any[q[1], us[length(rs)+1]] : Tuple{Any[rs[findfirst(==(p), us)] for p in ps]...}, interp, st, sv, argtypes, atype, max_methods)
     end
-    J isa DataType && isconcretetype(J) || return nothing
+    J isa DataType && (isconcretetype(J) || long_tuple(J)) || return nothing
     whole = J
     if isa_name(J, Base.Generator)
         f === nothing || return nothing
-        J, f = J.parameters[1], J.parameters[2]
-        f = code_at(f)
+        J, f = J.parameters[1], code_at(J.parameters[2])
+        isconcretetype(widenconst(f)) || is_fix2(widenconst(f)) || return nothing
     end
-    isa_name(J, Iterators.Filter) && ((test, J) = (J.parameters[1], J.parameters[2]))
-    J isa DataType && isconcretetype(J) || return nothing
-    # (a container's own `iterate`, and Base's rows at its own)
-    what === :iterate && f === nothing && test === nothing && (isa_name(J, Array) || known_item(J) === nothing) && !isa_name(J, Zip) && !isa_name(J, Enumerate) && return nothing
+    # (a container's own `iterate`, and Base's rows at its own; a pair given to `Dict{K,V}` is no container)
+    what === :iterate && f === nothing && lazy(J) === nothing && !is_range(J) && return nothing
+    into !== nothing && isa_name(J, Pair) && return nothing
     what === :map && !isa_name(J, Array) && return nothing
     what in (:filter, :first, :findall) && !(isa_name(whole, Array) && whole.parameters[2] === 1 || what === :filter && isa_name(whole, Dict)) && return nothing
-    dims = test === nothing ? dims_of(J) : 1
-    what === :collect && (f === nothing && test === nothing && isa_name(J, Array) || dims === nothing) && return nothing
+    dims = size_of(J)
+    dims isa Symbol && (dims = 1)
+    what === :collect && (f === nothing && isa_name(J, Array) || dims === nothing) && return nothing
     J2 === nothing || (J = Zip{Tuple{J, J2}})
-    LS = leaves!(Any[], J)
-    all(L -> L isa DataType && isconcretetype(L) && !isa_name(L, Base.Generator) && !isa_name(L, Iterators.Filter), LS) || return nothing
+    # (what Base makes of a tuple of no value is of no item's type)
+    long = into === nothing && of_long(J)
+    long && (what === :dict || what === :collect && f === nothing) && return nothing
     # (where Base's row states the result, another package's method is held to it)
     julias_alone(st, atype) || by_declaration(interp, st, sv, atype, argtypes) !== nothing || return nothing
-    q = Any[J, f, test, dims, whole]
+    q = Any[J, f, dims, whole, long, into]
     # the calls, one after the other, each from the results so far (`rs`): the next call (its arguments), or the result's type; `nothing`: not known
     function step(rs::Vector{Any})
-        local J, f, test, dims, whole = q
+        local J, f, dims, whole, long, into = q
         k = 0
         ask(call...) = (k += 1; k <= length(rs) ? rs[k] : Any[call...])
-        xs = Any[]
-        for L in LS
-            x = known_item(L)
-            if x === nothing
-                R = ask(Const(iterate), L)
-                R isa Vector{Any} && return R
-                R = CC.typesubtract(R, Nothing, 0)
-                R isa DataType && R <: Tuple && length(R.parameters) == 2 && !Base.isvarargtype(R.parameters[2]) || return nothing
-                x = (R.parameters[1], R.parameters[2])
-            end
-            push!(xs, x)
-        end
+        made = into === nothing ? nothing : what === :collect ? Array{into[1], dims} : kft.parameters[1]
+        x = items_of(ask, J)
+        x isa Tuple || return x
+        X, S = x
         # (an array of no item: the code is not run)
-        any(x -> x[1] === Union{}, xs) && return what in (:iterate, :foreach) ? Nothing : what in (:collect, :map) && f !== nothing ? Array{Union{}, dims} : what === :test ? Bool : what === :count ? Int : nothing
-        X, S = item_of(J, xs)
-        if test !== nothing
-            r = ask(item_call(test, X)...)
-            r isa Vector{Any} && return r
-            r === Bool || return nothing
-        end
+        X === Union{} && return made !== nothing ? made : what in (:iterate, :foreach) ? Nothing : what in (:collect, :map) && f !== nothing ? Array{Union{}, dims} : what === :test ? Bool : what === :count ? Int : nothing
         R = X
         if f !== nothing
             R = J2 === nothing ? ask(item_call(f, X)...) : ask(f, X.parameters...)
             R isa Vector{Any} && return R
             R === Union{} && return nothing
         end
+        # (each converted to what the container made holds, where it is none yet)
+        if made !== nothing
+            P = Base.unwrap_unionall(R)
+            what === :dict && !(P isa DataType && (isa_name(P, Pair) || known_tuple(P)) && length(P.parameters) == 2) && return nothing
+            for (E, V) in zip(into, what === :dict ? Any[open_vars(p) for p in P.parameters] : Any[R])
+                ask_below(st, V, E) && continue
+                c = ask(Const(convert), Const(E), V)
+                c isa Vector{Any} && return c
+                c === Union{} && return nothing
+            end
+            return made
+        end
         what === :iterate && return Union{Nothing, Tuple{R, S}}
         what === :foreach && return Nothing
         what === :join && return out === String && !(R in (String, SubString{String}, Char) || R <: Base.HWNumber) ? AbstractString : out
         what === :test && return R === Bool ? Bool : ask_below(st, R, Base.BoolLike) ? Base.BoolLike : nothing
         what === :item && return R
-        what === :set && return exact(st, R) || f === test === nothing && isa_name(J, Array) ? Set{R} : Set{E} where {E <: R}
+        what === :set && return !long && !made_by_code(J) && exact(st, R) || f === nothing && isa_name(J, Array) ? Set{R} : Set{E} where {E <: R}
         if what === :dict
             P = Base.unwrap_unionall(R)
             P isa DataType && (isa_name(P, Pair) || known_tuple(P)) && length(P.parameters) == 2 || return nothing
             # (code makes each pair: a key and a value of a type below)
             return f === nothing && P === R ? Dict{P.parameters...} : of_types(st, Dict, Any[open_vars(p) for p in P.parameters])
         end
+        what === :collect && f === nothing && made_by_code(J) && return Array{E, dims} where {E <: R}
         what in (:collect, :map) && return collected(st, code_type(f), X, R, dims, max_methods)
         if what in (:count, :filter, :first, :findall)
             ask_below(st, R, Base.BoolLike) && R !== Bool && R !== Missing && fault!(st, sv, :undeclared, widenconst(argtypes[1]), Msg("the test that ", CallText(atype), " is given returns `Bool` or `missing`; `==` returns a `Bool` at a type bounded by `Base.Equatable`, `isequal` at any"))
@@ -633,6 +722,21 @@ function by_shape(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     c = argtypes[filled ? 3 : 2]
     J = widenconst(c)
     filled == (n == 3) || return nothing
+    # (of Julia's lazy containers, by what they are made of)
+    if (filled || kft === Type{Base.IteratorSize}) && lazy(J) !== nothing
+        julias_alone(st, atype) && alone(Base.IteratorSize, Type{J}) || return nothing
+        q = Any[J, filled ? target_of(argtypes[2]) : nothing, widenconst(argtypes[end])]
+        filled && q[2] === Any && widenconst(argtypes[2]) !== Type{Any} && return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        return in_turn(interp, st, sv, argtypes, atype, max_methods) do rs
+            k = 0
+            N = size_of(q[1], (call...) -> (k += 1; k <= length(rs) ? rs[k] : Any[call...]))
+            (N === nothing || N isa Vector{Any}) && return N
+            Z = N === :length ? Base.HasLength : N === :unknown ? Base.SizeUnknown : Base.HasShape{N}
+            return q[2] === nothing ? Z : q[3] === Z ? Array{q[2], N isa Int ? N : 1} : nothing
+        end
+    end
     if kft === Type{Base.IteratorSize}
         exact(st, J) && alone(Base.IteratorSize, J) && alone(Base.IteratorSize, Type{J}) || return nothing
         return J <: AbstractArray ? said(Base.HasShape{ndims(J)}) : J <: Union{AbstractDict, AbstractSet} || only_default(st, Tuple{kft, Type{J}}, default_method(Base.IteratorSize, Tuple{Type{Nothing}})) ? said(Base.HasLength) : nothing
@@ -752,7 +856,7 @@ function at_widest(@nospecialize(T), below::Vector{Pair{Any,Any}})
     while T isa UnionAll && Base.unwrap_unionall(T) isa DataType
         v = T.var
         U = v.lb === Union{} ? at_widest(v.ub, below) : nothing
-        (U !== nothing && isconcretetype(U)) || return nothing
+        (U !== nothing && (isconcretetype(U) || long_tuple(U))) || return nothing
         push!(below, U => v.ub)
         T = T{U}
     end
