@@ -63,7 +63,8 @@ h3(::F1) = 1
 sz(s::S3) = h3(s.x)
 @implement Sz S3
 @testset "an abstract call: a method that covers it" begin
-    @test thrown(:(h3(::AF) = "s")) isa ImplementError
+    @test thrown(:(h3(::AF) = "s")) === nothing             # an Int at an F1 still: not proved, and no fault (compiler §7.1)
+    @test thrown(:(h3(::F1) = "s")) isa ImplementError      # never an Int: found through the abstract call, refused
     @test thrown(:(h3(::F2) = 2)) === nothing
 end
 

@@ -22,8 +22,9 @@ using TraitWorld
     mname(s::MShape)::AbstractString
 end
 mdouble(s::MShape) = 2 * marea(s)
+mlabel(s::MShape) = mname(s)
 end
-using .MsgLib: MShape, marea, mname, mdouble
+using .MsgLib: MShape, marea, mname, mdouble, mlabel
 
 @testset "the messages' form" begin
     @eval begin
@@ -38,8 +39,11 @@ using .MsgLib: MShape, marea, mname, mdouble
         MsgLib.marea(s::MAny) = 1.0
         MsgLib.mname(s::MAny) = s.n
     end
-    e = thrown(:(@implement MShape MAny))
-    @test e isa ImplementError && occursin("infers its result as Any, wider than the declared AbstractString", msg(e))
+    # a result that is only not proved is no fault of the method: the call that gets a wrong value names it (compiler §7.1)
+    @test thrown(:(@implement MShape MAny)) === nothing
+    @test thrown(:(mlabel(MAny("a")) == "a" || error())) === nothing
+    e = thrown(:(mlabel(MAny(1))))
+    @test e isa TypeError && occursin("a member of `MShape`, which declares `mname", msg(e)) && occursin("got a value of type Int64", msg(e))
 
     @eval begin
         struct MOk; r::Float64; end
@@ -47,7 +51,9 @@ using .MsgLib: MShape, marea, mname, mdouble
         MsgLib.mname(s::MOk) = "ok"
         @implement MShape MOk
     end
-    e = thrown(:(MsgLib.marea(s::MOk) = s.r > 1 ? "big" : s.r))
+    @test thrown(:(MsgLib.marea(s::MOk) = s.r > 1 ? "big" : s.r)) === nothing && thrown(:(mdouble(MOk(2.0)))) isa TypeError
+    @eval MsgLib.marea(s::MOk) = s.r
+    e = thrown(:(MsgLib.marea(s::MOk) = "big"))
     @test e isa ImplementError && e.method
     @test startswith(msg(e), "ImplementError: a method is refused: ") && occursin("is a member of", msg(e))
     @test occursin("fix: return within Float64", msg(e)) && !occursin("cannot be a member", msg(e))

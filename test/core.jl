@@ -61,8 +61,7 @@ kget(::BadT, i::Int) = i
     @test e isa ImplementError
     @test occursin("klen", sprint(showerror, e)) && occursin("kget", sprint(showerror, e))
     @test !(NoLen() isa KVec)
-    e = try @eval(@implement KVec WideKget); nothing catch err; err end
-    @test e isa ImplementError && occursin("wider", sprint(showerror, e))
+    @test try @eval(@implement KVec WideKget); nothing catch err; err end === nothing     # not proved: tested at the call (compiler §7.1)
     e = try @eval(@implement KVec{Float64} BadT); nothing catch err; err end   # stated against the equation
     @test e isa ImplementError && occursin("equation", sprint(showerror, e))
     e = try @eval(@implement ArrayLike MyVec); nothing catch err; err end       # undetermined parameters

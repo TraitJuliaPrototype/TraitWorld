@@ -1101,7 +1101,7 @@ the declaration; the hint gives the fix.
 function _declared_result_hint(io::IO, ex::TypeError)
     ex.func === :declared || return nothing
     T = ex.expected
-    print(io, "\n  The method breaks the declaration: fully typed code took its result from the declared signature. ",
+    print(io, "\n  The method breaks the declaration, and the code that called it takes a result only within it. ",
           "Return within ", T, T === Nothing ? " (end the method with `nothing`)" : "",
           ", or write the method's result; `check_declared(M)` lists the methods of a module that break a declaration.")
     return nothing
