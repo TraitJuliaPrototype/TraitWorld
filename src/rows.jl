@@ -64,11 +64,13 @@ function settled_by_owner(interp::BoundsInterp, st::State, sv, @nospecialize(kft
     # (a constructor states its result by its name: a type of Julia's called makes one of it. A function given to one goes where its type says)
     if kft isa DataType && kft.name === Type.body.name && (X = kft.parameters[1]; X isa DataType && isconcretetype(X) && is_julias(X.name.module))
         given = first_given(st, kft, argtypes)
-        given === nothing || names(X, given) || return nothing
+        given === nothing || names(X, given) || X === Task || return nothing
         mark!(st, sv, :declared)
         row!(st, sv, :declared, atype)
         settles!(interp, st, sv, fm, atype)
-        return done(X)
+        # (a task calls its code with no argument; what the code returns is in no type of the task)
+        q = argtypes[2:end]
+        return X === Task && given !== nothing ? in_turn(rs -> isempty(rs) ? q[1:1] : Task, interp, st, sv, argtypes, atype, max_methods) : done(X)
     end
     r = made_of(st, kft, atype, argtypes)
     if r !== nothing && julias_alone(st, atype)
@@ -321,6 +323,7 @@ const BY_ITEMS = IdDict{Any,Symbol}(Type{Dict} => :dict, Type{Set} => :set, type
     typeof(ntuple) => :ntuple, typeof(filter!) => :filter, typeof(extrema) => :order, typeof(findmax) => :order, typeof(findmin) => :order,
     typeof(sort) => :order, typeof(sort!) => :order, typeof(issorted) => :order, typeof(sortperm) => :order, typeof(partialsort) => :order, typeof(argmax) => :order, typeof(argmin) => :order,
     typeof(searchsortedfirst) => :order, typeof(searchsortedlast) => :order)
+const ORDERED = Any[typeof(f) for f in (sort, sort!, sortperm, issorted, partialsort, searchsortedfirst, searchsortedlast)]
 const FOLDS = IdDict{Any,Any}(typeof(sum) => +, typeof(prod) => *, typeof(maximum) => isless, typeof(minimum) => isless)
 function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nospecialize(atype), argtypes::Vector{Any}, max_methods::Int)
     what = get(BY_ITEMS, kft, nothing)
@@ -331,7 +334,7 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     if widenconst(argtypes[1]) === typeof(Core.kwcall)
         N, K = nt_names(widenconst(argtypes[2])), nt_types(widenconst(argtypes[2]))
         (N isa Tuple && K isa DataType && length(K.parameters) == length(N)) || return nothing
-        all(k -> what in (:fold, :left, :reduce) ? k === :init : what === :order && k in (:by, :lt, :rev), N) || return nothing
+        all(k -> what in (:fold, :left, :reduce) ? k === :init : kft in ORDERED && k in (:by, :lt, :rev), N) || return nothing
         given = k -> (i = findfirst(==(k), N); i === nothing ? nothing : K.parameters[i])
         given(:rev) in (nothing, Bool) || return nothing
         args = argtypes[4:end]
@@ -430,6 +433,8 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
             end
             push!(xs, x)
         end
+        # (an array of no item: the code is not run)
+        any(x -> x[1] === Union{}, xs) && return what in (:iterate, :foreach) ? Nothing : what in (:collect, :map) && f !== nothing ? Array{Union{}, dims} : what === :test ? Bool : what === :count ? Int : nothing
         X, S = item_of(J, xs)
         if test !== nothing
             r = ask(item_call(test, X)...)
@@ -449,9 +454,10 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         what === :item && return R
         what === :set && return exact(st, R) || f === test === nothing && isa_name(J, Array) ? Set{R} : Set{E} where {E <: R}
         if what === :dict
-            R isa DataType && (isa_name(R, Pair) || known_tuple(R)) && length(R.parameters) == 2 || return nothing
+            P = Base.unwrap_unionall(R)
+            P isa DataType && (isa_name(P, Pair) || known_tuple(P)) && length(P.parameters) == 2 || return nothing
             # (code makes each pair: a key and a value of a type below)
-            return f === nothing ? Dict{R.parameters...} : of_types(st, Dict, Any[R.parameters...])
+            return f === nothing && P === R ? Dict{P.parameters...} : of_types(st, Dict, Any[open_vars(p) for p in P.parameters])
         end
         what in (:collect, :map) && return collected(st, code_type(f), X, R, dims, max_methods)
         if what in (:count, :filter, :first, :findall)
@@ -578,6 +584,7 @@ function by_steps(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     end
     return nothing
 end
+callee_of(@nospecialize(F)) = CC.isType(F) ? F.parameters[1] : F.instance
 # calls asked one after the other (as in `box_call`), each from the results so far; where `step` does not know, the call itself, unsaid
 # (compiled once: a step holds types in a list, not as its own parameters)
 function in_turn(@nospecialize(step), interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int)
@@ -603,7 +610,7 @@ function in_turn(@nospecialize(step), interp::BoundsInterp, st::State, sv, argty
             return true
         elseif r === nothing
             q[3] = st.unsaid = true
-            push!(asked, CC.abstract_call_gf_by_type(interp, widenconst(q[1][1]).instance, CC.ArgInfo(nothing, q[1]), CC.StmtInfo(true, false), q[2], sv, max_methods)::CC.Future)
+            push!(asked, CC.abstract_call_gf_by_type(interp, callee_of(widenconst(q[1][1])), CC.ArgInfo(nothing, q[1]), CC.StmtInfo(true, false), q[2], sv, max_methods)::CC.Future)
             st.unsaid = false
         else
             out[] = CC.CallMeta(r, Any, CC.Effects(), CC.NoCallInfo())
@@ -724,35 +731,52 @@ function made_by_row(st::State, @nospecialize(kft), @nospecialize(atype), argtyp
     end
     return false
 end
-# **A container of values of a type below a known one** (`Vector{E} where E <: T`: `[x, x]` at `x::T`, whose item type is `x`'s own) given to a function that states
-# nothing of it: the call is asked at the bound, `Vector{T}`, and what its answer holds is held at a type below. (Not where the call stores.)
+# **A container of values of a type below a known one** (`Vector{E} where E <: T`: `[x, x]` at `x::T`, whose item type is `x`'s own; what is made of one,
+# `zip(w, 1:2)`) given to a function that states nothing of it: the call is asked at the bound, `Vector{T}`, and what its answer holds is held at a
+# type below. (Not where the call stores.)
 function at_bounds(interp::BoundsInterp, st::State, sv, @nospecialize(kft), argtypes::Vector{Any}, max_methods::Int)
     kft isa DataType && isdefined(kft, :instance) && endswith(String(nameof(kft.instance)), "!") && nargs(argtypes) > 2 && return nothing
-    args, below = copy(argtypes), Any[]
+    args, below = copy(argtypes), Pair{Any,Any}[]
     for i in 2:length(args)
         args[i] isa Core.TypeofVararg && return nothing
-        T = widenconst(args[i])
-        T isa UnionAll && Base.unwrap_unionall(T) isa DataType || continue
-        us = Any[]
-        while T isa UnionAll
-            v = T.var
-            v.lb === Union{} && isconcretetype(v.ub) || return nothing
-            push!(us, v.ub)
-            T = T{v.ub}
-        end
-        isconcretetype(T) || return nothing
-        append!(below, us)
-        args[i] = T
+        T = at_widest(widenconst(args[i]), below)
+        T === nothing && return nothing
+        T === widenconst(args[i]) || (args[i] = T)
     end
     isempty(below) && return nothing
     call = CC.abstract_call(interp, CC.ArgInfo(nothing, args), CC.StmtInfo(true, false), sv, max_methods)
     return CC.Future{CC.CallMeta}((c, _, _) -> CC.CallMeta(held_below(widenconst(c.rt), below), c.exct, c.effects, c.info), call, interp, sv)
 end
-function held_below(@nospecialize(R), below::Vector{Any})
+# the type with each variable at its bound, those put in `below` (each with the bound as it was); `nothing`: a bound that is no type of a value
+function at_widest(@nospecialize(T), below::Vector{Pair{Any,Any}})
+    while T isa UnionAll && Base.unwrap_unionall(T) isa DataType
+        v = T.var
+        U = v.lb === Union{} ? at_widest(v.ub, below) : nothing
+        (U !== nothing && isconcretetype(U)) || return nothing
+        push!(below, U => v.ub)
+        T = T{U}
+    end
+    (T isa DataType && T <: Tuple && any(p -> p isa UnionAll, T.parameters)) || return T
+    ps = Any[at_widest(p, below) for p in T.parameters]
+    return nothing in ps ? nothing : Tuple{ps...}
+end
+function held_below(@nospecialize(R), below::Vector{Pair{Any,Any}})
     R isa Union && return Union{held_below(R.a, below), held_below(R.b, below)}
-    R isa DataType && !(R in below) && any(U -> names(R, U), below) || return R
+    i = findfirst(x -> x.first === R, below)
+    i === nothing || return below[i].second
+    R isa DataType && any(x -> names(R, x.first), below) || return R
     known_tuple(R) && return Tuple{Any[held_below(p, below) for p in R.parameters]...}
     vs = TypeVar[]
-    ps = Any[p isa Type && any(U -> names(p, U), below) ? (push!(vs, TypeVar(:E, held_below(p, below))); vs[end]) : p for p in R.parameters]
+    ps = Any[p isa Type && any(x -> names(p, x.first), below) ? (push!(vs, TypeVar(:E, held_below(p, below))); vs[end]) : p for p in R.parameters]
     return foldr((v, T) -> UnionAll(v, T), vs; init = R.name.wrapper{ps...})
+end
+# **A call at a value of one of a few types** (the array a comprehension gives, `Vector{Union{}}` with no item; `x::Union{T, Nothing}`), each asked
+# as a call of its own.
+function at_each(interp::BoundsInterp, st::State, sv, argtypes::Vector{Any}, @nospecialize(atype), max_methods::Int)
+    quiet_union(argtypes) && return nothing
+    ss = _splits_of(CC.argtypes_to_type(Any[widenconst(a) isa Union ? a : Nothing for a in argtypes]))
+    ss isa Vector || return nothing
+    q = Any[ss, argtypes]
+    at(s) = Any[widenconst(a) isa Union ? (s::DataType).parameters[i] : a for (i, a) in enumerate(q[2])]
+    return in_turn(rs -> length(rs) < length(q[1]) ? at(q[1][length(rs)+1]) : Union{rs...}, interp, st, sv, argtypes, atype, max_methods)
 end

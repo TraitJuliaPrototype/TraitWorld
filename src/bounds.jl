@@ -3109,8 +3109,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :fault, atype)
         return done(target_of(argtypes[2]))
     end
-    # (an array to an array type, each item stated: Julia's own method makes one)
-    if open && kft === typeof(convert) && nargs(argtypes) == 3 && array_to_array(target_of(argtypes[2]), widenconst(argtypes[3])) && julias_alone(st, atype)
+    # (an array to an array type, a dictionary to one, each item stated: Julia's own method makes one)
+    if open && kft === typeof(convert) && nargs(argtypes) == 3 && kind_to_kind(target_of(argtypes[2]), widenconst(argtypes[3])) && julias_alone(st, atype)
         mark!(st, sv, :obligation)
         row!(st, sv, :declared, atype)
         settles!(interp, st, sv, fm, atype)
@@ -3290,8 +3290,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # typing (the contract's or the declaration's result; never the callee); a call it does not settle reaches `findall`
     # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
     # it, so it is the function's undeclared call, below)
-    declared_here = isop || (has_contract_fn(kft) &&
-        (!open || by_declaration(interp, st, sv, atype, argtypes) !== nothing))
+    # (at a value of a trait the declared signature that holds its box: no other package's code is read for it)
+    stated_rt = isop || !traitish || !has_contract_fn(kft) ? nothing : open ? by_declaration(interp, st, sv, atype, argtypes) :
+        CC.declared_function_result(kft, ft === kft ? atype : Tuple{u.parameters[3:end]...})
+    declared_here = isop || stated_rt !== nothing
     # (a row of Base's that states where the code goes, `any(::Callable{Tuple{T}, Bool}, ::Array{T})`: the code is read there)
     row = traitish && declared_here && !isop && ft === kft && is_julias(fm) ? stated_by_row(st, kft, atype, argtypes) : nothing
     declared_here && !open && !isop && row === nothing && is_julias(fm) && first_given(st, kft, argtypes) !== nothing && (declared_here = false)
@@ -3329,8 +3331,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             return done(Union{})
         end
         row!(st, sv, :declared, atype)
-        open || return row === nothing ? inner(:declared) : given_calls(inner(:declared), interp, st, sv, row, atype, max_methods)
-        d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : by_declaration(interp, st, sv, atype, argtypes)) catch; Any end
+        open || return isop ? inner(:declared) : row === nothing ? done(stated_rt) : given_calls(done(stated_rt), interp, st, sv, row, atype, max_methods)
+        d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : stated_rt) catch; Any end
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
         row === nothing || return given_calls(done(d), interp, st, sv, row, atype, max_methods)
@@ -3586,7 +3588,7 @@ function other_owner_open_call(interp::BoundsInterp, st::State, sv, @nospecializ
     end
     d = member_result(st, sv, kft, atype)
     d === nothing || return done(d)
-    c = fm === nothing || !is_julias(fm) ? nothing : at_bounds(interp, st, sv, kft, argtypes, max_methods)
+    c = fm === nothing || !is_julias(fm) ? nothing : something(at_bounds(interp, st, sv, kft, argtypes, max_methods), at_each(interp, st, sv, argtypes, atype, max_methods), Some(nothing))
     c === nothing || (row!(st, sv, :builtin, atype); return c)
     row!(st, sv, :fault, atype)
     if fm === nothing
@@ -3767,19 +3769,22 @@ function places_of(@nospecialize(T))
     (u isa DataType && u <: Tuple && !any(p -> p isa Core.TypeofVararg, u.parameters)) || return nothing
     return names, Any[u.parameters...]
 end
-# (`Vector{E} where E<:T`: what a comprehension gives is typed by what it holds)
-function items_of(@nospecialize(S))
-    u = Base.unwrap_unionall(S)
-    return u isa DataType && u.name === Array.body.body.name && u.parameters[1] isa TypeVar ? open_vars(u.parameters[1]) : eltype(S)
+# what a container holds, by the parameters of its array, set or dictionary type (`Vector{E} where E<:T`, what a comprehension gives: by the bound)
+function held(@nospecialize(S), @nospecialize(A))
+    D = Base.unwrap_unionall(S)
+    while D isa DataType && D.name !== Base.unwrap_unionall(A).name; D = supertype(D); end
+    return Any[open_vars(p) for p in D.parameters]
 end
-array_to_array(@nospecialize(T), @nospecialize(S)) = (u = Base.unwrap_unionall(S); T isa DataType && u isa DataType && T.name === u.name === Array.body.body.name && T.parameters[2] === u.parameters[2])
+const KINDS = Any[AbstractArray, AbstractSet, AbstractDict]
+# (an array to an array type of as many dimensions, a set to a set type, a dictionary to a dictionary type: Julia's own)
+kind_to_kind(@nospecialize(T), @nospecialize(S)) = (u = Base.unwrap_unionall(S); T isa DataType && u isa DataType && T.name === u.name &&
+    (T <: Array ? T.parameters[2] === u.parameters[2] : T <: Union{Dict, Set}))
 # the types of the items of two containers of one kind, place by place; none where they are not
 function item_types(T::DataType, @nospecialize(S))
     out = Tuple{Any,Any}[]
-    if T <: AbstractArray ? S <: AbstractArray : T <: AbstractSet ? S <: AbstractSet : false
-        push!(out, (eltype(T), items_of(S)))
-    elseif T <: AbstractDict && S <: AbstractDict
-        push!(out, (keytype(T), keytype(S)), (valtype(T), valtype(S)))
+    i = findfirst(A -> T <: A, KINDS)
+    if i !== nothing
+        S !== Union{} && S <: KINDS[i] && Base.unwrap_unionall(S) isa DataType && append!(out, Tuple{Any,Any}[x for x in zip(held(T, KINDS[i]), held(S, KINDS[i])) if x[1] isa Type])
     elseif (a = places_of(T)) !== nothing && (b = places_of(S)) !== nothing && a[1] == b[1] && length(a[2]) == length(b[2])
         append!(out, Tuple{Any,Any}[(x, open_vars(y)) for (x, y) in zip(a[2], b[2])])
     end
@@ -3825,6 +3830,7 @@ function stated_chain(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @
     end
     return d
 end
+keywords_text(@nospecialize(K)) = (N = nt_names(K); N isa Tuple && !isempty(N) ? string("; ", join((string(n, "::", fieldtype(K, n)) for n in N), ", ")) : "")
 # A call, as a message names it: its function at its types.
 struct CallText
     sig::Any
@@ -3838,7 +3844,7 @@ function Base.print(io::IO, x::CallText)
     kw = t.parameters[1] === typeof(Core.kwcall) && length(t.parameters) >= 3
     f = t.parameters[kw ? 3 : 1]
     print(io, "`", isdefined(f, :instance) ? f.instance : f isa DataType && f.name === Type.body.name ? f.parameters[1] : f, "(",
-          join((string("::", p) for p in t.parameters[(kw ? 4 : 2):end]), ", "), ")`", isempty(vs) ? "" : string(" where {", join(vs, ", "), "}"))
+          join((string("::", p) for p in t.parameters[(kw ? 4 : 2):end]), ", "), kw ? keywords_text(t.parameters[2]) : "", ")`", isempty(vs) ? "" : string(" where {", join(vs, ", "), "}"))
 end
 is_conversion(@nospecialize(sig)) = (Base.unwrap_unionall(sig)::DataType).parameters[1] === typeof(convert)
 # What a refused call of a conversion or of a number needs in the package's text: a bound that states it, or the call that converts
@@ -3854,6 +3860,7 @@ function stated_by(@nospecialize(sig))
         T === Float64 && return string("; write `Float64(x)`, which `x::T where {T <: Floatable}` states",
                                        of_float(S) ? "; where a `T` stands beside a `Float64`, `0.5 * x`, `oftype(x, 0.5) * x` is a `T`" : "")
         T === Int && return "; write `Int(x)`, which `x::T where {T <: IntegerLike}` states"
+        T === Bool && S isa Type && S <: Base.BoolLike && return "; `==` and `in` return a `Bool` at a type bounded by `Base.Equatable`, `isequal` at any"
         S === Int && return "; `T <: Arithmetic` states that a `T` takes an `Int`"
         S === Float64 && return "; `T <: FloatLike` states that a `T` takes a `Float64`"
         # (a number beside a `Float64` where one of its own type is asked for)
