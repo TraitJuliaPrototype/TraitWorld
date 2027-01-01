@@ -449,10 +449,8 @@ end
 # dictionaries are a cache of them (traits §5.10). Run before a definition or an image's methods are
 # checked. A failure here warns and refuses nothing.
 const _ENTRY_CURSOR = Ref(0)
-const _CHECK_CURSOR = Ref(0)
 
 function _sync_image_records!()
-    _sync_image_checks!()
     n = Int(ccall(:jl_activated_memberships_count, Csize_t, ()))
     n <= _ENTRY_CURSOR[] && return nothing
     list = ccall(:jl_activated_memberships, Any, ())::Core.SimpleVector
@@ -471,25 +469,6 @@ function _sync_image_records!()
     world = Base.get_world_counter()
     for recs in _CHECKED_LISTS
         _ensure_check_instances!(recs, world)
-    end
-    return nothing
-end
-
-# The checks images kept (lowering §11): the runtime's list of (member type, trait) pairs, read up to
-# the library's cursor. A failure here warns and refuses nothing.
-function _sync_image_checks!()
-    list = ccall(:jl_activated_member_checks, Any, ())::Vector{Any}
-    n = length(list)
-    n <= _CHECK_CURSOR[] && return nothing
-    from = _CHECK_CURSOR[] + 1
-    _CHECK_CURSOR[] = n
-    for i in from:2:n-1
-        T, X = list[i], list[i + 1]
-        try
-            _restore_checked!(T, X)
-        catch err
-            _runtime_site(() -> @warn "TraitWorld: the records of a member an image checked were not made" member = T trait = X exception = err)
-        end
     end
     return nothing
 end
@@ -1058,119 +1037,6 @@ function _patterns_for(@nospecialize(T), @nospecialize(X))
     return out
 end
 
-"the kept answers per (member type, trait): `nothing` for a member that passed, else the error; `InProgress(task)` while a task checks it"
-const _CHECKED = IdDict{Any,Any}()
-"the world a failed check was made in: the failure answers for that world alone, since a later method or declaration can make the check pass (compiler §10.4)"
-const _FAILED_IN = IdDict{Any,UInt}()
-# Checks run on several threads at once (compiler §10.4: a check is the task's state): the table is read and written
-# under a lock held only for that, never across a check
-const _CHECKED_LOCK = ReentrantLock()
-function _checked_get(@nospecialize(key))
-    lock(_CHECKED_LOCK)
-    try
-        return get(_CHECKED, key, missing)
-    finally
-        unlock(_CHECKED_LOCK)
-    end
-end
-function _checked_set!(@nospecialize(key), @nospecialize(v), world::UInt)
-    lock(_CHECKED_LOCK)
-    try
-        _CHECKED[key] = v
-        v === nothing || (_FAILED_IN[key] = world)
-    finally
-        unlock(_CHECKED_LOCK)
-    end
-    return nothing
-end
-function _checked_delete!(@nospecialize(key))
-    lock(_CHECKED_LOCK)
-    try
-        delete!(_CHECKED, key)
-    finally
-        unlock(_CHECKED_LOCK)
-    end
-    return nothing
-end
-
-"""
-    check_first_use(T, X)
-
-Check the member `T` of a pattern's membership in `X` (lowering §4), once: the answer is kept,
-a failure too, and raised at every later use.
-"""
-function check_first_use(@nospecialize(T), @nospecialize(X))
-    # `Callable` has no contract to check at a member: its signature is checked at the box (traits §9)
-    bare(X) === Core.Callable && return nothing
-    key = (T, bare(X))
-    me = current_task()
-    lock(_CHECKED_LOCK)
-    r = try
-        r0 = get(_CHECKED, key, missing)
-        r0 isa ImplementError && get(_FAILED_IN, key, UInt(0)) != Base.get_world_counter() && (r0 = missing)
-        r0 === missing && (_CHECKED[key] = InProgress(me))    # this task checks it
-        r0
-    finally
-        unlock(_CHECKED_LOCK)
-    end
-    # another task's check of the same member: its answer, once it ends (the hook runs where no runtime lock is held,
-    # compiler §10.4, so waiting may switch tasks)
-    while r isa InProgress && (r::InProgress).task !== me
-        yield()
-        r = _checked_get(key)
-        r === missing && return check_first_use(T, X)          # that check raised, and kept nothing: check it here
-    end
-    if r === missing
-        # a member by its definition used before its `@implement` (traits §5.2): raised at each use,
-        # and not kept, since the declaration may follow
-        u = _undeclared_by_definition(T)
-        u === nothing || (_checked_delete!(key); throw(u))
-        world = Base.get_world_counter()
-        r = try
-            _check_pattern_member(T, X)
-        catch err
-            _checked_delete!(key)
-            rethrow()
-        end
-        _checked_set!(key, r, world)
-        # a checked member of a pattern joins its trait's candidates for the split (compiler §7.2)
-        r === nothing && isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
-    elseif r isa InProgress
-        # this task's own check reaches its member again
-        throw(ImplementError(X, T, "the check of $T as a member of $(bare(X)) reaches $T again"))
-    end
-    r === nothing || throw(r)
-    return nothing
-end
-
-# The type on `T`'s chain of declared supertypes whose supertype is a trait with a contract, where no
-# membership entry in force declares it (traits §5.2): the error for a use before its `@implement`.
-function _undeclared_by_definition(@nospecialize(T))
-    d = Base.unwrap_unionall(T)
-    while d isa DataType && d !== Any
-        s = d.super
-        if istrait(s)
-            contract(s) === nothing && return nothing    # a set no `@trait` declared (traits §9b)
-            for en in getfield(d.name, :memberships, :acquire)
-                getfield(en, :set) === s.name && getfield(en, :max_world, :acquire) == typemax(UInt64) &&
-                    return nothing
-            end
-            kind = isabstracttype(d) ? "abstract type" : "struct"
-            return ImplementError(s.name.wrapper, d.name.wrapper,
-                "$kind $(d.name.name) <: $(s.name.name) is used before its `@implement $(s.name.name) $(d.name.name)`")
-        end
-        d = s
-    end
-    return nothing
-end
-
-struct InProgress
-    task::Task
-end
-
-# the runtime's member hook (compiler §10.4): called at a member's first use at dispatch
-_member_hook(@nospecialize(T), @nospecialize(X)) = (check_first_use(T, X); nothing)
-
 # The pattern's membership that makes `T` a member of `X`: the trait's instance at `T` (the pattern's
 # variables matched against `T`) and how the member serves the trait; `nothing` where there is none.
 function _member_instance_at(@nospecialize(T), @nospecialize(X))
@@ -1200,33 +1066,6 @@ end
 struct _MemberAt
     inst::Any
     how::How
-end
-
-function _check_pattern_member(@nospecialize(T), @nospecialize(X))
-    r = _member_instance_at(T, X)::Union{Nothing,_MemberAt}
-    r === nothing && return nothing
-    Tinst, how = r.inst, r.how
-    _, _, problems = check_member(bare(X), T; stated = Tinst, how)
-    isempty(problems) || return ImplementError(Tinst, T, problems)
-    # a member checked at its first use keeps its check while it is a member (traits §5.10, §5.11)
-    _record_checks!(X, T, _records_at(X, T, Tinst, how)...)
-    return nothing
-end
-
-# A pattern's member whose check passed while an image was built (lowering §11): the image keeps the
-# answer, and the runtime does not ask the hook for it again. Its records are made again here, without
-# inference, as an image's membership's are; the answer joins the library's own.
-function _restore_checked!(@nospecialize(T), @nospecialize(X))
-    key = (T, bare(X))
-    _checked_get(key) === missing || return nothing
-    r = _member_instance_at(T, X)::Union{Nothing,_MemberAt}
-    r === nothing && return nothing
-    Tinst, how = r.inst, r.how
-    _forget_records!(X, T)
-    _record_checks!(X, T, _records_at(X, T, Tinst, how)...)
-    _checked_set!(key, nothing, UInt(0))
-    isconcretetype(T) && ccall(:jl_register_candidate, Cvoid, (Any, Any), X, T)
-    return nothing
 end
 
 _subst_tv(@nospecialize(t), tv::TypeVar, @nospecialize(v)) =

@@ -82,20 +82,9 @@ function _entry_in_force(core::DataType, Xname::Core.TypeName, @nospecialize(S),
     return cands[1]
 end
 
-# The library's records of the membership (traits §5.10, §5.11; lowering §3, step 7) and its kept check
-# answers (compiler §10.4, `_CHECKED`), for each member a pattern made; its pattern for first uses.
+# The library's records of the membership (traits §5.10, §5.11; lowering §3, step 7), and its pattern.
 function _forget_membership!(@nospecialize(X), @nospecialize(member), @nospecialize(inst))
     Xb = bare(X)
-    lock(_CHECKED_LOCK)
-    ks = try
-        _runtime_site(collect, keys(_CHECKED))      # Base's walk of an `IdDict{Any}` (W-167)
-    finally
-        unlock(_CHECKED_LOCK)
-    end
-    for key in ks
-        T, Y = key
-        Y === Xb && T isa Type && T <: member && _checked_delete!(key)
-    end
     for recs in _FIXED_LISTS
         _forget_under!(recs, member, Xb)
     end

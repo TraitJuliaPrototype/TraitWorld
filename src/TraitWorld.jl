@@ -121,7 +121,6 @@ precompile(_own_type_argument, (Method, Core.SimpleVector))
 precompile(_breaks_tie, (Method, UInt))            # a method that breaks a tie is no pirate (traits §12.2)
 precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
 precompile(_residuals_load_hook!, (Base.PkgId,))
-precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
 precompile(_check_at_entry!, (Method,))
 precompile(_image_methods_hook, (Vector{Any}, String))
@@ -153,8 +152,6 @@ precompile(_rule10_after_definition, (Method,))
 precompile(Tuple{typeof(_runtime_site), typeof(_rule10_after_definition), Method})
 
 function __init__()
-    # the member hook (compiler §10.4): a member of a pattern is checked at its first use
-    ccall(:jl_set_member_hook, Cvoid, (Any,), _member_hook)
     # the definition and module-end hooks (compiler §10.1): the override rule, a missing `@implement`
     ccall(:jl_set_method_definition_hook, Cvoid, (Any,), _definition_hook)
     ccall(:jl_set_module_end_hook, Cvoid, (Any,), _module_end_hook)
