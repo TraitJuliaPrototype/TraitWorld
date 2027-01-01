@@ -3942,6 +3942,7 @@ function Base.print(io::IO, x::StatingTrait)
     X === nothing || print(io, " (a bound by `", X, "` states it)")
     F in (typeof(<), typeof(<=), typeof(>), typeof(>=)) && print(io, " (a bound by `FloatLike` or `IntegerLike` states it; `Comparable`'s order is `isless`)")
     F === typeof(something) && print(io, " (a value of an open type may be a `Some`, or `nothing`, itself: `x === nothing ? y : x` is the first that is given)")
+    F in (typeof(coalesce), typeof(skipmissing)) && print(io, " (a value of an open type may be an `Option`, whose value is taken: ", F === typeof(coalesce) ? "`x === missing ? y : x`" : "`[x for x in v if x !== missing]`", " asks for `missing` alone)")
     F === typeof(Base.vect) && print(io, " (items of several types: `X[x, y]` names the type they are kept at)")
     ps = (Base.unwrap_unionall(x.sig)::DataType).parameters
     any(p -> (p = Base.unwrapva(p); p isa UnionAll && isa_name(Base.unwrap_unionall(p), Array)), ps) && print(io, " (`[x]` holds items of `x`'s own type, which may be below the variable's: `T[x]` holds any `T`)")

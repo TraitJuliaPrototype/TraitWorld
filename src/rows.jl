@@ -254,7 +254,12 @@ function made_of(st::State, @nospecialize(kft), @nospecialize(atype), argtypes::
         return kft === typeof(fill) ? of_types(st, Array{E, N} where {E}, ts[1:1]) : X{N}
     end
     n == 1 && kft === typeof(Iterators.reverse) && return of_types(st, Iterators.Reverse, ts)
-    n == 1 && kft === typeof(skipmissing) && return of_types(st, Base.SkipMissing, ts)
+    if n == 1 && kft === typeof(skipmissing)
+        # (an array of `Option`s: what they hold; of any type that may be one: not known)
+        O = isa_name(ts[1], Array) ? ts[1].parameters[1] : nothing
+        isa_name(O, Base.Option) && return Base.SkipMissing{Base._PlainCells{O.parameters[1], ts[1].parameters[2], ts[1]}}
+        return only_default(st, atype, default_method(skipmissing, Tuple{Any})) ? of_types(st, Base.SkipMissing, ts) : nothing
+    end
     n == 2 && kft in (typeof(Iterators.take), typeof(Iterators.drop)) && ts[2] === Int && return of_types(st, kft === typeof(Iterators.take) ? Iterators.Take : Iterators.Drop, ts[1:1])
     n == 1 && any(f -> f === kft, FIX2) && return of_types(st, Base.Fix2{kft}, ts)
     if CC.isType(kft)
@@ -329,6 +334,7 @@ function items_of(ask, @nospecialize(J))
     isa_name(J, Array) && return (J.parameters[1], Int)
     long_tuple(J) && return (Base.unwrapva(J.parameters[1]), Int)
     is_range(J) && return (Int, Int)
+    isa_name(J, Base._PlainCells) && return (Union{Missing, J.parameters[1]}, Any)
     J isa DataType && isconcretetype(J) || return nothing
     L = lazy(J)
     if L === nothing
@@ -663,11 +669,18 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         row!(st, sv, :builtin, atype)
         return done(Any)
     end
-    # (`coalesce(x, y)`: the first that is not `missing`, or the last)
-    if kft === typeof(coalesce) && length(argtypes) >= 2 && all(x -> julias_alone(st, Tuple{kft, widenconst(x)}), argtypes[2:end])
+    # (`coalesce(x, y)`: the first that is not `missing`, or the last. What an `Option` holds is taken, by Base's rows; two values of one type give one of it, an `Option` too)
+    if kft === typeof(coalesce) && length(argtypes) >= 2
+        defaults, y = (default_method(coalesce, Tuple{Missing, Int}), default_method(coalesce, Tuple{Int, Int})), widenconst(argtypes[end])
+        us = Any[CC.typesubtract(widenconst(x), Missing, 0) for x in argtypes[2:end-1]]
+        all(us) do U
+            (U === Union{} || U === y) && return true
+            ms = matches(under_bound(st, Tuple{kft, U, Any})[3])
+            return ms isa Vector && all(mm -> (mm::Core.MethodMatch).method in defaults, ms)
+        end || return nothing
         mark!(st, sv, :builtin)
         row!(st, sv, :builtin, atype)
-        return done(Union{Any[CC.typesubtract(widenconst(x), Missing, 0) for x in argtypes[2:end-1]]..., widenconst(argtypes[end])})
+        return done(Union{us..., y})
     end
     # (`sprint(f, args...)` calls `f(io, args...)`)
     if kft === typeof(sprint) && length(argtypes) >= 2 && first_given(st, kft, argtypes) !== nothing

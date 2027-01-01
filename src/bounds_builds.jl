@@ -199,8 +199,10 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
         beyond && (ci = own_policy_code(mm, A.world)) isa Core.CodeInstance && push!(v.rests, ci)
         ls = Tuple{Any,Bool}[]
         for (c, how) in a.none
-            sure = how !== :maybe
-            how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
+            # (code the call gives Julia's function, `map(f, v)`, at types it does not take: the module wrote both)
+            given = is_julias(fn_module(F)) && any(p -> p !== F && names(p, callee_type(c)), (Base.unwrap_unionall(s)::DataType).parameters[2:end])
+            sure = given || how !== :maybe
+            given || how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
             add_lack!(ls, c, sure)
         end
         isempty(ls) && continue
