@@ -33,6 +33,7 @@ struct _Prompt
     repl::Any
     history::Any            # a vector of the entries
     start::Int
+    _Prompt(@nospecialize(repl), @nospecialize(history), start::Int) = new(repl, history, start)
 end
 _field(@nospecialize(x), s::Symbol) = isdefined(x, s) ? getfield(x, s) : nothing
 function _prompt_history()
