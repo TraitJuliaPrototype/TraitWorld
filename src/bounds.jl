@@ -3482,7 +3482,7 @@ end
 
 # **Julia's code that branches on what the code it is given answers** (`filter`, `any`, `findfirst`): an answer that may be a `Bool` or something else
 # raises there, and no build sees it. (A call that keeps the answers, as `map`, tests none.)
-const KEEP_ANSWERS = Any[typeof(f) for f in (map, map!, collect, foreach, iterate, get, get!, sum, prod, maximum, minimum, reduce, foldl, mapreduce)]
+const KEEP_ANSWERS = Any[map, map!, collect, foreach, iterate, get, get!, sum, prod, maximum, minimum, reduce, foldl, mapreduce]
 function tests_answer!(st::State, sv, @nospecialize(kft), @nospecialize(fm), @nospecialize(atype), argtypes::Vector{Any})
     (own_frame(st, sv) && !isfn(kft, KEEP_ANSWERS)) || return nothing
     given = first_given(st, kft, argtypes)
