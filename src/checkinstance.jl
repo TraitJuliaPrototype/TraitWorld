@@ -12,10 +12,6 @@
 #   after a load. An image keeps the check instances made while it was built (`jl_member_check_made`).
 
 const _CHECK_OWNER = :member_check
-# the checked calls whose method's own instance is outside the declared result and whose plain frame is within: the
-# plain frame's verdict holds (open issue 157; the tension GT-35). Their check instance's result is outside, so a later
-# change to them is an old fault for R1; the records' judge of an operation's own method still applies.
-const _PLAIN_FALLBACK = Dict{Any,Any}()
 const _CC = Base.Compiler
 
 # the anchor of a check instance where no single method serves the call: one MethodInstance per call signature
@@ -36,9 +32,9 @@ function _check_sig(ci::Core.CodeInstance)
     return nothing
 end
 
-# whether the check instance's call has one serving method, and its result is within `declared`
+# whether the check instance's call has one serving method, whose result may be within `declared`
 _check_within(ci::Core.CodeInstance, @nospecialize(declared)) =
-    length(ci.edges) == 3 && ci.rettype <: declared
+    length(ci.edges) == 3 && _may_be_within(ci.rettype, declared)
 
 # a valid check instance of `sig` on `mi` whose edges are `edges`, or nothing
 function _find_check_ci(mi::Core.MethodInstance, edges::Core.SimpleVector, world::UInt)

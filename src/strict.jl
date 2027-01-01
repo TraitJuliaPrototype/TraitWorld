@@ -675,13 +675,13 @@ function _report_load_memberships!()
         # the check's instance, kept by the image with its edges and validated at the load (traits §5.10): where it
         # survived, its result answers; only an instance that failed validation is inferred again
         rt = _runtime_site(_kept_check_result, sig, world)    # it reads any CodeInstance: a run-time site by intent (W-167)
-        if rt !== nothing && rt <: declared
+        if rt !== nothing && _may_be_within(rt, declared)
             _LOAD_CHECKS[1] += 1
             continue
         end
         _LOAD_CHECKS[2] += 1
         rt = try Base.infer_return_type(r.op.f, Tuple{sig.parameters[2:end]...}; world) catch; Any end
-        rt <: declared && continue
+        _may_be_within(rt, declared) && continue
         cur = _current_method(sig, world)
         by = cur === nothing ? "no one method serves the call" :
              "the call is served by $(cur), defined by $(_owner_name(owner(cur.module)))"

@@ -315,6 +315,10 @@ function _instance(c::Contract, env, @nospecialize(stated))
     return bare(c.trait){Any[env[p] for p in c.params]...}
 end
 
+# Whether a method whose result inference finds to be `rt` may return within `declared`. A result that is only not proved is no
+# fault: trait code that calls the operation tests it (compiler §7.1). One that never lies within is.
+_may_be_within(@nospecialize(rt), @nospecialize(declared)) = rt === Union{} || typeintersect(rt, declared) !== Union{}
+
 # Completeness, results and fields of one contract at S. Returns whether S serves an
 # operation by its own method.
 function _check_contract!(problems, c::Contract, env, @nospecialize(S), @nospecialize(inst), how::How)
@@ -354,24 +358,14 @@ function _check_contract!(problems, c::Contract, env, @nospecialize(S), @nospeci
             cki = _runtime_site(_check_instance, Tuple{Core.Typeof(op.f), tt.parameters...}, Base.get_world_counter())
             rt = !(cki isa Core.CodeInstance) ? Base.infer_return_type(op.f, tt) :
                  length(cki.edges) == 3 ? cki.rettype : Union{}
-            # a function barrier in code compiled by facts types its callee's result `Any` (open issue 157): where the
-            # plain frame is within the declared result, its verdict holds, and the call is listed (a tension, GT-35)
-            if !(rt <: declared)
-                prt = Base.infer_return_type(op.f, tt)
-                if prt <: declared
-                    _PLAIN_FALLBACK[Tuple{Core.Typeof(op.f), tt.parameters...}] = prt
-                    rt = prt
-                end
-            end
+            _may_be_within(rt, declared) && continue
             # a result of the member's own type where the declared result holds the instance being declared (`IntegerLike`'s
             # `a + n::Int` returning the member): the check holds under the membership it checks, which makes the member's
             # type a member there (FT-T2)
-            (!(rt <: declared) && rt <: S && rt !== Union{} && (try inst <: declared catch; false end)) && (rt = declared)
+            rt <: S && (try inst <: declared catch; false end) && continue
             # the declared result as written, and what it is at S where that differs (`T` = `Float64`)
             dstr = string(op.result) == string(declared) ? "$declared" : "$(op.result) = $declared"
-            rt <: declared ||
-                push!(problems, "$(op.name)'s method at $S infers its result as $rt, " *
-                                (declared <: rt ? "wider than" : "outside") * " the declared $dstr")
+            push!(problems, "$(op.name)'s method at $S infers its result as $rt, outside the declared $dstr")
         end
     end
     complete_env && S isa DataType && _check_fields!(problems, c, env, S)

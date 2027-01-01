@@ -601,7 +601,7 @@ function _check_membership_calls(m::Method)
                 "$(bare(r.trait))'s $(_declared(r.op, r.contract))\n    fix: define it more specific than that method, or not at this member"))
         end
         rt = _infer_new_method(m, s, world)
-        rt <: declared && continue
+        _may_be_within(rt, declared) && continue
         throw(_method_refused(r.trait, r.member,
             "the method $m\n    would serve the member $(r.member)'s call of $(bare(r.trait))'s " *
             "$(_declared(r.op, r.contract))\n    and infers its result as $rt, outside the declared $declared\n" *
