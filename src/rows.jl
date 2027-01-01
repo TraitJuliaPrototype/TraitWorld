@@ -22,9 +22,9 @@ function own_there(st::State, @nospecialize(atype))
         CC.isType(t) && t.parameters[1] isa DataType && (t = t.parameters[1])
         (isconcretetype(t) || t <: Tuple) && !isstandin(st, t) && !is_box_type(t) || return false
     end
-    ms = matches(under_bound(st, atype)[3])
-    return ms isa Vector && !isempty(ms) && all(mm -> within((mm::Core.MethodMatch).method.module, st.root), ms)
+    return all_own(st, matches(under_bound(st, atype)[3]))
 end
+all_own(st::State, ms) = ms isa Vector && !isempty(ms) && all(mm -> within((mm::Core.MethodMatch).method.module, st.root), ms)
 # whether a type is a tuple whose length and elements the call knows, each a type or a stand-in
 known_tuple(@nospecialize(t)) = t isa DataType && t.name === Tuple.name && !Base.has_free_typevars(t) && !any(p -> p isa Core.TypeofVararg, t.parameters)
 is_index(@nospecialize(a)) = !(a isa Core.TypeofVararg) && (t = widenconst(a); t !== Union{} && t <: Integer)

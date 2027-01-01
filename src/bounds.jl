@@ -3290,10 +3290,10 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # typing (the contract's or the declaration's result; never the callee); a call it does not settle reaches `findall`
     # (a declared function's call at an open value outside every declared signature: the declarations state nothing of
     # it, so it is the function's undeclared call, below)
-    # (at a value of a trait the declared signature that holds its box: no other package's code is read for it)
+    # (at a value of a trait the declared signature that holds its box, or the module's own method there: no other package's code is read for it)
     stated_rt = isop || !traitish || !has_contract_fn(kft) ? nothing : open ? by_declaration(interp, st, sv, atype, argtypes) :
         CC.declared_function_result(kft, ft === kft ? atype : Tuple{u.parameters[3:end]...})
-    declared_here = isop || stated_rt !== nothing
+    declared_here = isop || stated_rt !== nothing || (traitish && !open && has_contract_fn(kft) && all_own(st, matches(ask_lookup(st, atype, 8))))
     # (a row of Base's that states where the code goes, `any(::Callable{Tuple{T}, Bool}, ::Array{T})`: the code is read there)
     row = traitish && declared_here && !isop && ft === kft && is_julias(fm) ? stated_by_row(st, kft, atype, argtypes) : nothing
     declared_here && !open && !isop && row === nothing && is_julias(fm) && first_given(st, kft, argtypes) !== nothing && (declared_here = false)
@@ -3331,7 +3331,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             return done(Union{})
         end
         row!(st, sv, :declared, atype)
-        open || return isop ? inner(:declared) : row === nothing ? done(stated_rt) : given_calls(done(stated_rt), interp, st, sv, row, atype, max_methods)
+        open || return stated_rt === nothing ? inner(:declared) : row === nothing ? done(stated_rt) : given_calls(done(stated_rt), interp, st, sv, row, atype, max_methods)
         d = try widenconst(isop ? CC.declared_operation_result(interp, argtypes, atype, sv) : stated_rt) catch; Any end
         # (the conversion of a function to its own type, which a struct's constructor makes, is the function: nothing calls it)
         own = kft === typeof(convert) && ft === kft && nargs(argtypes) == 3 && isconcretetype(d) && target_of(argtypes[2]) === widenconst(argtypes[3])
