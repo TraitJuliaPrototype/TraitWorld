@@ -3081,10 +3081,9 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :library, atype)
         return done(Union{Any[K.parameters[1] for K in Ks]...})
     end
-    # a function of no known signature taken as dynamic at one: it raises, or gives a value known by the signature (its box, or what its caller chose);
-    # and a value already known by it
+    # a function of no known signature, or known by this one, taken as dynamic at it: it raises, or gives a value known by the signature (its box, or what its caller chose)
     if kft === typeof(TW.default_dynamic) && nargs(argtypes) == 3 && argtypes[2] isa Const && argtypes[2].val isa DataType &&
-       !isempty(TW._signatures_of(argtypes[2].val)) && (widenconst(argtypes[3]) in (Core.Callable, argtypes[2].val))
+       !isempty(TW._signatures_of(argtypes[2].val)) && (widenconst(argtypes[3]) === Core.Callable || widenconst(argtypes[3]) === argtypes[2].val)
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
         return done(argtypes[2].val)
