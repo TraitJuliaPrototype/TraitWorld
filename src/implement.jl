@@ -285,7 +285,6 @@ function _implement_one!(mod::Module, @nospecialize(X), @nospecialize(member), h
     _is_pattern(member) || _record_checks!(X, member, _records_at(X, member, X, how)...)
     push!(_IMPLEMENTED, (Base.unwrap_unionall(member).name, Base.unwrap_unionall(bare(X)).name))
     _is_pattern(member) || Base.invokelatest(_compile_ahead!, inst, member, mod)   # compiling ahead (traits §16)
-    _is_pattern(member) || _net_membership!(mod, inst, member)                # the second net (rule 19)
     return added
 end
 
@@ -803,8 +802,6 @@ function _module_end_hook(m::Module)
         else
             haskey(_RULE10_PENDING, m) && _runtime_site(_rule10_at_end, m)
         end
-        # rule 19, the second net: the checked packages' code the module's methods and memberships change, at its types
-        _net_on() && _runtime_site(_second_net_at_end, m)
         # where an image is written, the checks kept for a session's next call go with the end's (traits §14.1)
         ccall(:jl_generating_output, Cint, ()) == 0 || _runtime_site(_drop_kept_checks!)
         # and any code at a stand-in the end's checks left in Julia's caches goes with them (traits §14.1; T-194)

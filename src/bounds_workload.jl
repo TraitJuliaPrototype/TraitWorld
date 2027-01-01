@@ -3,8 +3,7 @@
 # precompiled, not in each package's precompile. A workload runs `check_bounds` on a small module of the library's own
 # whose entries reach the engine's paths: the four transfer functions (the lookup under the bound, the table of builtins
 # and a test's branch at a stand-in, no evaluation at a stand-in, the refinement kept at a stand-in), the stop at every
-# other owner's function (an obligation at concrete types, rule 14's residual at an open value, a declared function and
-# an operation's contract), the verdict cache, and the "not yet" faults.
+# other owner's function (an obligation at concrete types, a declared function's row and an operation's contract at an open value), the verdict cache, and the "not yet" faults.
 #
 # The workload leaves nothing in the image but compiled code: the check's code instances are taken out of their
 # instances' caches (`Bounds.drop_code!`), and every table of the library it filled is restored to what it held before.
@@ -14,8 +13,8 @@ module BoundsWorkload
 using ..TraitWorld
 using Base: Arithmetic, HasTLength
 @trait_module
-export wl_first, wl_count, wl_test, wl_lookup, wl_fold, wl_obligation, wl_residual, wl_length, wl_add, wl_bad,
-       wl_notyet, wl_known, wl_known_raise, wl_known_split, wl_sort
+export wl_first, wl_count, wl_test, wl_lookup, wl_fold, wl_obligation, wl_declared, wl_length, wl_add, wl_bad,
+       wl_notyet, wl_known, wl_known_raise, wl_known_split, wl_sort, wl_items, wl_assumed
 
 # a container at an open element type (the harness's trivial and typical entries)
 function wl_first(v::Vector{T}, i::Int)::T where {T}
@@ -42,9 +41,9 @@ wl_lookup(x::T) where {T <: Real} = wl_kind(x)
 # no evaluation at a stand-in; a constant call folds
 wl_pure(n::Int) = n * 2
 wl_fold(x::T) where {T} = (x === nothing ? wl_pure(1) : wl_pure(2)) + sizeof(Int)
-# another owner's function at concrete types (an obligation), and at an open value (rule 14's residual)
+# another owner's function at concrete types (an obligation), and at an open value (declared, rule 14)
 wl_obligation(n::Int) = string(n, "x")
-wl_residual(x::T) where {T} = hash(x)
+wl_declared(x::T) where {T} = hash(x)
 # another owner's function at constants its caller knows: an index, a field's name, a union's splits beside one, a raise
 mutable struct WLRec; n::Int; s::String; end
 function wl_known(x::Int)
@@ -63,8 +62,17 @@ wl_add(x::T, y::T) where {T <: Arithmetic} = x + y
 wl_bad(x::T) where {T} = wl_int(x)
 # a function value of the module's own code given to a declared function: not yet
 wl_notyet(v::Vector{T}) where {T} = map(wl_test, v)
-# Julia's code read at an open value: its keywords, its recursion, the methods it splits over
+# a declared function with keywords at an open value
 wl_sort(v::Vector{T}) where {T} = sort!(v; alg = Base.Sort.InsertionSort)
+# what Base makes of a container's items (`by_items`, `by_parts`, `by_shape`), and a call whose result the package assumes
+function wl_items(v::Vector{T}, x::T)::Int where {T <: Comparable}
+    y = max(maximum(v), x)
+    w = [isequal(z, y) for z in v if z !== x]
+    return count(z -> isequal(z, x), v) + (isempty(enumerate(v)) || v == reverse(v) ? 1 : length(w)) + length(string(x))
+end
+function wl_assumed(v::Vector{T})::T where {T}
+    return @assume rand(v)::T
+end
 end
 
 # Every table of the library (a constant `Dict`, `IdDict`, `Set`, `IdSet`, `Vector` or `Ref` of its modules): what it
@@ -122,12 +130,9 @@ function _bounds_workload()
         # the kept verdict, written and read: over the entries that pass
         K = Bounds.Kept()
         check_bounds(W; ms = Method[v.method for v in r.verdicts if v.verdict === :pass], root = W, keep = K)
-        # (an edit that changed the answer to a lookup, and nothing else: the frames that asked it are read again)
-        es, qs = Bounds.ended_entries(K)
-        i = findfirst(i -> K.asks[i].kind === :lookup && !K.loose[i], eachindex(K.asks))
-        i === nothing || Bounds.read_again!(W, K, copy(K.entries), Int[i])
+        Bounds.ended_entries(K)
         # what a module's end asks of its report
-        Bounds.surface_faults(W, r); Bounds.net_residuals(r); Bounds.assumed_places(r); Bounds.given_text(Bounds.given_of(r)...)
+        Bounds.surface_faults(W, r); Bounds.given_text(r)
         sprint(showerror, PackageCheckError(r))      # the report, as a warning prints it
     catch err
         # (the image is written without the workload's code: reported, never raised)

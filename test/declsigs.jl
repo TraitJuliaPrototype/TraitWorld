@@ -93,7 +93,8 @@ end
 @testset "Base's declared signatures: ==, Equatable, BoolLike" begin
     @test Base.Equatable isa Type && Int <: Base.Equatable && Bool <: Base.BoolLike && Missing <: Base.BoolLike
     ds = declared_signatures(==)
-    @test length(ds) == 2 && any(d -> d.rt === Bool, ds) && any(d -> d.rt === Base.BoolLike, ds)
+    two = filter(d -> length(Base.unwrap_unionall(d.sig).parameters) == 3, ds)   # the fourth is `==(x)`, a function; the third of two values is at two sets
+    @test length(ds) == 4 && length(two) == 3 && count(d -> d.rt === Bool, two) == 2 && count(d -> d.rt === Base.BoolLike, two) == 1
     @test DB.Money <: Base.Equatable
     # a type whose == may return `missing` is no Equatable: refused at its membership, naming the method
     e = thrown(:(@implement Base.Equatable Fuzzy), DB)

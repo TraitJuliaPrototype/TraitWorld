@@ -129,9 +129,7 @@ end
 
 # The calls into other owners' code an entry that passes makes, each with its row: its obligations, the declared and the library's functions
 # it calls at types it knows whose method is not the package's own (a declaration types the call and says nothing of a
-# build), and the calls its check left at an open value (rule 14's residuals), which no check at its types can answer.
-# A call in Julia's own code, read at an open value, is not among them: it may stand on a branch that no type takes there, and the call that is read
-# says what the pass is given. A declared call at an open value, or at one known by its trait, is none either: a method of the value's type answers it, an entry of its own
+# build), and what its check names that it rests on, which no check at its types can answer. A declared call at an open value, or at one known by its trait, is none either: a method of the value's type answers it, an entry of its own
 # package or Julia's, where a program names the type.
 function calls_out(v::BoundsVerdict, world::UInt)
     root = TW._package_root(v.method.module)
@@ -201,8 +199,10 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
         beyond && (ci = own_policy_code(mm, A.world)) isa Core.CodeInstance && push!(v.rests, ci)
         ls = Tuple{Any,Bool}[]
         for (c, how) in a.none
-            sure = how !== :maybe
-            how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
+            # (code the call gives Julia's function, `map(f, v)`, at types it does not take: the module wrote both)
+            given = is_julias(fn_module(F)) && any(p -> p !== F && names(p, callee_type(c)), (Base.unwrap_unionall(s)::DataType).parameters[2:end])
+            sure = given || how !== :maybe
+            given || how === :checked || (names_open(st, c, true) && (!all_julias(c) || (sure && beyond && of_call(s, c)))) || continue
             add_lack!(ls, c, sure)
         end
         isempty(ls) && continue
@@ -212,17 +212,6 @@ function settle_builds!(A::Asking, st::State, v::BoundsVerdict)
     end
     isempty(v.faults) && return v
     return BoundsVerdict(v.method, v.sig, :refused, unique(v.faults), v.residuals, v.obligations, v.record, v.rt, v.read, v.rests)
-end
-
-# The faults of the entry `m` at types that are all known: what a build of it there refuses, and a call no method takes where it is certain and
-# the package's to answer for, or at a type that is not Julia's (as `settle_builds!` reads an entry's calls)
-function known_faults(m::Method, @nospecialize(sig))
-    A = Asking(Base.get_world_counter(), TW._build_base())
-    a = try (names_box(sig) ? ask_build(A, sig) : answer!(A, sig)) finally end_asking!(A) end
-    at(kind, what) = BoundsFault(kind, what, m.module, m.file, Int(m.line))
-    fs = BoundsFault[at(:nomethod, Msg("no method takes ", CallText(c), where_)) for (c, how, where_) in a.none if how === :checked || how === :ends && !all_julias(c)]
-    a.state === :fails && push!(fs, at(:dispatch, Msg("it does not build: ", a.why)))
-    return unique!(fs)
 end
 
 "An entry's verdict and what a build of it rests on: `state` is `:builds` or `:unbacked` of an entry that passes, else the verdict."
@@ -270,8 +259,7 @@ The check of a fully typed module, as a report: it refuses nothing. For any modu
 - **Rule 8:** the fields of the exported types, and of the package's types their fields hold, follow rule 6.
 - **Rule 12:** a module in a fully typed mode runs under `no_pirates`.
 
-A pass says what it rests on: the assumptions (`@assume`), and the calls whose types the check read from Julia's code, which declares nothing
-there. An entry that passes builds ahead (`:builds`) where every call it makes into other owners' code builds with 0 errors; it is `:unbacked`
+A pass says what it rests on: the assumptions (`@assume`). An entry that passes builds ahead (`:builds`) where every call it makes into other owners' code builds with 0 errors; it is `:unbacked`
 where a call is at a type the entry leaves open, or over a trait's members, which only a program's build answers. An entry is not asked for the
 entries it calls, which have their own row.
 """
@@ -283,25 +271,6 @@ function check_fully_typed(M::Module; ms::Vector{Method} = bounds_entries(M))
     A = Asking(Base.get_world_counter(), TW._build_base())
     es = try AheadEntry[ahead_entry(A, v) for v in r.verdicts] finally end_asking!(A) end
     return FullyTypedModuleReport(M, (:off, :warn, :enforce)[TW._module_mode(M) + 1], r, es, exempt, ASKED[] - n0)
-end
-
-# The calls in the checked packages' code among the methods `ms` whose types their packages' checks read from Julia's code (rule 14's residuals),
-# each its method and statement, and whether that code calls what some type under the bound has no method for: what a program's pass is given
-function read_calls(ms::IdSet{Method})
-    out = Dict{Tuple{Method,Int},Bool}()
-    for P in unique!(Any[TW._package_root(m.module) for m in ms])
-        K = is_julias(P) ? nothing : kept_of(P)
-        K === nothing && continue
-        for e in K.entries, (m, pc, l) in e.open
-            m in ms && (out[(m, pc)] = l | get(out, (m, pc), false))
-        end
-    end
-    return sort!(Any[(m, pc, l) for ((m, pc), l) in out]; by = x -> (string(x[1].file), line_of(x[1], x[2]), x[2]))
-end
-read_place((m, pc, l)) = string(m.name, " (", basename(string(m.file)), ":", line_of(m, pc), l ? "; it calls what some type has no method for)" : ")")
-function show_reads(io::IO, xs)
-    isempty(xs) || print(io, "\n  read from Julia's code, which declares nothing there: ", join((read_place(x) for x in first(xs, 6)), ", "),
-                         length(xs) > 6 ? string(", and ", length(xs) - 6, " more") : "")
 end
 
 const AHEAD_STATES = (:builds => "passes and builds",
@@ -339,7 +308,6 @@ end
 function Base.show(io::IO, m::MIME"text/plain", r::FullyTypedModuleReport)
     print(io, "check_fully_typed, mode ", r.mode, ": ")
     show(io, m, r.check)
-    show_reads(io, open_calls(r.check.verdicts, TW._package_root(r.mod)))
     show_states(io, filter(e -> e.verdict.verdict === :pass, r.entries))
     isempty(r.exempt) || print(io, "\n  exempt from rule 5, checked at their callers: ", join(r.exempt, "; "))
 end

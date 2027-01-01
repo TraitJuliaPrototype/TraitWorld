@@ -23,7 +23,7 @@ export @trait, @implement, Dynamic, unwrap, like, withfields, ImplementError, Tr
        Compiled, default_dynamic, check_at_box, operations, @declare, declared_signatures, DeclaredSignature,
        check_declared, DeclaredReport, DeclarationError, check_fully_typed, FullyTypedModuleReport, check_signature,
        propose_declaration, package_entries, PackageCheckError,
-       check_added_behaviour, AddedBehaviour, AddedBehaviourError, method_ambiguities
+       method_ambiguities
 public Opaque, OpaqueBits, is_declared_type, is_standin, opaque_under, StandInVar,
        CheckSignature, SurfaceFault, DeclarationProposal
 
@@ -135,8 +135,6 @@ precompile(_Twin, (Method, Type))
 precompile(_replaced_breaker, (Method, UInt))
 precompile(_own_type_argument, (Method, Core.SimpleVector))
 precompile(_breaks_tie, (Method, UInt))            # a method that breaks a tie is no pirate (traits §12.2)
-precompile(_residuals_at_load!, (Base.PkgId,))     # rule 19, at each package load
-precompile(_residuals_load_hook!, (Base.PkgId,))
 precompile(_member_hook, (Any, Any))
 precompile(_definition_hook, (Method, Bool))
 precompile(_check_at_entry!, (Method,))
@@ -198,8 +196,7 @@ function __init__()
     ccall(:jl_set_check_endings, Cint, (Cint,), 1)
     ccall(:jl_set_check_ended_hook, Cvoid, (Any,), _check_ended)
     _callback_once!(_check_at_load!, true)
-    # rule 19's residuals from a checked package's image; rule 17's report of an image's ambiguities
-    _callback_once!(_residuals_load_hook!)
+    # rule 17's report of an image's ambiguities
     _callback_once!(_ambiguities_load_hook!)
     # the named parts that packages loaded together hide (traits §6.3): from the memberships after the library's own
     # (what the library's own build looked at is not this process's)

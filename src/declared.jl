@@ -286,8 +286,9 @@ end
 _method_mode(m::Method) = Int(ccall(:jl_method_fully_typed, Cint, (Any,), m))
 
 # the entry's relation of arguments and result, `Tuple{R, F, A…}` in the declaration's variables: an entry is narrower
-# than another where its relation lies within the other's
+# than another where its relation lies within the other's (that of a function that returns nothing, `error`, is empty)
 function _relation(@nospecialize(sig), @nospecialize(rt))
+    rt === Union{} && return Union{}
     vars = TypeVar[]
     s = sig
     while s isa UnionAll
