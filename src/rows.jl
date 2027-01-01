@@ -675,6 +675,21 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         q = Any[argtypes[2], IOBuffer, argtypes[3:end]...]
         return in_turn(rs -> isempty(rs) ? q : String, interp, st, sv, argtypes, atype, max_methods)
     end
+    # (`zeros(T, n)` is filled with `zero(T)`, `ones(T, n)` with `one(T)`)
+    if kft in (typeof(zeros), typeof(ones)) && length(argtypes) >= 3
+        R, T = by_declaration(interp, st, sv, atype, argtypes), target_of(argtypes[2])
+        (R === nothing || T === Any) && return nothing
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        q = Any[Const(kft === typeof(zeros) ? zero : one), argtypes[2], T, R]
+        return in_turn(rs -> isempty(rs) ? q[1:2] : ask_below(st, rs[1], q[3]) ? q[4] : nothing, interp, st, sv, argtypes, atype, max_methods)
+    end
+    # (vectors side by side: a comprehension over their items)
+    if kft === typeof(hcat) && isa_name(a, Array) && all(x -> widenconst(x) === a, argtypes[2:end]) && a.parameters[2] === 1 && exact(st, a) && julias_alone(st, atype)
+        mark!(st, sv, :builtin)
+        row!(st, sv, :builtin, atype)
+        return done(Matrix{a.parameters[1]})
+    end
     # (the greatest of several, two at a time)
     if kft in (typeof(max), typeof(min)) && length(argtypes) > 3 && julias_alone(st, atype)
         mark!(st, sv, :builtin)
@@ -691,6 +706,14 @@ function by_parts(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
     elseif kft === typeof(==)
         ps = isa_name(a, Array) && isa_name(b, Array) ? Any[(a.parameters[1], b.parameters[1])] :
              known_tuple(a) && known_tuple(b) && length(a.parameters) == length(b.parameters) ? Any[zip(a.parameters, b.parameters)...] : return nothing
+        julias_alone(st, atype) || return nothing
+    elseif kft === typeof(isless)
+        # (vectors, tuples and pairs are ordered by their items' order)
+        A, B = Base.unwrap_unionall(a), Base.unwrap_unionall(b)
+        two = W -> isa_name(A, W) && isa_name(B, W)
+        two(Array) && A.parameters[2] === B.parameters[2] === 1 || two(Pair) || known_tuple(a) && known_tuple(b) || return nothing
+        ps = Any[(open_vars(p), open_vars(q)) for (p, q) in zip(A.parameters, B.parameters) if p isa Union{Type, TypeVar}]
+        q[1] = Const(isless)
         julias_alone(st, atype) || return nothing
     elseif kft === typeof(convert)
         # (a tuple to a tuple type of as many: item by item)
