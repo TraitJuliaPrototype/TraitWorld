@@ -434,9 +434,11 @@ function _image_membership(m::Method)
         s.var === pm || push!(vars, s.var)
         s = s.body
     end
-    # `UnionAll` keeps a variable only where the body names it
-    wrap(@nospecialize(t)) = foldr((v, acc) -> UnionAll(v, acc), vars; init = t)
-    member = pm isa TypeVar ? wrap(getfield(pm, :ub)) : wrap(pm)
+    # `UnionAll` keeps a variable only where the body names it. (A loop: `foldr` is compiled for the type of each member, at the load.)
+    member = pm isa TypeVar ? getfield(pm, :ub) : pm
+    for i in length(vars):-1:1
+        member = UnionAll(vars[i], member)
+    end
     return (member, px)
 end
 # a membership's method's member and set instance (the pattern's variables existential in the set instance)

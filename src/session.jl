@@ -26,17 +26,33 @@ const _INPUTS = _Input[]                # in the order they were evaluated
 const _INPUTS_NOTED = Ref(false)        # whether a prompt of this session shows its inputs
 const _LAST_NOTED = Ref(false)          # whether the last thing evaluated is the last of these (not a shell command, `;ls`)
 
-# the prompt's history: its entries, with where this session began in it. (An entry has its mode and its text. Entries of other
-# prompts come in between where this one writes to the file.)
+# The prompt, its history and where in it this session began. (An entry has its mode and its text. Entries of other prompts come
+# in between where this one writes to the file.) The types are REPL's, which the library does not load: their values are `Any` here,
+# read by builtins that need no code of theirs, so this code is in the library's image and no session compiles it at `using`.
+struct _Prompt
+    repl::Any
+    history::Any            # a vector of the entries
+    start::Int
+    _Prompt(@nospecialize(repl), @nospecialize(history), start::Int) = new(repl, history, start)
+end
+_field(@nospecialize(x), s::Symbol) = isdefined(x, s) ? getfield(x, s) : nothing
 function _prompt_history()
     repl = isdefined(Base, :active_repl) ? Base.active_repl : nothing
-    (repl !== nothing && isdefined(repl, :interface)) || return nothing
-    for mode in repl.interface.modes
-        isdefined(mode, :hist) || continue
-        hp = mode.hist
-        (hasproperty(hp, :history) && hasproperty(hp, :start_idx)) && return repl, hp.history, Int(hp.start_idx)
+    modes = _field(_field(repl, :interface), :modes)
+    modes isa Vector || return nothing
+    for mode in Core.svec(modes...)
+        hp = _field(mode, :hist)
+        history, start = _field(hp, :history), _field(hp, :start_idx)
+        history !== nothing && start isa Int && return _Prompt(repl, history, start)
     end
     return nothing
+end
+# an entry of the history as an input of this session, where it is Julia code
+function _entry_input(p::_Prompt, i::Int, ran::Bool, world::UInt)
+    entry = p.history[i]
+    _field(entry, :mode) === :julia || return nothing
+    text = _field(entry, :content)
+    return _Input(text isa String ? text : String(text)::String, max(i - p.start + 1, 1), ran, world)
 end
 
 # At each input of the prompt, before it is evaluated (one of the REPL's `ast_transforms`): the prompt has just written it to its
@@ -49,15 +65,15 @@ function _note_last_input(@nospecialize(ex))
     ex isa Expr && any(a -> !(a isa LineNumberNode || a === nothing), ex.args) || return nothing      # (a line of blanks is no entry)
     got = _prompt_history()
     got === nothing && return nothing
-    repl, history, start = got
     # the input before this one ended with an error: what it defined up to there is asked of the session
-    if repl.waserror && _LAST_NOTED[] && !isempty(_INPUTS)
+    if _field(got.repl, :waserror) === true && _LAST_NOTED[] && !isempty(_INPUTS)
         x = last(_INPUTS)
         _INPUTS[end] = _Input(x.text, x.n, false, x.world)
     end
-    entry = isempty(history) ? nothing : last(history)
-    _LAST_NOTED[] = entry !== nothing && entry.mode === :julia
-    _LAST_NOTED[] && push!(_INPUTS, _Input(String(entry.content), max(length(history) - start + 1, 1), true, Base.get_world_counter()))
+    n = length(got.history)::Int
+    input = n == 0 ? nothing : _entry_input(got, n, true, Base.get_world_counter())
+    _LAST_NOTED[] = input !== nothing
+    input === nothing || push!(_INPUTS, input)
     return nothing
 end
 
@@ -73,23 +89,24 @@ function _inputs_at_load!(_pkg = nothing)
     (_INPUTS_NOTED[] || Base.active_repl_backend === nothing || ccall(:jl_generating_output, Cint, ()) != 0) && return nothing
     _runtime_site(_note_inputs!, nothing)
     got = _runtime_site(_prompt_history)
-    got === nothing || _runtime_site(_inputs_before!, got...)
+    got === nothing || _runtime_site(_inputs_before!, got)
     return nothing
 end
-function _note_inputs!(repl)
+function _note_inputs!(@nospecialize(repl))
     b = Base.active_repl_backend
     # (a prompt that starts copies the list its module has)
-    list = b === nothing ? (hasproperty(parentmodule(typeof(repl)), :repl_ast_transforms) ? parentmodule(typeof(repl)).repl_ast_transforms : nothing) :
-        hasproperty(b, :ast_transforms) ? b.ast_transforms : nothing
-    list === nothing && return nothing
+    list = _field(b === nothing ? parentmodule(typeof(repl)) : b, b === nothing ? :repl_ast_transforms : :ast_transforms)
+    list isa Vector{Any} || return nothing
     any(f -> f === _note_input, list) || push!(list, _note_input)
     _INPUTS_NOTED[] = true
     return nothing
 end
-function _inputs_before!(repl, history, start::Int)
-    for i in max(1, start):length(history)
+function _inputs_before!(p::_Prompt)
+    n = length(p.history)::Int
+    for i in max(1, p.start):n
         # the last one is being evaluated: it loads the library
-        history[i].mode === :julia && push!(_INPUTS, _Input(String(history[i].content), i - start + 1, i == length(history), 0))
+        input = _entry_input(p, i, i == n, UInt(0))
+        input === nothing || push!(_INPUTS, input)
     end
     _LAST_NOTED[] = !isempty(_INPUTS)
     return nothing
