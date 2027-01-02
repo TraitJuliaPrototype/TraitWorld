@@ -2909,6 +2909,7 @@ function open_wrappers(st::State, argtypes::Vector{Any}, @nospecialize(atype))
     return out === argtypes ? nothing : out
 end
 # a call's result, the stand-ins the call was read at (those `opened` holds and `given` does not) each some type under its bound
+kept_value(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && (u.name === COMPILED || u.name === DYNAMIC))
 # the kept form (a box or a wrapper) a type is, or is the type of
 function kept_form(@nospecialize(t))
     t isa DataType && t.name === Type.body.name && (t = t.parameters[1])
@@ -3146,10 +3147,19 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # its members are the box's
     D = kft !== ft ? nothing : kft === typeof(convert) && nargs(argtypes) == 3 ? target_of(argtypes[2]) :
         ft isa DataType && ft.name === Type.body.name && nargs(argtypes) == 2 && !Base.has_free_typevars(ft) ? ft.parameters[1] : nothing
-    if D !== nothing && is_box_type(D) && all(u -> (X = trait_of(st, u); X !== nothing && ask_below(st, X, D.parameters[1])), Base.uniontypes(widenconst(argtypes[end])))
-        mark!(st, sv, :machinery)
-        row!(st, sv, :library, atype)
-        return done(D, Union{})
+    if D !== nothing && is_box_type(D)
+        X, t = D.parameters[1], widenconst(argtypes[end])
+        if all(u -> (Y = trait_of(st, u); Y !== nothing && ask_below(st, Y, X)), Base.uniontypes(t))
+            mark!(st, sv, :machinery)
+            row!(st, sv, :library, atype)
+            return done(D, Union{})
+        elseif own_frame(st, sv) && isempty(TW._signatures_of(X)) && any(u -> !kept_value(u) && !ask_below(st, u, X), Base.uniontypes(t))
+            # (Julia's own inference sees no raise in the box's `new`)
+            mark!(st, sv, :obligation)
+            fault!(st, sv, :nomethod, fm, Msg("a box of ", X, " made of a value that is not known to be one: ", t))
+            row!(st, sv, :fault, atype)
+            return done(D)
+        end
     end
     # a declared field of a box, or of a stand-in under a trait, by its name (`x.u` at `x::View{U,T}`): read and written as the trait declares it, in the
     # trait's parameters, whatever they are (the box's own methods ask the declaration of them, `_field_type_at`). A name the
@@ -3200,6 +3210,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :own)
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
+        # (two methods that tie for some type under the bound: where a declared signature answers the call, no arm is read)
+        open && ambiguous(under_bound(st, atype)[3]) && fault!(st, sv, :dispatch, fm, Msg("an ambiguity for some type under the bound: ", atype))
         # (a function given at a signature, `f::Callable{A, S}`, is read there against `S`, as one given to another package is: the
         # call's result may be the declared one, and then the method's own test of it, at its entry, is not read)
         given = open ? stated_code(st, kft, ft, atype, argtypes, open) : nothing
@@ -5505,7 +5517,17 @@ function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nos
     for e in TW._entries_at(F)
         e = e::Core.SimpleVector
         s = typeintersect(m.sig, e[1])
-        (s === Union{} || m.sig <: e[1]) && continue
+        s === Union{} && continue
+        if ask_below(st, m.sig, e[1])
+            # (the result of each signature that holds it, at each part of the method's own unions: `g(::T)::T` is `g(::S)::S` at the `S` of a
+            # `g(::Union{M, S})`. And a membership may have brought the method into one since it was defined)
+            ss = _splits_of(sig)
+            for q in (ss isa Vector ? ss : Any[sig])
+                d = CC.declared_result_at(e[1], e[2], q)
+                ask_below(st, rt, d) || outside!(q === sig ? rt : result_at(st, m, q, TW.StandInVar[], native, owner, read, rests), d, " at ", q, ", which the declared `", TW._callform(e[1]), "` holds: outside ")
+            end
+            continue
+        end
         asked!(st, :nobodys, s)
         TW._nobodys(s) && continue
         asked!(st, :invoke, s)                              # (a part another method serves is that one's)
