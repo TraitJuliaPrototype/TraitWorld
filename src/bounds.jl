@@ -693,21 +693,6 @@ end
 covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.fully_covers, ms)
 ambiguous(ms) = ms isa Vector && !isempty(ms) && ms[1] === AMBIGUOUS
 matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
-# Two of the module's own methods that tie for some type under the bound of a call's open values, where no method settles it. (A tie with another
-# package's method came after this module: rule 17 names it where it is defined, and whoever loads both may settle it.)
-function own_tie(st::State, @nospecialize(sig))
-    gen, _, G = under_bound(st, sig)
-    ambiguous(G) || return nothing
-    ms = Method[(x::Core.MethodMatch).method for x in matches(G)]
-    for a in ms, b in ms
-        (a !== b && within(a.module, st.root) && within(b.module, st.root)) || continue
-        (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
-        at = ask_meet(st, ask_meet(st, a.sig, b.sig), gen)
-        at === Union{} || any(c -> c !== a && c !== b && ask_below(st, at, c.sig) && TW._morespecific(c, a) && TW._morespecific(c, b), ms) || return (a, b)
-    end
-    return nothing
-end
-
 # A place in another: one type at any depth. (A tuple of tuples is a type per depth: code compiled for each, and at a depth that `TW._at_standin`
 # does not read a signature is taken for one at a stand-in, whose code `drop_code!` ends with its callers.)
 struct Inside; of::Any; at::Any; end
@@ -3276,9 +3261,6 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         mark!(st, sv, :own)
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
-        # (two methods that tie for some type under the bound: where a declared signature answers the call, no arm is read)
-        tie = open ? own_tie(st, atype) : nothing
-        tie === nothing || fault!(st, sv, :dispatch, fm, Msg("an ambiguity for some type under the bound: ", atype, ", of ", entry_name(tie[1]), " and ", entry_name(tie[2])))
         # (a function given at a signature, `f::Callable{A, S}`, is read there against `S`, as one given to another package is: the
         # call's result may be the declared one, and then the method's own test of it, at its entry, is not read)
         given = open ? stated_code(st, kft, ft, atype, argtypes, open) : nothing
@@ -5587,7 +5569,7 @@ end
 # serves the declared `isempty(::AbstractArray)::Bool` at a `Vec{Int}`. It is read at the part, whose result lies within the declared one there.
 # A part that holds only types nobody has is none (`TW._nobodys`), until a membership makes one: a question of the verdict's. And to what its
 # function means (`TW._owed_entry`): a conversion into `T` gives a `T`; a sum or a product of three values is within that of two at a time.
-# And to another package's method at a trait, where it takes a member (`TW._trait_entries`).
+# And to another package's method at a trait, where it takes a member, and to the package's own wider one (`TW._trait_entries`).
 function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nospecialize(rt), native, owner, read::Vector{Method}, rests::Vector{Any})
     is_kwcall(m) && return nothing
     outside!(@nospecialize(r), @nospecialize(d), at...) = ask_below(st, r, d) || push!(n.faults, BoundsFault(:result, Msg("returns ", r, at..., d), m.module, m.file, Int(m.line)))
@@ -5620,7 +5602,7 @@ function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nos
             outside!(r, d, " at ", cs.sig, ", a part of the declared `", TW._callform(e[1]), "`: outside its result ")
         end
     end
-    for e in TW._trait_entries(m, m.sig)
+    for e in TW._trait_entries(m, m.sig; own = true)
         s = typeintersect(m.sig, (e::Core.SimpleVector)[1])
         s === Union{} && continue
         asked!(st, :nobodys, s)
@@ -6540,7 +6522,7 @@ function surface_faults(M::Module, r::BoundsReport)
     foreach(v -> push!(get!(Vector{BoundsVerdict}, vs, v.method), v), r.verdicts)
     named(v) = (Base.unwrap_unionall(v.sig)::DataType).parameters[1].parameters[1]
     constructs(m) = haskey(vs, m) && all(v -> v.sig !== nothing && v.rt <: named(v), vs[m])
-    return TW._surface_faults(M; own = true, constructs) do m
+    fs, exempt = TW._surface_faults(M; own = true, constructs) do m
         x = haskey(vs, m) ? m : nothing
         if x !== nothing && vs[m][1].rt === Union{} && !isempty(Base.kwarg_decl(m))      # (a keyword without a default: only the call that gives it returns)
             i = findfirst(k -> is_kwcall(k) && positional_method(k) === m, collect(Method, keys(vs)))
@@ -6550,6 +6532,32 @@ function surface_faults(M::Module, r::BoundsReport)
         css = check_signatures_of(x)
         return Any[(cs, v.rt) for (cs, v) in zip(is_kwcall(x) ? css[1:1] : css, vs[x])]
     end
+    return append!(tie_faults(M), fs), exempt
+end
+
+# **Two methods of the package that tie:** both take a type, neither is narrower, and no third settles it. A call there raises, and its caller, who reads the
+# declared signature or the wider method, sees none of it. So the methods of each function, whosever it is, are asked in pairs, once, at the module's end
+# (`of`: the pairs of this one, defined later). One of a type two traits would share, and none does, is no tie: a membership that makes one is told
+# so at its declaration, as are two packages where they meet (rule 17).
+function tie_faults(M::Module; of::Union{Nothing,Method} = nothing)
+    world, by, out = Base.get_world_counter(), IdDict{Any,Vector{Method}}(), TW.SurfaceFault[]
+    one(@nospecialize(s)) = CC._findsup(s, nothing, world)[1] !== nothing
+    for (m, kind) in TW._package_methods(TW._package_root(M))           # (in the order written)
+        kind === :machinery || is_kwcall(m) || push!(get!(() -> Method[], by, CC.declared_typename((Base.unwrap_unionall(m.sig)::DataType).parameters[1])), m)
+    end
+    for ms in values(by), j in eachindex(ms), i in 1:j-1
+        a, b = ms[i], ms[j]
+        (of === nothing ? a.module === M || b.module === M : a === of || b === of) || continue
+        (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
+        at = typeintersect(a.sig, b.sig)
+        (at === Union{} || Base.has_bottom_parameter(at) || TW._nobodys(at)) && continue
+        # (settled by one method, or at each part of its unions by one)
+        ss = _splits_of(Base.rewrap_unionall(Tuple{Any[TW._upper(p) for p in (Base.unwrap_unionall(at)::DataType).parameters]...}, at))
+        (one(at) || ss isa Vector && all(one, ss)) && continue
+        push!(out, TW.SurfaceFault(17, TW._callform(b.sig), string("ambiguous with ", TW._callform(a.sig), " (", basename(string(a.file)), ":", a.line, ") at ", TW._callform(at), ": neither is narrower, and no method settles it"),
+                                   string("write a method ", TW._callform(at)), b.file, Int(b.line)))
+    end
+    return sort!(out; by = f -> (string(f.file), f.line))
 end
 
 # Full typing is settled for the methods a check that passed read. One of the module's that no entry reaches is not public and serves none that
@@ -6637,6 +6645,7 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
     end
     K = Kept()
     r = TW._outside_the_image(() -> check_bounds(M; ms = again, root, keep = K, refusals = true))
+    m.module === M && append!(r.surface, tie_faults(M; of = m))
     if passes(r) || !(mode == 2 && m.module === M && ccall(:jl_generating_output, Cint, ()) == 0)       # (refused, the method goes)
         old === nothing || (replace_entries!(old, K); settle!(root, old, holds(old)))
         empty!(DECIDED)

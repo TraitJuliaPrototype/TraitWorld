@@ -73,18 +73,20 @@ function _owed_entry(@nospecialize(msig))
     return s === nothing ? nothing : Core.svec(s, Any, :owed, Base, Symbol("operators.jl"), 0)
 end
 # the methods of other packages at a trait of theirs that meet the method: each an entry, its result as written, else inferred at the meeting
-# (then the seventh part, the method)
-function _trait_entries(m::Method, @nospecialize(msig))
+# (then the seventh part, the method). `own`: the package's own that it is narrower than, too, of a function that is another owner's (one of its own
+# has its declared signatures)
+function _trait_entries(m::Method, @nospecialize(msig); own::Bool = false)
     out = Any[]
-    F = (Base.unwrap_unionall(msig)::DataType).parameters[1]
-    f = _callee_object(F)
-    (f isa Function && Base.moduleroot(_callee_module(f)) in (Base, Core)) || return out
-    P = _package_root(m.module)
+    f = _callee_object((Base.unwrap_unionall(msig)::DataType).parameters[1])
+    P, o = _package_root(m.module), _callee_module(f)
+    (f isa Function && !_within_module(o, P)) || return out
+    julias = Base.moduleroot(o) in (Base, Core)
+    (julias || own) || return out
     for x in methods(f)
         x = x::Method
         r = Base.moduleroot(x.module)
-        (r === Base || r === Core || r === @__MODULE__) && continue
-        (_within_module(x.module, P) || _is_trait_method(x) || !_at_trait(x.sig)) && continue
+        (r === Base || r === Core || r === (@__MODULE__) || _is_trait_method(x)) && continue
+        (_within_module(x.module, P) ? own && x !== m && _morespecific(m, x) : julias && _at_trait(x.sig)) || continue
         written = isdefined(x, :declared_result) && (x.declared_result isa Type || x.declared_result isa TypeVar)
         push!(out, Core.svec(x.sig, written ? x.declared_result : Any, :owed, x.module, x.file, Int(x.line), x))
     end
