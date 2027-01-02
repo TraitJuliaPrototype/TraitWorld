@@ -228,7 +228,8 @@ end
 What [`check_fully_typed`](@ref) returns: the module, its fully typed mode (`:off`, `:warn`, `:enforce`), its check (`check`: a verdict per entry,
 each with its faults and with what it rests on, and the faults of the module's surface, rules 5, 6, 8 and 12), each entry with whether it builds
 ahead (`entries`), and the methods exempt from rule 5 (Julia's untyped default constructors, checked at their callers; a method whose result
-is what a function given to it returns).
+is what a function given to it returns). With `unions = true` also, for each method that names a type variable a call may bind to a union, whether it
+is right at one (`unions`, a [`UnionVerdict`](@ref Bounds.UnionVerdict) each; else `nothing`).
 """
 struct FullyTypedModuleReport
     mod::Module
@@ -237,6 +238,7 @@ struct FullyTypedModuleReport
     entries::Vector{AheadEntry}
     exempt::Vector{String}
     asked::Int                # the closed checks run for it (the calls not asked before in this world)
+    unions::Union{Nothing,Vector{UnionVerdict}}
 end
 TW.isfullytyped(r::FullyTypedModuleReport) = passes(r.check)
 function ahead_entry(A::Asking, v::BoundsVerdict)
@@ -246,7 +248,7 @@ function ahead_entry(A::Asking, v::BoundsVerdict)
 end
 
 """
-    check_fully_typed(M::Module; ms) -> FullyTypedModuleReport
+    check_fully_typed(M::Module; ms, unions = false) -> FullyTypedModuleReport
 
 The check of a fully typed module, as a report: it refuses nothing. For any module, a plain one too.
 - **Rule 5:** each method of a function or type the package owns and exports or declares `public` lies in a declared
@@ -262,15 +264,21 @@ The check of a fully typed module, as a report: it refuses nothing. For any modu
 A pass says what it rests on: the assumptions (`@assume`). An entry that passes builds ahead (`:builds`) where every call it makes into other owners' code builds with 0 errors; it is `:unbacked`
 where a call is at a type the entry leaves open, or over a trait's members, which only a program's build answers. An entry is not asked for the
 entries it calls, which have their own row.
+
+With `unions = true` the report says too which methods take a union for a type variable they name (`f(v::Vector{T}) where {T}` at a
+`Vector{Union{Int, Missing}}`), and for each of the others the line that needs one type. It refuses nothing by it.
 """
-function check_fully_typed(M::Module; ms::Vector{Method} = bounds_entries(M))
+function check_fully_typed(M::Module; ms::Union{Nothing,Vector{Method}} = nothing, unions::Bool = false)
+    whole = ms === nothing
+    ms = whole ? bounds_entries(M) : ms::Vector{Method}
     n0 = ASKED[]
     r = check_bounds(M; ms)
     fs, exempt = surface_faults(M, r)
     append!(r.surface, fs)
     A = Asking(Base.get_world_counter(), TW._build_base())
     es = try AheadEntry[ahead_entry(A, v) for v in r.verdicts] finally end_asking!(A) end
-    return FullyTypedModuleReport(M, (:off, :warn, :enforce)[TW._module_mode(M) + 1], r, es, exempt, ASKED[] - n0)
+    return FullyTypedModuleReport(M, (:off, :warn, :enforce)[TW._module_mode(M) + 1], r, es, exempt, ASKED[] - n0,
+                                  unions ? check_unions(whole ? named_methods(M) : ms) : nothing)
 end
 
 const AHEAD_STATES = (:builds => "passes and builds",
@@ -310,6 +318,7 @@ function Base.show(io::IO, m::MIME"text/plain", r::FullyTypedModuleReport)
     show(io, m, r.check)
     show_states(io, filter(e -> e.verdict.verdict === :pass, r.entries))
     isempty(r.exempt) || print(io, "\n  exempt from rule 5, checked at their callers: ", join(r.exempt, "; "))
+    r.unions === nothing || show_unions(io, r.unions)
 end
 
 # --- a program ----------------------------------------------------------------------------------------------------------

@@ -592,7 +592,8 @@ function by_items(interp::BoundsInterp, st::State, sv, @nospecialize(kft), @nosp
         # (a dictionary's greatest value, and its key)
         key = place_in(J)
         place && f === nothing && isa_name(J, Dict) && ((key, X) = J.parameters; R = X)
-        (isconcretetype(R) || what === :order && R isa Union && all(isconcretetype, Base.uniontypes(R))) && !(R <: Type) || return nothing
+        # (an item of several types, or a tuple that holds one, is asked as it is: Base's row states the result, and not what the items owe)
+        all(U -> isconcretetype(U) || known_tuple(U), Base.uniontypes(R)) && !(R <: Type) || return nothing
         if what === :order || op === isless
             lt = given(:lt)
             # (a place searched for a value: the item is compared with it)

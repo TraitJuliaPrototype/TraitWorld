@@ -617,32 +617,58 @@ function bound_of(st::State, @nospecialize(S))
     return holds_standin(st, B) ? first(generalize(st, B)) : B
 end
 _cutvar(vars) = (v = TypeVar(Symbol("_C", length(vars) + 1), Any); vars[CutVar()] = v; v)
-function _gen(st::State, @nospecialize(T), vars, depth)
+# (`inside`: within a type with parameters, where a variable read as a union, `Vector{Union{T, T_2}}`, is one variable again; a value of it is of some
+# type below that one)
+function _gen(st::State, @nospecialize(T), vars, depth, inside::Bool = false)
     if T isa Type && isstandin(st, T)
         haskey(vars, T) && return vars[T]
-        B = _gen(st, st.bound[T], vars, depth + 1)
+        # (one of a variable's two, read as a union: a value below the variable)
+        B = TW.twin_of(TW.standin_id(T)) == 0 ? _gen(st, st.bound[T], vars, depth + 1) : _gen_two(st, T, vars, depth)
         return vars[T] = TypeVar(Symbol("_S", length(vars) + 1), B)
     end
     holds_standin(st, T) || return T
     depth > CUT && return _cutvar(vars)
     if T isa Union
-        return Union{Any[_gen(st, x, vars, depth + 1) for x in Base.uniontypes(T)]...}
+        us = Base.uniontypes(T)
+        return Union{Any[inside && (k = twin_in(us, i)) != 0 ? (k > i ? _gen_two(st, x, vars, depth) : Union{}) : _gen(st, x, vars, depth + 1, inside) for (i, x) in enumerate(us)]...}
     elseif T isa Core.TypeofVararg
         isdefined(T, :N) && holds_standin(st, T.N) && return _cutvar(vars)
-        return isdefined(T, :N) ? Vararg{_gen(st, T.T, vars, depth + 1), T.N} : Vararg{_gen(st, T.T, vars, depth + 1)}
+        return isdefined(T, :N) ? Vararg{_gen(st, T.T, vars, depth + 1, inside), T.N} : Vararg{_gen(st, T.T, vars, depth + 1, inside)}
     elseif T isa UnionAll
         holds_standin(st, T.var.lb) && return _cutvar(vars)
         # (`NamedTuple{(:n,), <:Tuple{Union{Nothing, S}}}`, a keyword's value: its variable under the bound generalized)
         if holds_standin(st, T.var.ub)
-            w = TypeVar(T.var.name, _gen(st, T.var.ub, vars, depth + 1))
-            return UnionAll(w, _gen(st, T{w}, vars, depth + 1))
+            w = TypeVar(T.var.name, _gen(st, T.var.ub, vars, depth + 1, true))
+            return UnionAll(w, _gen(st, T{w}, vars, depth + 1, inside))
         end
-        return UnionAll(T.var, _gen(st, T.body, vars, depth + 1))
+        return UnionAll(T.var, _gen(st, T.body, vars, depth + 1, inside))
     elseif T isa DataType
-        ps = Any[_gen(st, p, vars, depth + 1) for p in T.parameters]
+        in_it = inside || T.name !== Tuple.name
+        ps = Any[_gen(st, p, vars, depth + 1, in_it) for p in T.parameters]
         return try T.name.wrapper{ps...} catch; _cutvar(vars) end
     end
     return _cutvar(vars)
+end
+# the variable of two stand-ins that stand for one read as a union
+function _gen_two(st::State, @nospecialize(S), vars, depth)
+    U = of_two(S, twin(S))
+    haskey(vars, U) && return vars[U]
+    st.bound[U] = st.bound[S]
+    B = _gen(st, st.bound[S], vars, depth + 1)
+    return vars[U] = TypeVar(Symbol("_S", length(vars) + 1), B)
+end
+# a stand-in's other one, and its place among the types of a union (0: none)
+function twin(@nospecialize(S))
+    n = TW.twin_of(TW.standin_id(S))
+    S.name === TW._OPAQUE_NAME && return TW.Opaque{n}
+    return TW.opaque_under(supertype(S), n)
+end
+# (the union of the two, written in one order: Julia keeps that of `Opaque{1}` and `Opaque{2}` as written)
+of_two(@nospecialize(S), @nospecialize(S2)) = TW.standin_id(S) < TW.standin_id(S2) ? Union{S, S2} : Union{S2, S}
+function twin_in(us::Vector, i::Int)
+    n = us[i] isa DataType ? TW.standin_id(us[i]) : 0
+    (n == 0 || (n = TW.twin_of(n)) == 0) && return 0
+    return something(findfirst(x -> x isa DataType && TW.standin_id(x) == n, us), 0)
 end
 # the methods that may take a call for some type under the bound (`nothing`: too many)
 # (the generalized type per call type, kept in the world's tables: a stand-in's bound is its own; the lookup is kept as
@@ -872,7 +898,8 @@ function substitute(@nospecialize(T), sub::IdDict{Any,Any}, depth::Int = 0)
     depth > CUT && error("a type past the substitution's limit")
     T isa Type && haskey(sub, T) && return (x = sub[T]; x isa EachOne ? one_of!(x) : x)
     if T isa Union
-        return Union{Any[substitute(x, sub, depth + 1) for x in Base.uniontypes(T)]...}
+        us = Base.uniontypes(T)
+        return Union{Any[(k = twin_in(us, i)) != 0 && haskey(sub, of_two(x, us[k])) ? sub[of_two(x, us[k])] : substitute(x, sub, depth + 1) for (i, x) in enumerate(us)]...}
     elseif T isa UnionAll
         v = T.var
         ub = substitute(v.ub, sub, depth + 1)
@@ -1037,6 +1064,16 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             end
         end
     end
+    # (a variable read as a union: what is known of it is known of each of the two)
+    for (U, X) in collect(exact)
+        U isa Union || continue
+        for S in Base.uniontypes(U); haskey(exact, S) || (exact[S] = haskey(met, S) ? ask_meet(st, X, met[S]) : X); end
+    end
+    for (U, I) in collect(met)
+        U isa Union || continue
+        delete!(met, U)
+        for S in Base.uniontypes(U); met[S] = ask_meet(st, get(() -> bound_of(st, S), met, S), I); end
+    end
     sub = IdDict{Any,Any}()
     alts = Any[]                        # (stand-in, its types) where the method takes it at each of a union: an arm each
     for (S, X) in exact
@@ -1058,6 +1095,9 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
                 continue
             end
         end
+        n = TW.twin_of(TW.standin_id(S))
+        n == 0 || v === nothing || !TW.is_standin(v) || (w = get(sub, twin(S), nothing)) === nothing || !TW.is_standin(w) || w === v ||
+            (TW.TWINS[TW.standin_id(v)] = TW.standin_id(w); TW.TWINS[TW.standin_id(w)] = TW.standin_id(v))
         # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
         v === nothing && return nothing, representable(I) || I isa Union ? Msg("not yet: narrowing to ", I) :
                                          Msg("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
@@ -5124,6 +5164,7 @@ end
 # fault where it raises at the stand-in; a static parameter is the stand-in's environment, the same at every type under
 # the bound; a definedness test, a bounds-check flag, a preserved root, an exception's value read: uniform; anything else
 # at a stand-in not yet
+is_closure_type(@nospecialize(X)) = X isa DataType && X <: Function && isconcretetype(X) && startswith(string(X.name.name), '#')
 const UNIFORM_HEADS = (:isdefined, :boundscheck, :gc_preserve_begin, :gc_preserve_end, :aliasscope, :popaliasscope,
                        :leave, :pop_exception, :the_exception, :throw_undef_if_not, :method, :thunk, :copyast, :meta,
                        :inbounds, :loopinfo, :code_coverage_effect, :latestworld)
@@ -5161,12 +5202,14 @@ function CC.abstract_eval_statement_expr(interp::BoundsInterp, e::Expr, sstate::
         T = ts[1]
         X = T isa Const ? T.val : (w = widenconst(T); w isa DataType && w.name === Type.body.name ? w.parameters[1] : nothing)
         ok = X isa DataType && !isstandin(st, X) && isconcretetype(X) && !(X <: Type)
+        # (a closure over a value that may be of several types: its type says which, `typeof` of each value it holds)
+        ok || (ok = X === nothing && T isa Union && all(W -> W isa DataType && W.name === Type.body.name && is_closure_type(W.parameters[1]), Base.uniontypes(T)))
         ok || fault!(st, sv, :builtin, Core, Msg("a ", h, " of ", X === nothing ? widenconst(T) : X,
                                                  ": a type that holds a stand-in and is no known struct (default deny)"))
         r = @invoke CC.abstract_eval_statement_expr(interp::AbstractInterpreter, e, sstate, sv)
         if ok && isready(r) && r[].rt === Union{}
-            fault!(st, sv, :builtin, Core, Msg("a ", h, " of ", X, " raises at the stand-in and may return under the bound"))
-            return CC.Future(CC.RTEffects(X, Any, CC.Effects()))
+            fault!(st, sv, :builtin, Core, Msg("a ", h, " of ", X === nothing ? T : X, " raises at the stand-in and may return under the bound"))
+            return CC.Future(CC.RTEffects(X === nothing ? Any : X, Any, CC.Effects()))
         end
         return r
     elseif h in UNIFORM_HEADS
@@ -5857,8 +5900,8 @@ function _keywords(km::Method)
     return Keywords(Base.method_argnames(b)[2:1+n], Base.rewrap_unionall(Tuple{ps[2+n], ps[2:1+n]..., ps[3+n:2+n+npos]...}, b.sig), slurps)
 end
 # the signatures an entry is read at
-function check_signatures_of(m::Method)
-    is_kwcall(m) || return TW.CheckSignature[check_signature_of(m, cs) for cs in TW.check_signatures(m)]
+function check_signatures_of(m::Method; open::Vector{Symbol} = Symbol[])
+    is_kwcall(m) || return TW.CheckSignature[check_signature_of(m, cs) for cs in TW.check_signatures(m; open)]
     no(why) = TW.CheckSignature[TW.CheckSignature(m, nothing, TW.StandInVar[], String[why])]
     k = keywords(m)
     k === nothing && return no("a keyword method whose keywords are not known")
@@ -5868,7 +5911,7 @@ function check_signatures_of(m::Method)
     u = Base.unwrap_unionall(k.sig)::DataType
     for skip in 0:n
         ix = Int[i for i in 1:n if i != skip]
-        for cs in TW.check_signatures(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
+        for cs in TW.check_signatures(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig), open)
             cs.sig === nothing && return TW.CheckSignature[cs]
             qs = (cs.sig::DataType).parameters
             l = length(ix)
@@ -6617,6 +6660,7 @@ function check_edit(M::Module, m::Method, again::Vector{Method}, mode::Int)
 end
 
 include("rows.jl")
+include("bounds_unions.jl")
 include("bounds_builds.jl")
 
 end # module Bounds

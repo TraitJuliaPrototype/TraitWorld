@@ -183,8 +183,17 @@ mutable struct _SigBuild
     members::Bool       # a variable or a value at a trait at a stand-in under it (not at a place)
     at::Vector{Int}     # the part each variable bounded by a union is read at, in the order the variables are met
     parts::Vector{Int}  # the number of each one's parts
+    open::Vector{Symbol}        # the named variables read as a union of types (`check_fully_typed(M; unions = true)`)
+    part::Int                   # added to a stand-in's number: which of such a union's two it is (`FIRST_OF_TWO`, `SECOND_OF_TWO`)
 end
-_SigBuild(; members::Bool = true, at::Vector{Int} = Int[]) = _SigBuild(StandInVar[], 0, String[], members, at, Int[])
+# **The two stand-ins of a variable read as a union** know each other by their numbers: the first's is `FIRST_OF_TWO + k`, the second's `SECOND_OF_TWO + k`
+# (a signature has fewer than `SECOND_OF_TWO - FIRST_OF_TWO` stand-ins); two made later by narrowing both are entered in `TWINS`.
+const FIRST_OF_TWO = 40_000
+const SECOND_OF_TWO = 60_000
+const TWINS = Dict{Int,Int}()
+twin_of(n::Int) = FIRST_OF_TWO < n < SECOND_OF_TWO ? n + (SECOND_OF_TWO - FIRST_OF_TWO) :
+                  SECOND_OF_TWO < n < 2SECOND_OF_TWO - FIRST_OF_TWO ? n - (SECOND_OF_TWO - FIRST_OF_TWO) : get(TWINS, n, 0)
+_SigBuild(; members::Bool = true, at::Vector{Int} = Int[], open::Vector{Symbol} = Symbol[]) = _SigBuild(StandInVar[], 0, String[], members, at, Int[], open, 0)
 
 # **A variable bounded by a union is read at each of its parts** (traits §14.1): what it stands for is one of them, or lies under one, and never
 # the union, as a variable with no bound stands for one type. Which part: `check_signatures` makes a signature for each.
@@ -246,7 +255,7 @@ end
 
 function _newvar!(b::_SigBuild, name, kind::Symbol, @nospecialize(bound))
     b.next += 1
-    k = b.next
+    k = b.next + b.part
     s = kind === :open ? Opaque{k} : kind === :under ? opaque_under(bound, k) : bound
     v = StandInVar(k, string(name), kind, bound, s)
     push!(b.vars, v)
@@ -368,12 +377,13 @@ end
 
 `m`'s signatures for the check, one for each part of the unions its variables are bounded by (`f(v::Vector{T}) where {T <: Union{Int, Float64}}`
 at `Vector{Int}` and at `Vector{Float64}`); [`check_signature`](@ref) is the first. Each variable on its own: two with two parts have four.
+`open`: the variables of these names stand for a union, `Union{T, T_2}` of two stand-ins under the bound, or of every part of it (`union_variables`).
 """
-function check_signatures(m::Method; sig = m.sig)
+function check_signatures(m::Method; sig = m.sig, open::Vector{Symbol} = Symbol[])
     out = CheckSignature[]
     at = Int[]
     while true
-        b = _SigBuild(; at)
+        b = _SigBuild(; at, open)
         push!(out, _check_signature(b, m, sig))
         n = b.parts
         (out[end].sig === nothing || isempty(n)) && return out
@@ -386,6 +396,31 @@ function check_signatures(m::Method; sig = m.sig)
     end
 end
 const MOST_PARTS = 256
+
+# The named variables of a signature that a call may bind to a union of types, each with its bound: one that stands inside another type (`v::Vector{T}`,
+# `::Type{T}`, `xs::Indexable{T}`) or in another variable's bound. One that stands at arguments alone (`x::T, y::T`) is the type of a value, which is
+# no union. Not among them: a variable that counts (`Array{T, N}`), one whose bound has one type (`T <: Int`), and one under a function's trait or an
+# intersection, which the check reads at a box (traits T-200).
+function union_variables(@nospecialize(sig))
+    vars = TypeVar[]
+    while sig isa UnionAll; push!(vars, sig.var); sig = sig.body; end
+    ps = (sig::DataType).parameters
+    counted = Set{TypeVar}()
+    foreach(p -> _countvars!(counted, p), ps)
+    foreach(v -> (_countvars!(counted, v.lb); _countvars!(counted, v.ub)), vars)
+    one_type(@nospecialize(t)) = Base.isdispatchelem(t) || _istrait_type(t) && (_is_callable(t) || _is_all(t))
+    return Pair{Symbol,Any}[v.name => v.ub for v in vars if !(v in counted) && !one_type(v.ub) &&
+                            (any(p -> _inside(v, p), ps) || any(w -> w.ub !== v && _inside(v, w.ub) || w.lb !== v && _inside(v, w.lb), vars))]
+end
+# whether the variable stands in `p` at another place than as a value's type
+function _inside(v::TypeVar, @nospecialize(p))
+    p === v && return false
+    p isa Core.TypeofVararg && return isdefined(p, :T) && _inside(v, p.T)
+    p isa Union && return _inside(v, p.a) || _inside(v, p.b)
+    p isa UnionAll && return _inside(v, p.body) || Base.has_typevar(p.var.ub, v)
+    p isa DataType && p.name === Tuple.name && return any(q -> _inside(v, q), p.parameters)
+    return p isa Type && Base.has_typevar(p, v)
+end
 
 """
     check_signature(m::Method) -> CheckSignature
@@ -449,6 +484,31 @@ function _check_signature(b::_SigBuild, m::Method, @nospecialize(sig))
         end
         return ub
     end
+    # what stands for a variable under the bound `ub`
+    function at_bound(v::TypeVar, @nospecialize(ub), name::String)
+        return if v in countvars
+            v
+        elseif _istrait_type(ub)
+            vv = _newvar!(b, name, :trait, ub)
+            Xc = _close_trait!(b, ub, name)
+            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself
+            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
+        elseif ub === Any
+            _newvar!(b, name, :open, Any).standin
+        elseif ub isa Type && Base.isdispatchelem(ub)
+            _newvar!(b, name, :concrete, ub).standin
+        elseif ub isa Type && _has_contract(ub)
+            _newvar!(b, name, :contract, ub).standin
+        elseif ub isa Type && isabstracttype(ub) && !(ub isa UnionAll) && !_has_free(ub)
+            _newvar!(b, name, :under, ub).standin
+        elseif ub isa Type && !_has_free(ub)
+            # a family as a bound (`T <: AbstractVector`, `T <: Tuple`): an argument built from it
+            vv = _newvar!(b, name, :under, ub)
+            vv.standin = _check_arg!(b, ub, name)
+        else
+            push!(b.unhandled, "variable $(v.name) <: $ub"); nothing
+        end
+    end
     function value!(v::TypeVar)
         haskey(vals, v) && return
         vals[v] = nothing
@@ -457,28 +517,21 @@ function _check_signature(b::_SigBuild, m::Method, @nospecialize(sig))
         ub = implied(v)
         failed && return
         ub isa Type && foreach(w -> Base.has_typevar(ub, w) && (ub = UnionAll(w, ub)), countvars)
-        v in countvars || (ub = _part!(b, ub))
-        val = if v in countvars
-            v
-        elseif _istrait_type(ub)
-            vv = _newvar!(b, v.name, :trait, ub)
-            Xc = _close_trait!(b, ub, string(v.name))
-            # the parameter of a kept form (`c::Dynamic{<:Column{T}}`) is the trait itself
-            Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
-        elseif ub === Any
-            _newvar!(b, v.name, :open, Any).standin
-        elseif ub isa Type && Base.isdispatchelem(ub)
-            _newvar!(b, v.name, :concrete, ub).standin
-        elseif ub isa Type && _has_contract(ub)
-            _newvar!(b, v.name, :contract, ub).standin
-        elseif ub isa Type && isabstracttype(ub) && !(ub isa UnionAll) && !_has_free(ub)
-            _newvar!(b, v.name, :under, ub).standin
-        elseif ub isa Type && !_has_free(ub)
-            # a family as a bound (`T <: AbstractVector`, `T <: Tuple`): an argument built from it
-            vv = _newvar!(b, v.name, :under, ub)
-            vv.standin = _check_arg!(b, ub, string(v.name))
+        # (read open, `check_signatures(m; open)`: at every part at once, or at two types of its own, which nothing says are one)
+        opened = !(v in countvars) && v.name in b.open
+        v in countvars || opened || (ub = _part!(b, ub))
+        val = if opened
+            us = Any[]
+            for t in Base.uniontypes(ub)
+                n = b.next
+                b.part = FIRST_OF_TWO
+                push!(us, at_bound(v, t, string(v.name)))
+                Base.isdispatchelem(t) || (m_ = b.next; b.next = n; b.part = SECOND_OF_TWO; push!(us, at_bound(v, t, string(v.name, "_2"))); @assert b.next == m_)
+                b.part = 0
+            end
+            any(isnothing, us) ? nothing : Union{us...}
         else
-            push!(b.unhandled, "variable $(v.name) <: $ub"); nothing
+            at_bound(v, ub, string(v.name))
         end
         val === nothing && (failed = true; return)
         if val isa Type && _limits_below(v, ps)      # (a variable that counts is read at a number)
