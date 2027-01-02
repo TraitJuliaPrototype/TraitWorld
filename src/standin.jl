@@ -439,8 +439,13 @@ check_signature(m::Method; sig = m.sig) = _check_signature(_SigBuild(), m, sig)
 function _check_signature(b::_SigBuild, m::Method, @nospecialize(sig))
     vars = TypeVar[]
     while sig isa UnionAll
-        push!(vars, sig.var)
-        sig = sig.body
+        v, sig = sig.var, sig.body
+        # (a bound with a part that is another variable, `T <: Union{Nothing, U}`: at that part, `T <: U`)
+        if v.ub isa Union && any(t -> t isa TypeVar, Base.uniontypes(v.ub)) && !(v.name in b.open)
+            w = TypeVar(v.name, v.lb, _part!(b, v.ub))
+            v, sig = w, _substv(sig, v, w)
+        end
+        push!(vars, v)
     end
     ps = Any[(sig::DataType).parameters...]
     countvars = Set{TypeVar}()
@@ -495,6 +500,9 @@ function _check_signature(b::_SigBuild, m::Method, @nospecialize(sig))
             Xc === nothing ? nothing : _in_kept_form(v, ps) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
         elseif ub === Any
             _newvar!(b, name, :open, Any).standin
+        elseif is_standin(ub)
+            # (within another variable, which the signature does not say as `T <: U`: a struct's parameter, `N{T, S <: Union{Nothing, T}}`)
+            push!(b.unhandled, "variable $(v.name) under another one"); nothing
         elseif ub isa Type && Base.isdispatchelem(ub)
             _newvar!(b, name, :concrete, ub).standin
         elseif ub isa Type && _has_contract(ub)
