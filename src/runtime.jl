@@ -84,7 +84,9 @@ function _set_operations!(@nospecialize(X), entries::Vector{Any})
         (rt isa Type || rt isa TypeVar) || continue
         for v in reverse(vars)
             v isa TypeVar || continue
-            any(w -> w === v, _free_vars(sig)) && (sig = UnionAll(v, sig))
+            # (a variable that the signature does not bind is the result's own, `(Tuple{T,Int} where T<:X)`: it stays bound there)
+            any(w -> w === v, _free_vars(sig)) ? (sig = UnionAll(v, sig)) :
+                any(w -> w === v, _free_vars(rt)) && (rt = UnionAll(v, rt))
         end
         push!(out, Core.svec(f, sig, rt, default, mark::Int))
     end
