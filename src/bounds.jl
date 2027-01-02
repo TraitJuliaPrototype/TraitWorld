@@ -6505,27 +6505,30 @@ function surface_faults(M::Module, r::BoundsReport)
     return append!(tie_faults(M), fs), exempt
 end
 
-# **Two methods of the package that tie:** both take a type, neither is narrower, and no third settles it. A call there raises, and its caller, who reads the
-# declared signature or the wider method, sees none of it. So the methods of each function, whosever it is, are asked in pairs, once, at the module's end
-# (`of`: the pairs of this one, defined later). One of a type two traits would share, and none does, is no tie: a membership that makes one is told
-# so at its declaration, as are two packages where they meet (rule 17).
+# **Two methods that tie,** one of them the package's: both take a type, neither is narrower, and no third settles it. A call there raises, and its caller, who reads
+# the declared signature or the wider method, sees none of it. So the package's methods of each function, whosever it is, are asked in pairs, among themselves and
+# with Julia's, once, at the module's end (`of`: the pairs of this one, defined later). One of a type two traits would share, and none does, is no tie: a
+# membership that makes one is told so at its declaration, as are two packages where they meet (rule 17).
 function tie_faults(M::Module; of::Union{Nothing,Method} = nothing)
-    world, by, out = Base.get_world_counter(), IdDict{Any,Vector{Method}}(), TW.SurfaceFault[]
+    world, root, by, out = Base.get_world_counter(), TW._package_root(M), IdDict{Any,Vector{Method}}(), TW.SurfaceFault[]
     one(@nospecialize(s)) = CC._findsup(s, nothing, world)[1] !== nothing
-    for (m, kind) in TW._package_methods(TW._package_root(M))           # (in the order written)
+    for (m, kind) in TW._package_methods(root)          # (in the order written)
         kind === :machinery || is_kwcall(m) || push!(get!(() -> Method[], by, CC.declared_typename((Base.unwrap_unionall(m.sig)::DataType).parameters[1])), m)
     end
-    for ms in values(by), j in eachindex(ms), i in 1:j-1
-        a, b = ms[i], ms[j]
-        (of === nothing ? a.module === M || b.module === M : a === of || b === of) || continue
-        (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
-        at = typeintersect(a.sig, b.sig)
-        (at === Union{} || Base.has_bottom_parameter(at) || TW._nobodys(at)) && continue
-        # (settled by one method, or at each part of its unions by one)
-        ss = _splits_of(Base.rewrap_unionall(Tuple{Any[TW._upper(p) for p in (Base.unwrap_unionall(at)::DataType).parameters]...}, at))
-        (one(at) || ss isa Vector && all(one, ss)) && continue
-        push!(out, TW.SurfaceFault(17, TW._callform(b.sig), string("ambiguous with ", TW._callform(a.sig), " (", basename(string(a.file)), ":", a.line, ") at ", TW._callform(at), ": neither is narrower, and no method settles it"),
-                                   string("write a method ", TW._callform(at)), b.file, Int(b.line)))
+    for ms in values(by), (j, b) in enumerate(ms)
+        met = Base._methods_by_ftype(b.sig, nothing, -1, world, true, Ref(typemin(UInt)), Ref(typemax(UInt)), Ref{Int32}(0))::Vector
+        julias = Method[x.method for x in met if is_julias(x.method.module) && !within(x.method.module, TW)]
+        for a in Iterators.flatten((view(ms, 1:j-1), julias))
+            (of === nothing ? a.module === M || b.module === M : a === of || b === of) || continue
+            (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
+            at = typeintersect(a.sig, b.sig)
+            (at === Union{} || Base.has_bottom_parameter(at) || TW._nobodys(at)) && continue
+            # (settled by one method, or at each part of its unions by one)
+            ss = _splits_of(Base.rewrap_unionall(Tuple{Any[TW._upper(p) for p in (Base.unwrap_unionall(at)::DataType).parameters]...}, at))
+            (one(at) || ss isa Vector && all(one, ss)) && continue
+            push!(out, TW.SurfaceFault(17, TW._callform(b.sig), string("ambiguous with ", TW._callform(a.sig), " (", basename(string(a.file)), ":", a.line, ") at ", TW._callform(at), ": neither is narrower, and no method settles it"),
+                                       string("write a method ", TW._callform(at)), b.file, Int(b.line)))
+        end
     end
     return sort!(out; by = f -> (string(f.file), f.line))
 end
