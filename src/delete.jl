@@ -23,18 +23,9 @@ function delete_membership(@nospecialize(X), @nospecialize(S); by::Union{Module,
     Xname = (Base.unwrap_unionall(bare(X))::DataType).name
     core = Base.unwrap_unionall(S)
     core isa DataType || throw(ArgumentError("delete_membership: the member is a type or a family of types; got $S"))
-    # the membership's own forms: the box's, the wrapper's, a supertrait's (traits §5.13)
+    # the membership's own forms: the box's and the wrapper's (traits §5.13); a supertrait's, below
     (core.name === Base.unwrap_unionall(Dynamic).name || core.name === Base.unwrap_unionall(Compiled).name) &&
         throw(ImplementError(X, S, "$(core.name.name)'s membership is the trait's declaration and is not taken back alone"))
-    if istrait(core)
-        c = contract(core)
-        if c !== nothing
-            for s in c.supers
-                s isa Type && bare(s) === bare(X) &&
-                    throw(ImplementError(X, S, "a trait's membership in its supertrait is its declaration and is not taken back alone"))
-            end
-        end
-    end
     # a member by its definition (traits §5.2)
     d = core.super
     while d isa DataType && d !== Any
@@ -45,6 +36,8 @@ function delete_membership(@nospecialize(X), @nospecialize(S); by::Union{Module,
     en = _entry_in_force(core, Xname, S, X)
     en === nothing && throw(ImplementError(X, S, "no membership of $S in $(bare(X)) is in force to take back"))
     inst = getfield(en, :instance)
+    istrait(core) && _declared_supertrait(getfield(en, :member), inst) &&
+        throw(ImplementError(X, S, "a trait's membership in its supertrait is its declaration and is not taken back alone"))
     declarer = getfield(en, :declarer)::Module
     mod = by === nothing ? declarer : by
     # who may: whoever may declare it (traits §12.1, §12.2)
@@ -60,6 +53,23 @@ function delete_membership(@nospecialize(X), @nospecialize(S); by::Union{Module,
     _forget_membership!(X, getfield(en, :member), inst)
     _report_now!()                       # a pirate's take-back that ended deep code (traits §12.2)
     return nothing
+end
+
+# Whether the trait `S` is in the set instance `inst`, in the entry's own variables, by its declaration, `@trait Y <: X`, also where an
+# `@implement` says so again: the contract names the supertraits as expressions of the trait's parameters.
+function _declared_supertrait(@nospecialize(S), @nospecialize(inst))
+    core = Base.unwrap_unionall(S)::DataType
+    c = contract(core)
+    c === nothing && return false
+    env = Dict{Symbol,Any}()
+    for i in 1:length(c.params)
+        env[c.params[i]] = core.parameters[i]
+    end
+    for s in c.supers
+        D = _eval_in(c, s, env, nothing)
+        D isa Type && Base.rewrap_unionall(D, S) == Base.rewrap_unionall(inst, S) && return true
+    end
+    return false
 end
 
 # the entry in force of `S` (as declared) in `X`, on its TypeName's list; of several (a trait with inputs),
