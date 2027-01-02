@@ -3074,8 +3074,7 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     # a keyword call: classified by the function it calls
     kft = ft === typeof(Core.kwcall) && length(u.parameters) >= 3 ? u.parameters[3] : ft
     fm = fn_module(kft)
-    # (what a test says of a variable is none of the call's: `&(x isa T, b)`)
-    open = holds_standin(st, atype) || any(a -> holds(st, CC.widenconditional(a)), argtypes)
+    open = holds_standin(st, atype)
     if is_unknown_way(kft) || kft === typeof(invoke)      # (`invoke` with keywords, a call of `Core.kwcall`)
         mark!(st, sv, :notyet)
         unknown_way!(st, sv, kft, argtypes)
