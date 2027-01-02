@@ -1934,6 +1934,8 @@ end
 # a call the library's machinery takes: every method Julia's lookup finds is the library's, or at a box
 library_call(ms) = ms isa Vector && !isempty(ms) &&
     all(mm -> (x = (mm::Core.MethodMatch).method; within(x.module, TW) || at_box(x.sig)), ms)
+# a call that packages' methods alone take
+by_a_package(st::State, @nospecialize(sig)) = (ms = matches(under_bound(st, sig)[3]); ms isa Vector && !isempty(ms) && all(mm -> !is_julias((mm::Core.MethodMatch).method.module), ms))
 is_box(@nospecialize(a)) = !(a isa Core.TypeofVararg) && is_box_type(widenconst(a))
 is_box_type(@nospecialize(t)) = t isa DataType && t.name === DYNAMIC
 
@@ -3203,8 +3205,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             mark!(st, sv, :machinery)
             row!(st, sv, :library, atype)
             return done(D, Union{})
-        elseif own_frame(st, sv) && isempty(TW._signatures_of(X)) && any(u -> !kept_value(u) && !ask_below(st, u, X), Base.uniontypes(t))
-            # (Julia's own inference sees no raise in the box's `new`)
+        elseif own_frame(st, sv) && isempty(TW._signatures_of(X)) && any(v -> !kept_value(v) && !ask_below(st, v, X) && !by_a_package(st, Tuple{u.parameters[1:end-1]..., v}), Base.uniontypes(t))
+            # (Julia's own inference sees no raise in the box's `new`; a package's own conversion to the box, traits §8.1, is read as any method)
             mark!(st, sv, :obligation)
             fault!(st, sv, :nomethod, fm, Msg("a box of ", X, " made of a value that is not known to be one: ", t))
             row!(st, sv, :fault, atype)
