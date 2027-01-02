@@ -3051,9 +3051,11 @@ function by_declaration(interp::BoundsInterp, st::State, sv, @nospecialize(atype
     return try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing finally st.allow_inner = prev end
 end
 # **The module's own method of another's function at its own trait,** `Base.copy(x::X)::Int`, answers a call at a value known by the trait alone: a member's
-# own method of another package is held to what it says (`TW._trait_entries`). Its result as written, else what its code gives there.
+# own method of another package is held to what it says (`TW._trait_entries`). Its result as written, else what its code gives there. (Julia's own methods
+# are asked about too, `TW._declared_verdicts`; there its functions are another owner's as everywhere.)
 const OF_ITS_CODE = :of_its_code
 function by_own_method(st::State, @nospecialize(atype), @nospecialize(kft), argtypes)
+    is_julias(st.root) && return nothing
     ms = matches(ask_lookup(st, atype, 8))
     all_own(st, ms) && (ms[1]::Core.MethodMatch).fully_covers && first_given(st, kft, argtypes) === nothing || return nothing
     m = (ms[1]::Core.MethodMatch).method
