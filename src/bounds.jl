@@ -667,6 +667,20 @@ end
 covers_bound(ms) = ms isa Vector && any(mm -> mm isa Core.MethodMatch && mm.fully_covers, ms)
 ambiguous(ms) = ms isa Vector && !isempty(ms) && ms[1] === AMBIGUOUS
 matches(ms) = ms isa Vector ? Any[x for x in ms if x isa Core.MethodMatch] : ms
+# Two of the module's own methods that tie for some type under the bound of a call's open values, where no method settles it. (A tie with another
+# package's method came after this module: rule 17 names it where it is defined, and whoever loads both may settle it.)
+function own_tie(st::State, @nospecialize(sig))
+    gen, _, G = under_bound(st, sig)
+    ambiguous(G) || return nothing
+    ms = Method[(x::Core.MethodMatch).method for x in matches(G)]
+    for a in ms, b in ms
+        (a !== b && within(a.module, st.root) && within(b.module, st.root)) || continue
+        (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
+        at = ask_meet(st, ask_meet(st, a.sig, b.sig), gen)
+        at === Union{} || any(c -> c !== a && c !== b && ask_below(st, at, c.sig) && TW._morespecific(c, a) && TW._morespecific(c, b), ms) || return (a, b)
+    end
+    return nothing
+end
 
 # A place in another: one type at any depth. (A tuple of tuples is a type per depth: code compiled for each, and at a depth that `TW._at_standin`
 # does not read a signature is taken for one at a stand-in, whose code `drop_code!` ends with its callers.)
@@ -2996,6 +3010,16 @@ function by_declaration(interp::BoundsInterp, st::State, sv, @nospecialize(atype
     st.allow_inner = true
     return try CC.declared_call_result(interp, atype, sv, argtypes) catch; nothing finally st.allow_inner = prev end
 end
+# **The module's own method of another's function at its own trait,** `Base.copy(x::X)::Int`, answers a call at a value known by the trait alone: a member's
+# own method of another package is held to what it says (`TW._trait_entries`). Its result as written, else what its code gives there.
+const OF_ITS_CODE = :of_its_code
+function by_own_method(st::State, @nospecialize(atype), @nospecialize(kft), argtypes)
+    ms = matches(ask_lookup(st, atype, 8))
+    all_own(st, ms) && (ms[1]::Core.MethodMatch).fully_covers && first_given(st, kft, argtypes) === nothing || return nothing
+    m = (ms[1]::Core.MethodMatch).method
+    R = isdefined(m, :declared_result) ? m.declared_result : nothing
+    return R isa Type || R isa TypeVar ? CC.declared_result_at(m.sig, R, atype) : OF_ITS_CODE
+end
 function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInfo, si::CC.StmtInfo,
                    @nospecialize(atype), sv::AbsIntState, max_methods::Int; kws...)
     st = interp.st
@@ -3211,7 +3235,8 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
         row!(st, sv, :own, atype)
         ft === typeof(Core.kwcall) && keywords_fit!(st, sv, fm, atype, max_methods)
         # (two methods that tie for some type under the bound: where a declared signature answers the call, no arm is read)
-        open && ambiguous(under_bound(st, atype)[3]) && fault!(st, sv, :dispatch, fm, Msg("an ambiguity for some type under the bound: ", atype))
+        tie = open ? own_tie(st, atype) : nothing
+        tie === nothing || fault!(st, sv, :dispatch, fm, Msg("an ambiguity for some type under the bound: ", atype, ", of ", entry_name(tie[1]), " and ", entry_name(tie[2])))
         # (a function given at a signature, `f::Callable{A, S}`, is read there against `S`, as one given to another package is: the
         # call's result may be the declared one, and then the method's own test of it, at its entry, is not read)
         given = open ? stated_code(st, kft, ft, atype, argtypes, open) : nothing
@@ -3425,6 +3450,14 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
     end
     # another owner's undeclared function (Julia's, the library's, another package's)
     if open
+        r = by_own_method(st, atype, kft, argtypes)
+        if r !== nothing
+            mark!(st, sv, :own)
+            row!(st, sv, :own, atype)
+            return r === OF_ITS_CODE ? inner(:own) : done(r)
+        end
+        # (a declared signature that holds all but a keyword's type)
+        ft === typeof(Core.kwcall) && has_contract_fn(kft) && !keywords_fit!(st, sv, fm, atype, max_methods) && return done(Union{})
         mark!(st, sv, :residual)
         return other_owner_open_call(interp, st, sv, kft, fm, atype, argtypes, max_methods)
     end
@@ -5877,26 +5910,27 @@ nt_names(@nospecialize(T)) = (b = Base.unwrap_unionall(T); b isa DataType && b.n
 function keywords_fit!(st::State, sv, @nospecialize(fm), @nospecialize(atype), maxm::Int)
     sig = holds_standin(st, atype) ? first(generalize(st, atype)) : atype
     ms = matches(ask_lookup(st, sig, 2))
-    (ms isa Vector && length(ms) == 1) || return nothing
+    (ms isa Vector && length(ms) == 1) || return true
     m = (ms[1]::Core.MethodMatch).method
-    (is_julias(m.module) || !is_kwcall(m)) && return nothing
+    (is_julias(m.module) || !is_kwcall(m)) && return true
     k = keywords(m)
     ps = (Base.unwrap_unionall(sig)::DataType).parameters
     N = nt_names(ps[2])
-    (k === nothing || N === nothing) && return nothing
+    (k === nothing || N === nothing) && return true
     T = nt_types(ps[2])
-    (T isa DataType && length(T.parameters) == length(N)) || return nothing
+    (T isa DataType && length(T.parameters) == length(N)) || return true
     ix = Int[]
     for (i, x) in enumerate(N)
         j = findfirst(==(x), k.names)
-        j === nothing ? (k.slurps || (fault!(st, sv, :nomethod, fm, Msg("no keyword `", x, "`: ", atype)); return nothing)) : push!(ix, i)
+        j === nothing ? (k.slurps || (fault!(st, sv, :nomethod, fm, Msg("no keyword `", x, "`: ", atype)); return false)) : push!(ix, i)
     end
     D = Base.unwrap_unionall(k.sig).parameters
     n = length(k.names)
     given = Base.rewrap_unionall(Tuple{ps[3], T.parameters[ix]..., ps[4:end]...}, sig)
     want = Base.rewrap_unionall(Tuple{D[1], Any[D[1 + findfirst(==(N[i]), k.names)] for i in ix]..., D[2+n:end]...}, k.sig)
-    ask_below(st, given, want) || fault!(st, sv, :nomethod, fm, Msg("a keyword outside its declared type: ", atype))
-    return nothing
+    ask_below(st, given, want) && return true
+    fault!(st, sv, :nomethod, fm, Msg("a keyword outside its declared type: ", atype))
+    return false
 end
 # The entries of a module's check: `package_entries`, the keyword method of each that has one, and the methods Julia's
 # runtime calls on its own (a module's `__init__`, a `@ccallable` method)
