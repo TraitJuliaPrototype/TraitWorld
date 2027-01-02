@@ -206,21 +206,25 @@ end
 """
     propose_declaration(m::Method; found = nothing) -> DeclarationProposal
 
-The fix-it for rule 5: the result inferred at `m`'s check signature (or `found`, a check signature and the result there), its
+The fix-it for rule 5: the result inferred at `m`'s check signatures (or `found`, a pair of a check signature and the result there for each), its
 stand-ins mapped back to the method's variables and its boxes to their traits, written as the implicit declaration
 `f(…)::R` on the method. It proposes no result that is `Any`, an abstract type that is no trait, a union wider than
 four concrete parts or with an abstract one, or `Union{}` (the method only throws at its check signature: a symptom,
 not a declaration). It never applies the proposal.
 """
 function propose_declaration(m::Method; found = nothing)
-    cs = found === nothing ? check_signature(m) : found[1]::CheckSignature
+    found === nothing && (found = Any[(cs, cs.sig === nothing ? Any : _result_at(cs.sig)) for cs in check_signatures(m)])
+    # (a method with a variable bounded by a union has a result at each part: the one that names the variable where it says them all)
+    length(found) == 1 && return _propose_declaration(m, found[1]...)
+    ps = [_propose_declaration(m, cs, rt; parts = true) for (cs, rt) in found]
+    return allequal(p.text for p in ps) && ps[1].text != "" ? ps[1] : _propose_declaration(m, found[1][1], Union{Any[CC.widenconst(rt) for (_, rt) in found]...})
+end
+function _result_at(@nospecialize(sig))
+    ct = try Base.code_typed_by_type(sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
+    return length(ct) == 1 ? ct[1].second : Any
+end
+function _propose_declaration(m::Method, cs::CheckSignature, @nospecialize(rt); parts::Bool = false)
     cs.sig === nothing && return DeclarationProposal(m, "", string("no check signature (", join(cs.unhandled, "; "), ")"), "")
-    rt = if found !== nothing
-        found[2]
-    else
-        ct = try Base.code_typed_by_type(cs.sig; optimize = false, interp = _walk_interp(Base.get_world_counter())) catch; Any[] end
-        length(ct) == 1 ? ct[1].second : Any
-    end
     rt = _of_items(CC.widenconst(rt))
     rt === Union{} && return DeclarationProposal(m, "", "the result at the check signature is `Union{}`: the method only throws there (an assertion, a trait with no member), a symptom, not a declaration", "")
     rt === Any && return DeclarationProposal(m, "", "the result at the check signature is `Any`", "")
@@ -232,7 +236,7 @@ function propose_declaration(m::Method; found = nothing)
     # (a concrete type can be written whatever its parameters are, `Table{Any}`)
     isconcretetype(rt) || is_declared_type(rt) || return DeclarationProposal(m, "", string("the result at the check signature, ", _tstr(rt),
         ", is an abstract type that is no trait: bound the variable by a trait, or narrow the method"), "")
-    text, note = _declaration_text(m, cs, rt)
+    text, note = _declaration_text(m, cs, rt, parts)
     isempty(text) && return DeclarationProposal(m, "", _BY_ITS_ARGUMENT, "")
     return DeclarationProposal(m, text, "", note)
 end
@@ -250,7 +254,8 @@ end
 
 # the method's signature as written, with the result: `f(a::A, b)::R where {T}`; an implicit variable the result names
 # (an untyped argument, a trait's parameter left open) gets a name, `A1`
-function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
+# (`parts`: at one part of a union, the variable's type there stands for it)
+function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt), parts::Bool = false)
     sig = m.sig
     wvars = TypeVar[]
     while sig isa UnionAll
@@ -260,7 +265,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt))
     back = IdDict{Any,Any}()                      # a stand-in => the variable it stands for
     implicit = TypeVar[]
     for v in cs.vars
-        v.kind in (:open, :under, :member) || continue
+        v.kind in (:open, :under, :member) || (parts && v.kind === :concrete) || continue
         i = findfirst(w -> string(w.name) == v.name, wvars)
         back[v.standin] = i === nothing ? v : wvars[i]
     end
@@ -410,7 +415,7 @@ end
 # --- the report ----------------------------------------------------------------------------------------------------------
 
 # The faults of a module's surface (rules 5, 6, 8 and 12), and the methods exempt from rule 5. `found(m)`: what the check of the
-# entries found at `m`, its check signature and the result there, for the proposal (`nothing`: it was not checked).
+# entries found at `m`, its check signatures with the result at each, for the proposal (`nothing`: it was not checked).
 # (`constructs`: whether the check found that a constructor's method returns what its name states, a `T` of `T(…)`: it needs no
 # written result. Asked by the check at a module's end, finding 584)
 function _surface_faults(found, M::Module; own::Bool = false, constructs = Returns(false))

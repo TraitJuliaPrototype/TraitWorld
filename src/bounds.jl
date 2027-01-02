@@ -5508,10 +5508,9 @@ function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nos
         TW._nobodys(s) && continue
         asked!(st, :invoke, s)                              # (a part another method serves is that one's)
         TW._served_by_another(m, s, st.world) && continue
-        for p in (TW.check_signature(m; sig = s).sig === nothing ? TW._split_bounds(s) : Any[s])
-            cs = TW.check_signature(m; sig = p)
+        for cs in TW.check_signatures(m; sig = s)
             if cs.sig === nothing
-                push!(n.faults, BoundsFault(:notyet, Msg("not yet: the method at the part it has of the declared `", TW._callform(e[1]), "`, ", p), m.module, m.file, Int(m.line)))
+                push!(n.faults, BoundsFault(:notyet, Msg("not yet: the method at the part it has of the declared `", TW._callform(e[1]), "`, ", s), m.module, m.file, Int(m.line)))
                 continue
             end
             r = result_at(st, m, cs.sig, cs.vars, native, owner, read, rests)
@@ -5524,12 +5523,13 @@ function in_parts!(st::State, n::FrameNotes, m::Method, @nospecialize(sig), @nos
         s === Union{} && continue
         asked!(st, :nobodys, s)
         TW._nobodys(s) && continue
-        cs = m.sig <: e[1] ? nothing : TW.check_signature(m; sig = s)
-        at = cs === nothing ? sig : cs.sig
-        at === nothing && continue
-        r = cs === nothing ? rt : result_at(st, m, at, cs.vars, native, owner, read, rests)
-        e = TW._owed_at(e, at, st.world)
-        outside!(r, CC.declared_result_at(e[1], e[2], at), " at a type of the trait of ", e[4], ", whose own method (", basename(string(e[5])), ":", e[6], ") its callers read: outside ")
+        for cs in (m.sig <: e[1] ? (nothing,) : TW.check_signatures(m; sig = s))
+            at = cs === nothing ? sig : cs.sig
+            at === nothing && continue
+            r = cs === nothing ? rt : result_at(st, m, at, cs.vars, native, owner, read, rests)
+            d = TW._owed_at(e, at, st.world)
+            outside!(r, CC.declared_result_at(d[1], d[2], at), " at a type of the trait of ", e[4], ", whose own method (", basename(string(e[5])), ":", e[6], ") its callers read: outside ")
+        end
     end
     TW._owes(F) || return nothing
     e = TW._owed_entry(m.sig)
@@ -5711,7 +5711,7 @@ function answer_of(kind::Symbol, @nospecialize(a), @nospecialize(b), world::UInt
     kind === :global && return global_answer(a::Core.Binding, world)
     kind === :subtype && return a <: b
     kind === :meet && return typeintersect(a, b)
-    kind === :signature && return check_signature_of(a::Method).sig
+    kind === :signature && return (ss = Any[cs.sig for cs in check_signatures_of(a::Method)]; length(ss) == 1 ? ss[1] : any(isnothing, ss) ? nothing : Tuple{ss...})
     kind === :nobodys && return TW._nobodys(a)
     kind === :passed && return passed(a::Module)
     kind === :checked && return checked(a::Module)
@@ -5728,8 +5728,8 @@ function same_answer(@nospecialize(a), @nospecialize(b))
     end
     return true
 end
-function check_signature_of(m::Method)
-    cs = TW._served_check_signature(m, TW.check_signature(m))
+check_signature_of(m::Method, cs::TW.CheckSignature) = default_signature(m, TW._served_check_signature(m, cs))
+function default_signature(m::Method, cs::TW.CheckSignature)
     (cs.sig isa DataType && is_default(m)) || return cs
     # an operation's default body runs at a member, never at the box: read at a stand-in under the trait, and an argument
     # it states no type of at the operation's
@@ -5810,7 +5810,7 @@ function _keywords(km::Method)
 end
 # the signatures an entry is read at
 function check_signatures_of(m::Method)
-    is_kwcall(m) || return TW.CheckSignature[check_signature_of(m)]
+    is_kwcall(m) || return TW.CheckSignature[check_signature_of(m, cs) for cs in TW.check_signatures(m)]
     no(why) = TW.CheckSignature[TW.CheckSignature(m, nothing, TW.StandInVar[], String[why])]
     k = keywords(m)
     k === nothing && return no("a keyword method whose keywords are not known")
@@ -5820,12 +5820,13 @@ function check_signatures_of(m::Method)
     u = Base.unwrap_unionall(k.sig)::DataType
     for skip in 0:n
         ix = Int[i for i in 1:n if i != skip]
-        cs = TW.check_signature(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
-        cs.sig === nothing && return TW.CheckSignature[cs]
-        qs = (cs.sig::DataType).parameters
-        l = length(ix)
-        sig = Tuple{typeof(Core.kwcall), NamedTuple{(k.names[ix]...,), Tuple{qs[2:1+l]...}}, qs[1], qs[2+l:end]...}
-        push!(out, TW.CheckSignature(m, sig, cs.vars, cs.unhandled))
+        for cs in TW.check_signatures(m; sig = Base.rewrap_unionall(Tuple{u.parameters[1], u.parameters[1 .+ ix]..., u.parameters[2+n:end]...}, k.sig))
+            cs.sig === nothing && return TW.CheckSignature[cs]
+            qs = (cs.sig::DataType).parameters
+            l = length(ix)
+            sig = Tuple{typeof(Core.kwcall), NamedTuple{(k.names[ix]...,), Tuple{qs[2:1+l]...}}, qs[1], qs[2+l:end]...}
+            push!(out, TW.CheckSignature(m, sig, cs.vars, cs.unhandled))
+        end
     end
     return out
 end
@@ -6288,19 +6289,24 @@ function trace(kind::Symbol, @nospecialize(x))
     return nothing
 end
 # a fault's text in the words of the method checked: a stand-in by the name of the variable it stands for, one the check made by its bound
-function in_its_words(m::Method, s::String)
-    for v in check_signature_of(m).vars
-        v.standin isa Type && (s = replace(s, string(v.standin) => v.name))
+function in_its_words(v::BoundsVerdict, s::String)
+    css = check_signatures_of(v.method)
+    parts = String[]
+    for v in css[something(findfirst(cs -> cs.sig === v.sig, css), 1)].vars
+        # (a variable read at a part of its union is said beside the fault, which names the part)
+        v.kind === :concrete ? push!(parts, string(v.name, " = ", v.standin)) : v.standin isa Type && (s = replace(s, string(v.standin) => v.name))
     end
+    length(css) > 1 && !isempty(parts) && !is_kwcall(v.method) && (s = string(s, ", at ", join(parts, ", ")))
     occursin("Opaque_", s) && for (T, (S, _)) in TW._UNDER_OF; s = replace(s, string(T) => string("<:", S)); end
     return replace(s, r"TraitWorld\.Opaque\{\d+\}" => "<:Any")
 end
 function show_refusal(io::IO, r::BoundsReport)
-    print(io, "the check of ", r.mod, " refused ", count(v -> v.verdict !== :pass, r.verdicts),
-          " of ", length(r.verdicts), " methods", isempty(r.surface) ? "" : string(", and ", length(r.surface), " of its surface's declarations"))
+    number(vs) = length(unique!(Method[v.method for v in vs]))          # (one may be read at several signatures)
+    print(io, "the check of ", r.mod, " refused ", number(filter(v -> v.verdict !== :pass, r.verdicts)),
+          " of ", number(r.verdicts), " methods", isempty(r.surface) ? "" : string(", and ", length(r.surface), " of its surface's declarations"))
     foreach(f -> TW._show_surface_fault(io, f), r.surface)
     for v in r.verdicts, f in v.faults
-        print(io, "\n  ", v.method.name, ": ", f.kind, ": ", in_its_words(v.method, string(f.what)), " (", f.file, ":", f.line, ")")
+        print(io, "\n  ", v.method.name, ": ", f.kind, ": ", in_its_words(v, string(f.what)), " (", f.file, ":", f.line, ")")
     end
 end
 # the assumptions the verdicts rest on (`@assume`), and those the check does not need: each where it is written
@@ -6441,12 +6447,14 @@ function surface_faults(M::Module, r::BoundsReport)
     named(v) = (Base.unwrap_unionall(v.sig)::DataType).parameters[1].parameters[1]
     constructs(m) = haskey(vs, m) && all(v -> v.sig !== nothing && v.rt <: named(v), vs[m])
     return TW._surface_faults(M; own = true, constructs) do m
-        x = haskey(vs, m) && vs[m][1].sig !== nothing ? m : nothing
+        x = haskey(vs, m) ? m : nothing
         if x !== nothing && vs[m][1].rt === Union{} && !isempty(Base.kwarg_decl(m))      # (a keyword without a default: only the call that gives it returns)
             i = findfirst(k -> is_kwcall(k) && positional_method(k) === m, collect(Method, keys(vs)))
             i === nothing || (x = collect(Method, keys(vs))[i])
         end
-        x === nothing || vs[x][1].sig === nothing ? nothing : (first(check_signatures_of(x)), vs[x][1].rt)
+        (x === nothing || any(v -> v.sig === nothing, vs[x])) && return nothing
+        css = check_signatures_of(x)
+        return Any[(cs, v.rt) for (cs, v) in zip(is_kwcall(x) ? css[1:1] : css, vs[x])]
     end
 end
 

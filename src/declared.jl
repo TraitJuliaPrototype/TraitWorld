@@ -119,19 +119,6 @@ function _owed_at(e::Core.SimpleVector, @nospecialize(s), world::UInt)
     return Core.svec(e[1], rt === Union{} ? Any : rt, e[3], e[4], e[5], e[6])
 end
 
-# A signature at each type of the unions its variables are bounded by, `get(::IO, ::Any, ::T) where {T <: Union{Number, Symbol}}` at a number and at a symbol
-function _split_bounds(@nospecialize(s))
-    s isa UnionAll || return Any[s]
-    out = Any[]
-    for u in Base.uniontypes(s.var.ub)
-        v = u === s.var.ub ? s.var : TypeVar(s.var.name, u)
-        for p in _split_bounds(v === s.var ? s.body : s{v})
-            push!(out, UnionAll(v, p))
-        end
-    end
-    return out
-end
-
 # Whether a meeting of a method with a declared signature holds only types nobody has: an argument there is of a trait and of a type of
 # Julia's at once (a method at the package's own trait `X`, and `isempty(::AbstractArray)`), and no member of the trait is one.
 function _nobodys(@nospecialize(s))
@@ -512,23 +499,23 @@ the declared signature, against the declared result there.
 function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world::UInt = Base.get_world_counter(),
                         reach::Union{Nothing,IdDict{Any,Vector{Method}}} = nothing)
     out = Vector{Any}(undef, length(reqs))
-    read_at = Tuple{Int,CheckSignature}[]
+    read_at = Tuple{Int,Vector{CheckSignature}}[]
     for (i, (m, e, s)) in enumerate(reqs)
         e = _owed_at(e, s, world)
         esig, ert = e[1], e[2]
         names_var = ert isa TypeVar || (ert isa Type && Base.has_free_typevars(ert))
-        cs = names_var ? (try check_signature(m; sig = s) catch; nothing end) : nothing
-        if cs === nothing || cs.sig === nothing
+        css = names_var ? (try check_signatures(m; sig = s) catch; CheckSignature[] end) : CheckSignature[]
+        if isempty(css) || any(cs -> cs.sig === nothing, css)
             out[i] = _judge_free(m, e, s, world, reach)
         else
-            push!(read_at, (i, cs))
+            push!(read_at, (i, css))
         end
     end
     isempty(read_at) && return DeclaredVerdict[out...]
     # (read at the meeting's check signature as an entry is at its own)
     rows = Any[]
-    Bounds.read_meetings!(rows, Tuple{Int,Method,CheckSignature}[(i, reqs[i][1], cs) for (i, cs) in read_at], reach)
-    for (i, cs) in read_at
+    Bounds.read_meetings!(rows, Tuple{Int,Method,CheckSignature}[(i, reqs[i][1], cs) for (i, css) in read_at for cs in css], reach)
+    for (i, css) in read_at
         m, e, s = reqs[i]
         esig, ert = e[1], e[2]
         # (the method is read at the meeting whatever dispatch selects there: a row for each)
@@ -537,10 +524,10 @@ function _judge_results(reqs::Vector{Tuple{Method,Core.SimpleVector,Any}}; world
             n == i || continue
             d = CC.declared_result_at(esig, ert, sig)
             k = rt === Union{} ? (nf > 0 ? :vacuous : :within) : _verdict_kind(rt, d)
-            (worst === nothing || _verdict_rank(k) > _verdict_rank(worst[1])) && (worst = (k, rt, d))
+            (worst === nothing || _verdict_rank(k) > _verdict_rank(worst[1])) && (worst = (k, rt, d, css[findfirst(cs -> cs.sig === sig, css)].vars))
         end
-        k, rt, d = worst
-        out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, cs.vars), _standins_named(d, cs.vars), e)
+        k, rt, d, vars = worst
+        out[i] = DeclaredVerdict(m, k, s, _standins_named(rt, vars), _standins_named(d, vars), e)
     end
     return DeclaredVerdict[out...]
 end

@@ -181,8 +181,19 @@ mutable struct _SigBuild
     next::Int
     unhandled::Vector{String}
     members::Bool       # a variable bounded by a trait at a stand-in under it (not at a place)
+    at::Vector{Int}     # the part each variable bounded by a union is read at, in the order the variables are met
+    parts::Vector{Int}  # the number of each one's parts
 end
-_SigBuild(; members::Bool = true) = _SigBuild(StandInVar[], 0, String[], members)
+_SigBuild(; members::Bool = true, at::Vector{Int} = Int[]) = _SigBuild(StandInVar[], 0, String[], members, at, Int[])
+
+# **A variable bounded by a union is read at each of its parts** (traits §14.1): what it stands for is one of them, or lies under one, and never
+# the union, as a variable with no bound stands for one type. Which part: `check_signatures` makes a signature for each.
+function _part!(b::_SigBuild, @nospecialize(ub))
+    ub isa Union || return ub
+    us = Base.uniontypes(ub)
+    push!(b.parts, length(us))
+    return us[get(b.at, length(b.parts), 1)]
+end
 
 # Whether the trait instance `X`, or a supertrait, has a same-type operation (traits §14.1, T-199): an operation whose
 # result is `Self` beside a receiver typed `Self`, or that types two arguments `Self` (`a + b::Self`, `one(a)::Self`),
@@ -246,7 +257,7 @@ end
 function _close_trait!(b::_SigBuild, @nospecialize(X), label)
     while X isa UnionAll
         v = X.var
-        ub = v.ub
+        ub = _part!(b, v.ub)
         val = if _istrait_type(ub)
             vv = _newvar!(b, "$(v.name) of $label", :trait, ub)
             Xc = _close_trait!(b, ub, "$(v.name) of $label")
@@ -305,7 +316,7 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
     if p isa UnionAll
         # a family written bare (`Vector`, `AbstractVector`): its variables at stand-ins
         v = p.var
-        ub = v.ub
+        ub = _part!(b, v.ub)
         # (a value known by its trait, written `Dynamic{<:X}`, as a joint method's receiver is: at the box, as `x::X`)
         p.body isa DataType && p.body.name === _KEPT_NAMES[1] && p.body.parameters[1] === v && _istrait_type(ub) && return _check_arg!(b, ub, label, depth + 1)
         val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
@@ -353,19 +364,44 @@ struct CheckSignature
 end
 
 """
+    check_signatures(m::Method) -> Vector{CheckSignature}
+
+`m`'s signatures for the check, one for each part of the unions its variables are bounded by (`f(v::Vector{T}) where {T <: Union{Int, Float64}}`
+at `Vector{Int}` and at `Vector{Float64}`); [`check_signature`](@ref) is the first. Each variable on its own: two with two parts have four.
+"""
+function check_signatures(m::Method; sig = m.sig)
+    out = CheckSignature[]
+    at = Int[]
+    while true
+        b = _SigBuild(; at)
+        push!(out, _check_signature(b, m, sig))
+        n = b.parts
+        (out[end].sig === nothing || isempty(n)) && return out
+        prod(Float64, n) > MOST_PARTS && return [CheckSignature(m, nothing, out[1].vars, String["more than $MOST_PARTS parts of the unions its variables are bounded by"])]
+        # (the next: the last variable that has a part left, and those after it from their first)
+        at = Int[get(at, i, 1) for i in eachindex(n)]
+        i = findlast(i -> at[i] < n[i], eachindex(n))
+        i === nothing && return out
+        at = push!(at[1:i-1], at[i] + 1)
+    end
+end
+const MOST_PARTS = 256
+
+"""
     check_signature(m::Method) -> CheckSignature
 
 `m`'s signature for the check (rule 7): `Dynamic{X}` at an argument at a trait `X`, its open parameters at stand-ins; an
 opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
 parameter written bare, a trait's parameter left open); a fresh `mutable struct <: S` for a variable or an argument
 bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) as written, read at its contract;
-concrete types as written; a vararg at any number of values, as each number of elements. A variable that only bounds others from above (`X` of `x::S where {X,
+concrete types as written; a variable bounded by a union at the first of its parts ([`check_signatures`](@ref): at each); a vararg at any number
+of values, as each number of elements. A variable that only bounds others from above (`X` of `x::S where {X,
 S<:X}`) is read out of the signature: `S` is at `X`'s own bound. One that another argument fixes, with a variable below it
 (`v::Vector{X}, x::S`), is at the union of its own stand-in and that one's: `S` is one of the types under `X`, not `X`; so
 is a variable with a lower bound (`v::Vector{S}` with `S>:T`).
 """
-function check_signature(m::Method; sig = m.sig)
-    b = _SigBuild()
+check_signature(m::Method; sig = m.sig) = _check_signature(_SigBuild(), m, sig)
+function _check_signature(b::_SigBuild, m::Method, @nospecialize(sig))
     vars = TypeVar[]
     while sig isa UnionAll
         push!(vars, sig.var)
@@ -421,6 +457,7 @@ function check_signature(m::Method; sig = m.sig)
         ub = implied(v)
         failed && return
         ub isa Type && foreach(w -> Base.has_typevar(ub, w) && (ub = UnionAll(w, ub)), countvars)
+        v in countvars || (ub = _part!(b, ub))
         val = if v in countvars
             v
         elseif _istrait_type(ub)
@@ -436,8 +473,6 @@ function check_signature(m::Method; sig = m.sig)
             _newvar!(b, v.name, :contract, ub).standin
         elseif ub isa Type && isabstracttype(ub) && !(ub isa UnionAll) && !_has_free(ub)
             _newvar!(b, v.name, :under, ub).standin
-        elseif ub isa Union && all(Base.isdispatchelem, Base.uniontypes(ub))
-            _newvar!(b, v.name, :concrete, ub).standin
         elseif ub isa Type && !_has_free(ub)
             # a family as a bound (`T <: AbstractVector`, `T <: Tuple`): an argument built from it
             vv = _newvar!(b, v.name, :under, ub)
