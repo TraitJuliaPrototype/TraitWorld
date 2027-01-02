@@ -7,6 +7,52 @@
 #   answer is the largest set of variables for which all of it holds.
 # - Where a method is not right with every variable open, they are asked one by one, in the order written, each beside those open already. The others need one type.
 
+# --- two stand-ins for one variable (the main path asks for them where `TWO` is set) ---
+# the variable of two stand-ins that stand for one read as a union
+function _gen_two(st::State, @nospecialize(S), vars, depth)
+    U = of_two(S, twin(S))
+    haskey(vars, U) && return vars[U]
+    st.bound[U] = st.bound[S]
+    B = _gen(st, st.bound[S], vars, depth + 1)
+    return vars[U] = TypeVar(Symbol("_S", length(vars) + 1), B)
+end
+# a stand-in's other one (`nothing`: it is none of two), and its place among the types of a union (0: none)
+function twin(@nospecialize(S))
+    n = TW.twin_of(TW.standin_id(S))
+    n == 0 && return nothing
+    S.name === TW._OPAQUE_NAME && return TW.Opaque{n}
+    return TW.opaque_under(supertype(S), n)
+end
+# (the union of the two, written in one order: Julia keeps that of `Opaque{1}` and `Opaque{2}` as written)
+of_two(@nospecialize(S), @nospecialize(S2)) = TW.standin_id(S) < TW.standin_id(S2) ? Union{S, S2} : Union{S2, S}
+function twin_in(us::Vector, i::Int)
+    n = us[i] isa DataType ? TW.standin_id(us[i]) : 0
+    (n == 0 || (n = TW.twin_of(n)) == 0) && return 0
+    return something(findfirst(x -> x isa DataType && TW.standin_id(x) == n, us), 0)
+end
+# what an arm knows of a variable read as a union (`narrowed_spec`: of a stand-in, `met` its bound there, `exact` its type) it knows of each of the two
+function each_of_two!(st::State, met::IdDict{Any,Any}, exact::IdDict{Any,Any})
+    for (U, X) in collect(exact)
+        U isa Union || continue
+        for S in Base.uniontypes(U); haskey(exact, S) || (exact[S] = haskey(met, S) ? ask_meet(st, X, met[S]) : X); end
+    end
+    for (U, I) in collect(met)
+        U isa Union || continue
+        delete!(met, U)
+        for S in Base.uniontypes(U); met[S] = ask_meet(st, get(() -> bound_of(st, S), met, S), I); end
+    end
+    return nothing
+end
+# and where both are narrowed, the two new ones are a variable's two again
+function keep_twins!(sub::IdDict{Any,Any}, @nospecialize(S), @nospecialize(v))
+    S2 = twin(S)
+    w = S2 === nothing ? nothing : get(sub, S2, nothing)
+    (w === nothing || v === nothing || w === v || !TW.is_standin(v) || !TW.is_standin(w)) && return nothing
+    TW.TWINS[TW.standin_id(v)] = TW.standin_id(w); TW.TWINS[TW.standin_id(w)] = TW.standin_id(v)
+    return nothing
+end
+
+# --- the readings ---
 "A call that binds a named variable of a checked method to a union: the method, the variable, the call, and its line."
 struct UnionNeed
     method::Method
@@ -102,7 +148,9 @@ function union_reading(U::UnionCheck, m::Method, open::Vector{Symbol})
                 push!(out.faults, BoundsFault(:notyet, Msg("not yet: a check signature (", join(cs.unhandled, "; "), ")"), m.module, m.file, Int(m.line)))
                 continue
             end
-            for v in check_bounds(m.module; ms = Method[m], at = cs, builds = false).verdicts
+            TWO[] = true
+            r = try check_bounds(m.module; ms = Method[m], at = cs, builds = false) finally TWO[] = false end
+            for v in r.verdicts
                 append!(out.faults, v.faults)
                 union_needs!(out, U, v)
             end

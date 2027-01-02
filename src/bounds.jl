@@ -618,19 +618,20 @@ function bound_of(st::State, @nospecialize(S))
 end
 _cutvar(vars) = (v = TypeVar(Symbol("_C", length(vars) + 1), Any); vars[CutVar()] = v; v)
 # (`inside`: within a type with parameters, where a variable read as a union, `Vector{Union{T, T_2}}`, is one variable again; a value of it is of some
-# type below that one)
+# type below that one. `TWO`: whether variables are read so, the option `unions` alone, bounds_unions.jl)
+const TWO = Ref(false)
 function _gen(st::State, @nospecialize(T), vars, depth, inside::Bool = false)
     if T isa Type && isstandin(st, T)
         haskey(vars, T) && return vars[T]
         # (one of a variable's two, read as a union: a value below the variable)
-        B = TW.twin_of(TW.standin_id(T)) == 0 ? _gen(st, st.bound[T], vars, depth + 1) : _gen_two(st, T, vars, depth)
+        B = TWO[] && twin(T) !== nothing ? _gen_two(st, T, vars, depth) : _gen(st, st.bound[T], vars, depth + 1)
         return vars[T] = TypeVar(Symbol("_S", length(vars) + 1), B)
     end
     holds_standin(st, T) || return T
     depth > CUT && return _cutvar(vars)
     if T isa Union
         us = Base.uniontypes(T)
-        return Union{Any[inside && (k = twin_in(us, i)) != 0 ? (k > i ? _gen_two(st, x, vars, depth) : Union{}) : _gen(st, x, vars, depth + 1, inside) for (i, x) in enumerate(us)]...}
+        return Union{Any[TWO[] && inside && (k = twin_in(us, i)) != 0 ? (k > i ? _gen_two(st, x, vars, depth) : Union{}) : _gen(st, x, vars, depth + 1, inside) for (i, x) in enumerate(us)]...}
     elseif T isa Core.TypeofVararg
         isdefined(T, :N) && holds_standin(st, T.N) && return _cutvar(vars)
         return isdefined(T, :N) ? Vararg{_gen(st, T.T, vars, depth + 1, inside), T.N} : Vararg{_gen(st, T.T, vars, depth + 1, inside)}
@@ -648,27 +649,6 @@ function _gen(st::State, @nospecialize(T), vars, depth, inside::Bool = false)
         return try T.name.wrapper{ps...} catch; _cutvar(vars) end
     end
     return _cutvar(vars)
-end
-# the variable of two stand-ins that stand for one read as a union
-function _gen_two(st::State, @nospecialize(S), vars, depth)
-    U = of_two(S, twin(S))
-    haskey(vars, U) && return vars[U]
-    st.bound[U] = st.bound[S]
-    B = _gen(st, st.bound[S], vars, depth + 1)
-    return vars[U] = TypeVar(Symbol("_S", length(vars) + 1), B)
-end
-# a stand-in's other one, and its place among the types of a union (0: none)
-function twin(@nospecialize(S))
-    n = TW.twin_of(TW.standin_id(S))
-    S.name === TW._OPAQUE_NAME && return TW.Opaque{n}
-    return TW.opaque_under(supertype(S), n)
-end
-# (the union of the two, written in one order: Julia keeps that of `Opaque{1}` and `Opaque{2}` as written)
-of_two(@nospecialize(S), @nospecialize(S2)) = TW.standin_id(S) < TW.standin_id(S2) ? Union{S, S2} : Union{S2, S}
-function twin_in(us::Vector, i::Int)
-    n = us[i] isa DataType ? TW.standin_id(us[i]) : 0
-    (n == 0 || (n = TW.twin_of(n)) == 0) && return 0
-    return something(findfirst(x -> x isa DataType && TW.standin_id(x) == n, us), 0)
 end
 # the methods that may take a call for some type under the bound (`nothing`: too many)
 # (the generalized type per call type, kept in the world's tables: a stand-in's bound is its own; the lookup is kept as
@@ -884,7 +864,7 @@ function substitute(@nospecialize(T), sub::IdDict{Any,Any}, depth::Int = 0)
     T isa Type && haskey(sub, T) && return (x = sub[T]; x isa EachOne ? one_of!(x) : x)
     if T isa Union
         us = Base.uniontypes(T)
-        return Union{Any[(k = twin_in(us, i)) != 0 && haskey(sub, of_two(x, us[k])) ? sub[of_two(x, us[k])] : substitute(x, sub, depth + 1) for (i, x) in enumerate(us)]...}
+        return Union{Any[TWO[] && (k = twin_in(us, i)) != 0 && haskey(sub, of_two(x, us[k])) ? sub[of_two(x, us[k])] : substitute(x, sub, depth + 1) for (i, x) in enumerate(us)]...}
     elseif T isa UnionAll
         v = T.var
         ub = substitute(v.ub, sub, depth + 1)
@@ -1049,16 +1029,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
             end
         end
     end
-    # (a variable read as a union: what is known of it is known of each of the two)
-    for (U, X) in collect(exact)
-        U isa Union || continue
-        for S in Base.uniontypes(U); haskey(exact, S) || (exact[S] = haskey(met, S) ? ask_meet(st, X, met[S]) : X); end
-    end
-    for (U, I) in collect(met)
-        U isa Union || continue
-        delete!(met, U)
-        for S in Base.uniontypes(U); met[S] = ask_meet(st, get(() -> bound_of(st, S), met, S), I); end
-    end
+    TWO[] && each_of_two!(st, met, exact)
     sub = IdDict{Any,Any}()
     alts = Any[]                        # (stand-in, its types) where the method takes it at each of a union: an arm each
     for (S, X) in exact
@@ -1080,9 +1051,7 @@ function narrowed_spec(st::State, @nospecialize(sig), m::Method)
                 continue
             end
         end
-        n = TW.twin_of(TW.standin_id(S))
-        n == 0 || v === nothing || !TW.is_standin(v) || (w = get(sub, twin(S), nothing)) === nothing || !TW.is_standin(w) || w === v ||
-            (TW.TWINS[TW.standin_id(v)] = TW.standin_id(w); TW.TWINS[TW.standin_id(w)] = TW.standin_id(v))
+        TWO[] && keep_twins!(sub, S, v)
         # (a method that takes the call at a type no stand-in stands under: its arm cannot be read, a fault)
         v === nothing && return nothing, representable(I) || I isa Union ? Msg("not yet: narrowing to ", I) :
                                          Msg("a method takes the call at ", I, ", a type no stand-in stands under: its arm cannot be read")
