@@ -271,12 +271,17 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt), par
     end
     named = IdDict{Any,TypeVar}()
     unwritten = TypeVar[]                         # (a variable that a keyword's type alone names is in no signature)
+    # (a value known by its trait, `x::X`: the result is an `X` where it is the value, and names a variable where a type holds the value's,
+    # `Vector{A1}` of `x::A1`)
+    at_trait(x::StandInVar) = x.kind === :member && (k = match(r"^arg (\d+)(?: \(vararg\))?$", x.name)) !== nothing ? sig.parameters[parse(Int, k[1]) + 1] : nothing
     function unstand(@nospecialize(T), depth = 0)
         depth > 10 && return T
         if T isa DataType
             if haskey(back, T)
                 x = back[T]
                 x isa TypeVar && return x
+                q = at_trait(x)
+                q === nothing || (depth > 0 && _istrait_type(q)) || return x.bound
                 occursin(r"\barg \d", x.name) || (push!(unwritten, TypeVar(Symbol(x.name), x.bound isa Type ? x.bound : Any)); return unwritten[end])
                 return get!(named, x) do
                     tv = TypeVar(Symbol("A", length(named) + 1), x.kind in (:under, :member) ? x.bound : Any)
@@ -285,10 +290,10 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt), par
             end
             T <: Core.Dynamic && !isempty(T.parameters) && return unstand(T.parameters[1], depth + 1)
             isempty(T.parameters) && return T
-            ps = Any[p isa Type ? unstand(p, depth + 1) : p for p in T.parameters]
+            ps = Any[p isa Type ? unstand(p, T.name === Tuple.name ? depth : depth + 1) : p for p in T.parameters]
             return try T.name.wrapper{ps...} catch; T end
         elseif T isa Union
-            return Union{unstand(T.a, depth + 1), unstand(T.b, depth + 1)}
+            return Union{unstand(T.a, depth), unstand(T.b, depth)}
         end
         return T
     end
@@ -311,7 +316,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt), par
         va && (p = isdefined(p, :T) ? p.T : Any)
         # an untyped argument whose implicit variable the result names
         k = findfirst(v -> v.name == "arg $(i - 1)" || v.name == "arg $(i - 1) (vararg)", cs.vars)
-        if p === Any && k !== nothing && haskey(named, cs.vars[k])
+        if (p === Any || _istrait_type(p)) && k !== nothing && haskey(named, cs.vars[k])
             p = named[cs.vars[k]]
         elseif p isa UnionAll       # (a family written bare, `x::Holder`, whose parameter the result names)
             vs = _vars_of(p); p = Base.unwrap_unionall(p)
@@ -331,7 +336,7 @@ function _declaration_text(m::Method, cs::CheckSignature, @nospecialize(rt), par
     # (in brackets: without them a definition in the short form, `f(x)::R where {T} = …`, has the result `R where {T}`)
     isempty(allvars) || (text = string("(", text, ") where {", join([_written_var(v, ts) for v in allvars], ", "), "}"))
     note = ""
-    if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under, :member), cs.vars)
+    if isempty(standins_in(rt)) && !(rt <: Core.Dynamic) && any(v -> v.kind in (:open, :under) || (v.kind === :member && at_trait(v) === nothing), cs.vars)
         note = string("the result, ", ts(R), ", names none of the method's variables: a concrete type promised for every one")
     end
     !isempty(Base.kwarg_decl(m)) &&

@@ -2315,10 +2315,10 @@ function settled_args(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @
     return out
 end
 
-# **A value read at the box of its trait is some member.** An argument `x::A` is read at `Dynamic{A}`, and the code runs with a member
-# as it is: a test of its type, and a method that asks for one member or another trait, may take it. So at a call of the module's own
-# that a further method takes at some member, the value is read at a fresh stand-in under the trait, and each arm with it; where every
-# member goes the box's way, at the box. (Under an intersection no stand-in stands, traits T-200: not yet.)
+# **A value read at the box of its trait is some member.** A function `f::Callable{A, R}`, and a variable under an intersection, are read at
+# the box, and the code runs with a member as it is: a test of its type, and a method that asks for one member or another trait, may take it.
+# So at a call of the module's own that a further method takes at some member, the value is read at a fresh stand-in under the trait, and each
+# arm with it; where every member goes the box's way, at the box. (Under an intersection no stand-in stands, traits T-200: not yet.)
 function boxes_opened(st::State, sv, @nospecialize(fm), argtypes::Vector{Any}, @nospecialize(atype))
     out = argtypes
     ks = Int[i for i in 2:length(argtypes) if boxed_type(argtypes[i]) !== nothing]
@@ -3142,12 +3142,14 @@ function call_rule(interp::BoundsInterp, @nospecialize(func), arginfo::CC.ArgInf
             v isa TW.NoEquation || (mark!(st, sv, :machinery); row!(st, sv, :library, atype); return done(Const(v), Union{}))
         end
     end
-    # a box made of a value known by a trait within the box's: its members are the box's
-    if kft === ft && ft isa DataType && ft.name === Type.body.name && is_box_type(ft.parameters[1]) && nargs(argtypes) == 2 && !Base.has_free_typevars(ft) &&
-       all(u -> (X = trait_of(st, u); X !== nothing && ask_below(st, X, ft.parameters[1].parameters[1])), Base.uniontypes(widenconst(argtypes[2])))
+    # a box made of a value known by a trait within the box's, by its name or where a place asks for one (`return x` of an `f(x::X)::Dynamic{X}`):
+    # its members are the box's
+    D = kft !== ft ? nothing : kft === typeof(convert) && nargs(argtypes) == 3 ? target_of(argtypes[2]) :
+        ft isa DataType && ft.name === Type.body.name && nargs(argtypes) == 2 && !Base.has_free_typevars(ft) ? ft.parameters[1] : nothing
+    if D !== nothing && is_box_type(D) && all(u -> (X = trait_of(st, u); X !== nothing && ask_below(st, X, D.parameters[1])), Base.uniontypes(widenconst(argtypes[end])))
         mark!(st, sv, :machinery)
         row!(st, sv, :library, atype)
-        return done(ft.parameters[1], Union{})
+        return done(D, Union{})
     end
     # a declared field of a box, or of a stand-in under a trait, by its name (`x.u` at `x::View{U,T}`): read and written as the trait declares it, in the
     # trait's parameters, whatever they are (the box's own methods ask the declaration of them, `_field_type_at`). A name the
@@ -5731,34 +5733,25 @@ end
 check_signature_of(m::Method, cs::TW.CheckSignature) = default_signature(m, TW._served_check_signature(m, cs))
 function default_signature(m::Method, cs::TW.CheckSignature)
     (cs.sig isa DataType && is_default(m)) || return cs
-    # an operation's default body runs at a member, never at the box: read at a stand-in under the trait, and an argument
-    # it states no type of at the operation's
+    # an operation's default body: an argument it states no type of is at the operation's, in the trait of the receiver
     ps = Any[cs.sig.parameters...]
     F, ms = ps[1], (Base.unwrap_unionall(m.sig)::DataType).parameters
-    r = findfirst(is_box_type, ps)
+    traits = Any[is_box_type(p) ? p.parameters[1] : (i = findfirst(v -> v.kind === :member && v.standin === p, cs.vars)) === nothing ? nothing : cs.vars[i].bound for p in ps]
+    r = findfirst(!isnothing, traits)
     es = Any[]
-    given = Int[]                       # (the places the operation itself types by a box)
-    r === nothing || CC.operation_entries!(es, F, ps[r].parameters[1], 0)
+    r === nothing || CC.operation_entries!(es, F, traits[r], 0)
     for e in es
         S = Base.unwrap_unionall((e::Core.SimpleVector)[2])
         S isa DataType && length(S.parameters) == length(ps) || continue
         # (the operation's types in the trait's parameters, `u::Vector{T}` of `X{T}`: at the member's)
-        X, Y = S.parameters[r], ps[r].parameters[1]
+        X, Y = S.parameters[r], traits[r]
         named = X isa DataType && Y isa DataType && X.name === Y.name && length(X.parameters) == length(Y.parameters) ?
             Pair{TypeVar,Any}[v => y for (v, y) in zip(X.parameters, Y.parameters) if v isa TypeVar] : Pair{TypeVar,Any}[]
         for i in 2:length(ps)
             i != r && ms[i] === Any && S.parameters[i] isa Type || continue
             t = at_vars(S.parameters[i], named)
-            t isa Type && !Base.has_free_typevars(t) && (ps[i] = t; is_box_type(t) && push!(given, i))
+            t isa Type && !Base.has_free_typevars(t) && (ps[i] = t)
         end
-    end
-    for i in 2:length(ps)
-        is_box_type(ps[i]) && !(i in given) || continue
-        k = length(cs.vars) + 1
-        T = TW.opaque_under(ps[i].parameters[1], k)
-        T === nothing && continue
-        push!(cs.vars, TW.StandInVar(k, "", :member, ps[i].parameters[1], T))
-        ps[i] = T
     end
     return TW.CheckSignature(m, Tuple{ps...}, cs.vars, cs.unhandled)
 end

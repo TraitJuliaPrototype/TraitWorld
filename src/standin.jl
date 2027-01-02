@@ -163,7 +163,7 @@ end
 
 A variable of a method at its check signature: a `where` variable, an untyped argument, a trait's parameter the
 signature leaves open, or the open parameter of a trait at a place (an existential, `kind` `:place`). `kind`:
-`:trait` (bounded by a trait; read at its box), `:member` (bounded by a trait with a same-type operation; at a fresh
+`:trait` (a function's `Callable`, read at its box; an intersection, at itself or its box), `:member` (bounded by a trait; at a fresh
 `mutable struct <: X`, which the compiler reads as a member of `X`), `:open` (at `Opaque{k}`), `:under` (bounded by an abstract type that is
 no trait; at a fresh `mutable struct <: S`), `:contract` (a type with a contract, `IO`; read at the type),
 `:concrete`, `:place`.
@@ -180,7 +180,7 @@ mutable struct _SigBuild
     vars::Vector{StandInVar}
     next::Int
     unhandled::Vector{String}
-    members::Bool       # a variable bounded by a trait at a stand-in under it (not at a place)
+    members::Bool       # a variable or a value at a trait at a stand-in under it (not at a place)
     at::Vector{Int}     # the part each variable bounded by a union is read at, in the order the variables are met
     parts::Vector{Int}  # the number of each one's parts
 end
@@ -223,7 +223,7 @@ end
 
 # The stand-in of a variable bounded by the trait instance `Xc` (traits §14.1): one opaque stand-in declared under it, which the compiler reads
 # as a member (compiler §7.1), so that two values of the variable are of one type, as at every member (`a + b` at `T <: Arithmetic`, `[x, y]`), and what
-# holds them names it (`Wr{T}`, `Vector{T}`). The box, a value known by its trait, is an argument's with no variable (`x::X`). (And a variable's under a
+# holds them names it (`Wr{T}`, `Vector{T}`); and of an argument with no variable, `x::X`, each its own. (The box: a variable's under a
 # `Callable`: a function is kept in its box or its wrapper, which the code may ask, `F <: Dynamic`; and under an intersection, where no stand-in stands,
 # traits T-200.)
 function _bounded_standin!(b::_SigBuild, vv::StandInVar, @nospecialize(Xc))
@@ -287,8 +287,10 @@ function _check_elements!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
     return x === nothing ? nothing : Vararg{Union{x, y}}
 end
 
-# an argument's type at the check: the box at a trait, a stand-in at an implicit variable, a type under an abstract type
-function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
+# An argument's type at the check: a stand-in of its own at a trait and at an implicit variable, a type under an abstract type. **A value known by
+# its trait is no box** (finding 1311): `x::X` is some member, whose type is its own, so it fits no method for boxes, and `x::X, y::X` are of two
+# types. Only what names a box is read at one (`box`: `x::Dynamic{<:X}`), and a function, which is kept in its box or its wrapper (`f::Callable{A, R}`).
+function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0; box::Bool = false)
     depth > 6 && return p
     p isa TypeVar && return _upper(p)
     p isa DataType && p <: Core.Dynamic && return p
@@ -297,11 +299,9 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         vv = _newvar!(b, label, :trait, X)
         Xc = _close_trait!(b, X, label)
         Xc === nothing && return nothing
-        D = try Core.Dynamic{Xc} catch; push!(b.unhandled, "box of $X"); return nothing end
-        # (a box is no `Function`: a value at `All{Function, Callable{A, S}}` is never one, and is read as what its type says)
-        Xc isa DataType && !(D <: Xc) && (D = Xc)
-        vv.standin = D
-        return D
+        # (under an intersection no stand-in stands, traits T-200: at the trait itself, of which two values are never known to be of one type)
+        box || _is_callable(Xc) || return _is_all(Xc) ? (vv.standin = Xc) : _bounded_standin!(b, vv, Xc)
+        return vv.standin = try Core.Dynamic{Xc} catch; push!(b.unhandled, "box of $X"); nothing end
     end
     p === Any && return _newvar!(b, label, :open, Any).standin
     if p isa Union
@@ -318,7 +318,7 @@ function _check_arg!(b::_SigBuild, @nospecialize(p), label, depth::Int = 0)
         v = p.var
         ub = _part!(b, v.ub)
         # (a value known by its trait, written `Dynamic{<:X}`, as a joint method's receiver is: at the box, as `x::X`)
-        p.body isa DataType && p.body.name === _KEPT_NAMES[1] && p.body.parameters[1] === v && _istrait_type(ub) && return _check_arg!(b, ub, label, depth + 1)
+        p.body isa DataType && p.body.name === _KEPT_NAMES[1] && p.body.parameters[1] === v && _istrait_type(ub) && return _check_arg!(b, ub, label, depth + 1; box = true)
         val = _istrait_type(ub) ? (vv = _newvar!(b, "$(v.name) of $label", :trait, ub); Xc = _close_trait!(b, ub, label);
                                    Xc === nothing ? nothing : _bounded_standin!(b, vv, Xc)) :      # (as `Vector{T}` with `T <: X`)
               ub === Any ? _newvar!(b, "$(v.name) of $label", :open, Any).standin :
@@ -390,8 +390,8 @@ const MOST_PARTS = 256
 """
     check_signature(m::Method) -> CheckSignature
 
-`m`'s signature for the check (rule 7): `Dynamic{X}` at an argument at a trait `X`, its open parameters at stand-ins; an
-opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
+`m`'s signature for the check (rule 7): a fresh `mutable struct <: X` at an argument or a variable at a trait `X`, its open parameters at
+stand-ins (a function's `Callable` at its box); an opaque stand-in `Opaque{k}` at each open variable (a `where` variable with no bound, an untyped argument, a family's
 parameter written bare, a trait's parameter left open); a fresh `mutable struct <: S` for a variable or an argument
 bounded by an abstract type `S` that is no trait; a type with a contract (`IO`) as written, read at its contract;
 concrete types as written; a variable bounded by a union at the first of its parts ([`check_signatures`](@ref): at each); a vararg at any number
