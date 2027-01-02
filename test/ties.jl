@@ -6,7 +6,7 @@ using TraitWorld, Test
 Core.eval(Main, :(module TieCore
 using TraitWorld
 @enforce_fully_typed @trait_module            # its code is compiled by facts: a pirate that ends it is reported
-export Mat, entry, mul, gram, size2, open2, shut
+export Mat, entry, mul, gram, size2, open2
 @trait Mat begin
     entry(m::Mat)::Float64
 end
@@ -15,6 +15,10 @@ mul(a::Mat, b::Mat) = entry(a) * entry(b)
 gram(a::Mat, b::Mat)::Float64 = mul(a, b) + 1.0
 function size2 end
 function open2 end
+end))
+Core.eval(Main, :(module TieShut               # (a tie of its own: a checked module is refused for it at its end, as gate n457 asks)
+using TraitWorld
+export shut
 @owner_only shut
 shut(::Int, ::Any)::Int = 1
 shut(::Any, ::Int)::Int = 2
@@ -63,7 +67,7 @@ end
     @test refused(:TieGlue3, :(begin TieCore.mul(a::Union{DiagA,DiagB}, b::SparseB) = 0.0 end)) isa OwnershipError   # wider by a call that works
     @test refused(:TieGlue4, :(begin TieCore.size2(a::DiagA, b::SparseC) = 0 end)) isa OwnershipError                # a call that works
     @test refused(:TieGlue5, :(begin TieCore.size2(a::DiagA, b::SparseB, c) = 0 end)) isa OwnershipError             # a call with no method
-    @test refused(:TieGlue6, :(begin TieCore.shut(::Int, ::Int) = 0 end)) isa OwnershipError                         # an owner-only function
+    @test refused(:TieGlue6, :(begin import ..TieShut; TieShut.shut(::Int, ::Int) = 0 end)) isa OwnershipError    # an owner-only function
     # a narrower method in the tie keeps its call
     @test refused(:TieGlue7, :(begin TieCore.size2(a::DiagA, b::Union{SparseB,SparseC}) = 3 end)) === nothing
     @test latest(size2, DiagA(1.0), SparseB(1.0)) == 3 && latest(size2, DiagA(1.0), SparseC(1.0)) == 12

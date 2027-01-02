@@ -6508,12 +6508,13 @@ end
 # **Two methods that tie,** one of them the package's: both take a type, neither is narrower, and no third settles it. A call there raises, and its caller, who reads
 # the declared signature or the wider method, sees none of it. So the package's methods of each function, whosever it is, are asked in pairs, among themselves and
 # with Julia's, once, at the module's end (`of`: the pairs of this one, defined later). One of a type two traits would share, and none does, is no tie: a
-# membership that makes one is told so at its declaration, as are two packages where they meet (rule 17).
+# membership that makes one is told so at its declaration, as are two packages where they meet (rule 17). Nor is one of no arguments (`g(::Int...)`, `g(::String...)`):
+# `g()` is the same call wherever it is written, and is asked there. Julia's untyped default constructor is nobody's writing: its callers are asked, as in rule 5.
 function tie_faults(M::Module; of::Union{Nothing,Method} = nothing)
     world, root, by, out = Base.get_world_counter(), TW._package_root(M), IdDict{Any,Vector{Method}}(), TW.SurfaceFault[]
     one(@nospecialize(s)) = CC._findsup(s, nothing, world)[1] !== nothing
     for (m, kind) in TW._package_methods(root)          # (in the order written)
-        kind === :machinery || is_kwcall(m) || push!(get!(() -> Method[], by, CC.declared_typename((Base.unwrap_unionall(m.sig)::DataType).parameters[1])), m)
+        kind === :machinery || is_kwcall(m) || TW._default_ctor(m) === :untyped || push!(get!(() -> Method[], by, CC.declared_typename((Base.unwrap_unionall(m.sig)::DataType).parameters[1])), m)
     end
     for ms in values(by), (j, b) in enumerate(ms)
         met = Base._methods_by_ftype(b.sig, nothing, -1, world, true, Ref(typemin(UInt)), Ref(typemax(UInt)), Ref{Int32}(0))::Vector
@@ -6523,6 +6524,7 @@ function tie_faults(M::Module; of::Union{Nothing,Method} = nothing)
             (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
             at = typeintersect(a.sig, b.sig)
             (at === Union{} || Base.has_bottom_parameter(at) || TW._nobodys(at)) && continue
+            length((Base.unwrap_unionall(at)::DataType).parameters) == 1 && continue
             # (settled by one method, or at each part of its unions by one)
             ss = _splits_of(Base.rewrap_unionall(Tuple{Any[TW._upper(p) for p in (Base.unwrap_unionall(at)::DataType).parameters]...}, at))
             (one(at) || ss isa Vector && all(one, ss)) && continue
