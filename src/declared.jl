@@ -121,15 +121,23 @@ function _owed_at(e::Core.SimpleVector, @nospecialize(s), world::UInt)
     return Core.svec(e[1], rt === Union{} ? Any : rt, e[3], e[4], e[5], e[6])
 end
 
-# Whether a meeting of a method with a declared signature holds only types nobody has: an argument there is of a trait and of a type of
-# Julia's at once (a method at the package's own trait `X`, and `isempty(::AbstractArray)`), and no member of the trait is one.
+# Whether a meeting of two signatures holds only types nobody has: an argument there is of a trait and of a type of
+# Julia's at once (a method at the package's own trait `X`, and `isempty(::AbstractArray)`), or of two traits, and no member of the trait is one;
+# or its type is built from such a one (`Vector{T} where {T<:All{X,Y}}`).
 function _nobodys(@nospecialize(s))
     for p in (Base.unwrap_unionall(s)::DataType).parameters[2:end]
         p isa Core.TypeofVararg && continue
-        t = Base.rewrap_unionall(p isa TypeVar ? p.ub : p, s)
-        _is_meet(t) && !_has_type(t, 0) && return true
+        _nobody_has(Base.rewrap_unionall(p isa TypeVar ? p.ub : p, s), 0) && return true
     end
     return false
+end
+function _nobody_has(@nospecialize(t), depth::Int)
+    u = Base.unwrap_unionall(t)
+    u isa Union && return _nobody_has(Base.rewrap_unionall(u.a, t), depth + 1) && _nobody_has(Base.rewrap_unionall(u.b, t), depth + 1)
+    (u isa DataType && depth <= 8) || return false
+    _is_meet(t) && return !_has_type(t, 0)
+    # (`Vector{All{X,Y}}`, written out, is a type of its own)
+    return any(p -> (p isa TypeVar || p isa Type && (u.name === Tuple.name || Base.has_free_typevars(p))) && _nobody_has(Base.rewrap_unionall(p isa TypeVar ? p.ub : p, t), depth + 1), u.parameters)
 end
 _is_meet(@nospecialize(t)) = (u = Base.unwrap_unionall(t); u isa DataType && u.name === _ALL_NAME)
 const _ALL_NAME = (Base.unwrap_unionall(All)::DataType).name
@@ -146,11 +154,11 @@ function _has_type(@nospecialize(t), depth::Int)
         istrait(parts[i]) && (k = i; break)
     end
     k == 0 && return true
-    for c in members_of(parts[k])                       # (each beside the other parts)
+    # (each member beside every part: the types known, then the members as declared, a family `Vec{T} where {T}` among them, but the trait's own box and wrapper)
+    for cs in (members_of(parts[k]), ccall(:jl_set_member_patterns, Any, (Any,), bare(parts[k]))::Vector{Any}), c in cs
+        _kept_family(c) && continue
         x = c
-        for i in 1:length(parts)
-            i == k || (x = typeintersect(x, parts[i]))
-        end
+        for p in parts; x = typeintersect(x, p); end
         _has_type(x, depth + 1) && return true
     end
     return false

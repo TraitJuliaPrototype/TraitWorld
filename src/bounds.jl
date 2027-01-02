@@ -6524,7 +6524,10 @@ function tie_faults(M::Module; of::Union{Nothing,Method} = nothing)
             (TW._morespecific(a, b) || TW._morespecific(b, a)) && continue
             at = typeintersect(a.sig, b.sig)
             (at === Union{} || Base.has_bottom_parameter(at) || TW._nobodys(at)) && continue
-            length((Base.unwrap_unionall(at)::DataType).parameters) == 1 && continue
+            ps = (Base.unwrap_unionall(at)::DataType).parameters
+            # (a tail of a type nobody has is none)
+            last(ps) isa Core.TypeofVararg && TW._nobody_has(Base.rewrap_unionall(Base.unwrapva(last(ps)), at), 0) && (ps = ps[1:end-1]; at = Base.rewrap_unionall(Tuple{ps...}, at))
+            length(ps) == 1 && continue
             # (settled by one method, or at each part of its unions by one)
             ss = _splits_of(Base.rewrap_unionall(Tuple{Any[TW._upper(p) for p in (Base.unwrap_unionall(at)::DataType).parameters]...}, at))
             (one(at) || ss isa Vector && all(one, ss)) && continue
